@@ -50,7 +50,9 @@ class CapPredictions(unittest.TestCase):
         with patch.object(promo_caps, 'load_ad_refs', return_value={}), \
                 patch.object(promo_caps, 'previous_scores', return_value=None):
             initial = promo_caps.plan(m, [jid], day=DAY, disabled=set())[jid]['allowed']
-            paused = initial[0]
+            # The plan deals in post slots ("<campaign>:<entry>"); the switch and
+            # the assignments are per campaign.
+            paused = promo_caps.slot_parts(initial[0])[0]
             active = next(p for p in entry['promos'] if p != paused)
             config = {'membership': m, 'switches': {paused: False, active: True}}
             console._RESOLVED['config'] = config
@@ -58,13 +60,15 @@ class CapPredictions(unittest.TestCase):
                 m, active, [jid], day=DAY, disabled={paused})
             self.assertEqual(kept, [jid])
             expected = decisions[jid]['allowed']
-            self.assertEqual(expected, [active])
-            self.assertEqual(console.group_rows(DAY)[0]['allowedToday'], expected)
+            self.assertEqual(expected, [promo_caps.slot(active)])
+            row_today = console.group_rows(DAY)[0]
+            self.assertEqual(row_today['allowedToday'], [active])
+            self.assertEqual(row_today['allowedSlots'], expected)
             preview = console.preview(active, DAY)
             # Preview returns the campaign metadata and per-group rows.
             row = preview['groups'][0]
             self.assertTrue(row['sendsToday'])
-            self.assertEqual(row['allowedToday'], expected)
+            self.assertEqual(row['allowedToday'], [active])
             self.assertFalse(console.preview(paused, DAY)['groups'][0]['sendsToday'])
             with patch.object(promo_config, 'resolve', return_value=config):
                 out = io.StringIO()

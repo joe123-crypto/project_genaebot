@@ -2,18 +2,24 @@
 (workspace/lib/promo_caps.py).
 
 A group in six campaigns used to take six ads a day whatever its appetite. Now
-each group has a daily allowance -- the operator's activity tier sets the band,
-the ad-reply counters the bot already records move the cap inside it -- and when
-the allowance is smaller than the number of campaigns targeting the group, a
+each group has a daily allowance of POSTS -- the operator's activity tier sets
+the band, the ad-reply counters the bot already records move the cap inside it --
+and when the allowance is smaller than the posts its campaigns have scheduled, a
 rotation decides whose turn it is.
 
-The two properties that matter most are pinned here:
+The rotation deals in SLOTS, ``"<campaign>:<entry>"``, one per scheduled run, so
+a campaign running two entries asks a group for two of its posts.
 
-* the rotation is a PURE function of (day, jid, promo set, cap), so all seven
+The properties that matter most are pinned here:
+
+* the rotation is a PURE function of (day, jid, slot set, cap), so all seven
   crons reach the same answer in separate processes with no shared state -- which
-  is what makes this safe given json_store is last-writer-wins; and
-* over one full cycle every campaign gets exactly ``cap`` turns, so no campaign
-  starves on a heavily-targeted group.
+  is what makes this safe given json_store is last-writer-wins;
+* over one full cycle every slot gets exactly ``cap`` turns, so no campaign
+  starves on a heavily-targeted group; and
+* a campaign posting once a day keeps exactly the turns it had when the cap
+  counted campaigns, so moving to posts reshuffles nobody's day
+  (:class:`NoReshuffleTests`).
 
 unittest-style so deploy/ci-check.sh, which runs each test file with plain
 ``python3``, executes them.
@@ -39,9 +45,34 @@ if str(LIB_DIR) not in sys.path:
 
 import promo_broadcast as pb  # noqa: E402
 import promo_caps as pc  # noqa: E402
+import promo_posts  # noqa: E402
 import promo_membership as pm  # noqa: E402
 
 DAY = date(2026, 10, 15)
+
+
+def single_entry_slots(promos):
+    """Each campaign posting once a day: one slot each, which is what every
+    campaign amounts to before schedule entries are involved."""
+    return pc.slots_for({promo: [pc.DEFAULT_ENTRY] for promo in promos}, list(promos))
+
+
+def promos_in(info):
+    """The campaigns a plan entry's slots name, for the assertions that are about
+    which campaigns post rather than which individual posts do."""
+    return [pc.slot_parts(token)[0] for token in (info["allowed"] or [])]
+
+
+def allowed_promos(jid, promos, cap, day=None, rotate=True):
+    """The campaigns :func:`promo_caps.allowed_slots` picks when each one posts
+    once a day.
+
+    The fairness properties below are campaign-level, and a campaign with one
+    entry is exactly one slot, so they are the same assertions over the new API.
+    Slot-level behaviour has tests of its own."""
+    return [pc.slot_parts(token)[0]
+            for token in pc.allowed_slots(jid, single_entry_slots(promos), cap,
+                                          day=day, rotate=rotate)]
 
 
 def membership(groups, caps_enabled=True, bands=None, promos=("a", "b", "c", "d"),
@@ -64,31 +95,132 @@ def membership(groups, caps_enabled=True, bands=None, promos=("a", "b", "c", "d"
     }
 
 
+class SlotTests(unittest.TestCase):
+    """The rotation deals in posts, so a campaign's schedule entries each take a
+    turn of their own."""
+
+    JID = "120363292471414376@g.us"
+
+    def test_slots_for_names_one_slot_per_scheduled_run(self):
+        self.assertEqual(
+            pc.slots_for({"cv": ["primary", "evening"], "bh": ["primary"]},
+                         ["cv", "bh"]),
+            ["cv:primary", "cv:evening", "bh:primary"])
+
+    def test_a_campaign_with_no_occurrences_recorded_asks_for_one_post(self):
+        """What every campaign amounted to before schedule entries existed, and
+        what a promo configured outside the console still is."""
+        self.assertEqual(pc.slots_for({}, ["cv"]), ["cv:primary"])
+
+    def test_a_campaign_recorded_with_no_entries_today_asks_for_nothing(self):
+        self.assertEqual(pc.slots_for({"cv": []}, ["cv"]), [])
+
+    def test_the_cap_counts_posts_not_campaigns(self):
+        """Two campaigns, three scheduled posts between them, cap 2: two posts
+        go out, not one per campaign."""
+        slots = pc.slots_for({"cv": ["primary", "evening"], "bh": ["primary"]},
+                             ["cv", "bh"])
+        self.assertEqual(len(slots), 3)
+        self.assertEqual(len(pc.allowed_slots(self.JID, slots, 2, day=DAY)), 2)
+
+    def test_a_campaign_can_hold_two_of_one_days_posts(self):
+        slots = pc.slots_for({"cv": ["morning", "evening"]}, ["cv"])
+        self.assertEqual(pc.allowed_slots(self.JID, slots, 2, day=DAY), slots)
+
+    def test_a_full_cycle_gives_every_slot_exactly_cap_turns(self):
+        slots = pc.slots_for({"cv": ["morning", "evening"], "bh": ["primary"],
+                              "ft": ["primary"], "gl": ["primary"]},
+                             ["cv", "bh", "ft", "gl"])
+        n = len(slots)
+        for cap in range(1, n):
+            counts = Counter()
+            for offset in range(n):
+                for token in pc.allowed_slots(self.JID, slots, cap,
+                                              day=DAY + timedelta(days=offset)):
+                    counts[token] += 1
+            self.assertEqual(sorted(counts.values()), [cap] * n,
+                             "cap %d is unfair: %r" % (cap, dict(counts)))
+
+    def test_a_campaign_running_twice_a_day_gets_twice_the_turns(self):
+        """Its share is proportional to how often it is scheduled, which is the
+        whole reason its second entry exists."""
+        slots = pc.slots_for({"cv": ["morning", "evening"], "bh": ["primary"]},
+                             ["cv", "bh"])
+        turns = Counter()
+        for offset in range(len(slots)):
+            for token in pc.allowed_slots(self.JID, slots, 1,
+                                          day=DAY + timedelta(days=offset)):
+                turns[pc.slot_parts(token)[0]] += 1
+        self.assertEqual(turns, Counter({"cv": 2, "bh": 1}))
+
+    def test_a_bare_campaign_name_is_its_primary_post(self):
+        self.assertEqual(pc.slot_parts("cv"), ("cv", "primary"))
+        self.assertEqual(pc.slot_parts("cv:evening"), ("cv", "evening"))
+        self.assertEqual(pc.slot("cv"), "cv:primary")
+
+
+class NoReshuffleTests(unittest.TestCase):
+    """Moving from campaigns to post slots must not move anybody's day.
+
+    These are the exact answers the campaign-level rotation gave before post
+    slots existed, captured from that implementation. A campaign that posts once
+    a day is one slot, and the order is still keyed on the CAMPAIGN, so every one
+    of these has to still hold."""
+
+    JID = "120363292471414376@g.us"
+    PROMOS = ["borehole-drilling", "fruit-trees", "cv", "genaie", "genaie-leads"]
+    BEFORE = {
+        2: [["borehole-drilling", "genaie-leads"],
+            ["borehole-drilling", "genaie"],
+            ["cv", "genaie"],
+            ["fruit-trees", "cv"],
+            ["fruit-trees", "genaie-leads"]],
+        3: [["borehole-drilling", "genaie", "genaie-leads"],
+            ["borehole-drilling", "cv", "genaie"],
+            ["fruit-trees", "cv", "genaie"],
+            ["fruit-trees", "cv", "genaie-leads"],
+            ["borehole-drilling", "fruit-trees", "genaie-leads"]],
+    }
+
+    def test_single_entry_campaigns_keep_the_days_they_had(self):
+        for cap, days in self.BEFORE.items():
+            for offset, expected in enumerate(days):
+                self.assertEqual(
+                    allowed_promos(self.JID, self.PROMOS, cap,
+                                   day=DAY + timedelta(days=offset)),
+                    expected, "cap %d, day +%d" % (cap, offset))
+
+    def test_the_pinned_window_is_the_one_it_was(self):
+        self.assertEqual(
+            allowed_promos(self.JID, self.PROMOS, 2, day=DAY, rotate=False),
+            ["borehole-drilling", "genaie"])
+
+
 class RotationTests(unittest.TestCase):
     PROMOS = ["borehole-drilling", "fruit-trees", "cv", "genaie", "genaie-leads"]
     JID = "120363292471414376@g.us"
 
     def test_cap_is_respected(self):
         for cap in range(0, len(self.PROMOS) + 2):
-            got = pc.allowed_promos(self.JID, self.PROMOS, cap, day=DAY)
+            got = allowed_promos(self.JID, self.PROMOS, cap, day=DAY)
             self.assertEqual(len(got), min(cap, len(self.PROMOS)), cap)
 
     def test_cap_at_or_above_promo_count_allows_everything(self):
-        self.assertEqual(pc.allowed_promos(self.JID, self.PROMOS, 5, day=DAY),
+        self.assertEqual(allowed_promos(self.JID, self.PROMOS, 5, day=DAY),
                          self.PROMOS)
-        self.assertEqual(pc.allowed_promos(self.JID, self.PROMOS, 99, day=DAY),
+        self.assertEqual(allowed_promos(self.JID, self.PROMOS, 99, day=DAY),
                          self.PROMOS)
 
     def test_cap_zero_allows_nothing(self):
-        self.assertEqual(pc.allowed_promos(self.JID, self.PROMOS, 0, day=DAY), [])
+        self.assertEqual(allowed_promos(self.JID, self.PROMOS, 0, day=DAY), [])
 
     def test_result_preserves_the_given_promo_order(self):
-        got = pc.allowed_promos(self.JID, self.PROMOS, 3, day=DAY)
+        got = allowed_promos(self.JID, self.PROMOS, 3, day=DAY)
         self.assertEqual(got, [p for p in self.PROMOS if p in got])
 
     def test_same_day_same_answer(self):
-        a = pc.allowed_promos(self.JID, self.PROMOS, 3, day=DAY)
-        b = pc.allowed_promos(self.JID, self.PROMOS, 3, day=DAY)
+        a = allowed_promos(self.JID, self.PROMOS, 3, day=DAY)
+        b = allowed_promos(self.JID, self.PROMOS, 3, day=DAY)
         self.assertEqual(a, b)
 
     def test_identical_in_a_separate_process(self):
@@ -97,22 +229,24 @@ class RotationTests(unittest.TestCase):
         code = (
             "import sys; sys.path.insert(0, %r);"
             "import promo_caps, json;"
-            "print(json.dumps(promo_caps.allowed_promos(%r, %r, 3,"
-            " day=__import__('datetime').date(2026, 10, 15))))"
-            % (str(LIB_DIR), self.JID, self.PROMOS)
+            "slots = promo_caps.slots_for({p: ['primary'] for p in %r}, %r);"
+            "print(json.dumps([promo_caps.slot_parts(t)[0] for t in"
+            " promo_caps.allowed_slots(%r, slots, 3,"
+            " day=__import__('datetime').date(2026, 10, 15))]))"
+            % (str(LIB_DIR), self.PROMOS, self.PROMOS, self.JID)
         )
         env = dict(os.environ, PYTHONHASHSEED="1")
         out = subprocess.run([sys.executable, "-c", code], capture_output=True,
                              text=True, env=env, check=True).stdout
         self.assertEqual(json.loads(out),
-                         pc.allowed_promos(self.JID, self.PROMOS, 3, day=DAY))
+                         allowed_promos(self.JID, self.PROMOS, 3, day=DAY))
 
     def test_a_full_cycle_gives_every_promo_exactly_cap_turns(self):
         n = len(self.PROMOS)
         for cap in range(1, n):
             counts = Counter()
             for offset in range(n):
-                for promo in pc.allowed_promos(self.JID, self.PROMOS, cap,
+                for promo in allowed_promos(self.JID, self.PROMOS, cap,
                                                day=DAY + timedelta(days=offset)):
                     counts[promo] += 1
             self.assertEqual(sorted(counts.values()), [cap] * n,
@@ -121,16 +255,16 @@ class RotationTests(unittest.TestCase):
     def test_the_window_moves_day_to_day(self):
         seen = set()
         for offset in range(len(self.PROMOS)):
-            seen.add(tuple(pc.allowed_promos(self.JID, self.PROMOS, 2,
+            seen.add(tuple(allowed_promos(self.JID, self.PROMOS, 2,
                                              day=DAY + timedelta(days=offset))))
         self.assertGreater(len(seen), 1, "the allowance never rotates")
 
     def test_different_groups_get_different_rotations(self):
         other = "120363411788614990@g.us"
         same = sum(1 for offset in range(10)
-                   if pc.allowed_promos(self.JID, self.PROMOS, 2,
+                   if allowed_promos(self.JID, self.PROMOS, 2,
                                         day=DAY + timedelta(days=offset))
-                   == pc.allowed_promos(other, self.PROMOS, 2,
+                   == allowed_promos(other, self.PROMOS, 2,
                                         day=DAY + timedelta(days=offset)))
         self.assertLess(same, 10, "every group rotates in lockstep")
 
@@ -159,7 +293,7 @@ class RotationSwitchTests(unittest.TestCase):
         self.assertIs(pm.rotation_enabled(membership({}, rotation_enabled=True)), True)
 
     def test_switched_off_pins_the_same_set_every_day(self):
-        sets = set(tuple(pc.allowed_promos(self.JID, self.PROMOS, 2,
+        sets = set(tuple(allowed_promos(self.JID, self.PROMOS, 2,
                                            day=DAY + timedelta(days=offset),
                                            rotate=False))
                    for offset in range(len(self.PROMOS) * 2))
@@ -170,7 +304,7 @@ class RotationSwitchTests(unittest.TestCase):
         cosmetic setting: the campaigns outside the window never post."""
         seen = set()
         for offset in range(len(self.PROMOS) * 2):
-            seen.update(pc.allowed_promos(self.JID, self.PROMOS, 2,
+            seen.update(allowed_promos(self.JID, self.PROMOS, 2,
                                           day=DAY + timedelta(days=offset),
                                           rotate=False))
         self.assertEqual(len(seen), 2)
@@ -180,11 +314,11 @@ class RotationSwitchTests(unittest.TestCase):
         """Off pins the window to the head of the same circular order, so
         switching back on resumes mid-cycle instead of reshuffling."""
         order = pc.rotation_order(self.JID, self.PROMOS)
-        pinned = pc.allowed_promos(self.JID, self.PROMOS, 2, day=DAY, rotate=False)
+        pinned = allowed_promos(self.JID, self.PROMOS, 2, day=DAY, rotate=False)
         self.assertEqual(set(pinned), set(order[:2]))
 
     def test_on_still_rotates(self):
-        sets = set(tuple(pc.allowed_promos(self.JID, self.PROMOS, 2,
+        sets = set(tuple(allowed_promos(self.JID, self.PROMOS, 2,
                                            day=DAY + timedelta(days=offset),
                                            rotate=True))
                    for offset in range(len(self.PROMOS)))
@@ -193,8 +327,8 @@ class RotationSwitchTests(unittest.TestCase):
     def test_on_is_the_default_for_a_direct_call(self):
         for offset in range(len(self.PROMOS)):
             day = DAY + timedelta(days=offset)
-            self.assertEqual(pc.allowed_promos(self.JID, self.PROMOS, 2, day=day),
-                             pc.allowed_promos(self.JID, self.PROMOS, 2, day=day,
+            self.assertEqual(allowed_promos(self.JID, self.PROMOS, 2, day=day),
+                             allowed_promos(self.JID, self.PROMOS, 2, day=day,
                                                rotate=True))
 
     def test_plan_reads_the_switch_off_the_membership(self):
@@ -378,7 +512,7 @@ class PlanTests(unittest.TestCase):
 
     def test_plan_leaves_a_group_alone_when_its_cap_covers_every_promo(self):
         plan = pc.plan(self.m, ["2@g.us"], day=DAY, refs={})
-        self.assertEqual(plan["2@g.us"]["allowed"], ["a", "b"])
+        self.assertEqual(promos_in(plan["2@g.us"]), ["a", "b"])
 
     def test_plan_marks_unknown_groups_and_lets_them_through(self):
         plan = pc.plan(self.m, ["9@g.us"], day=DAY, refs={})
@@ -390,7 +524,7 @@ class PlanTests(unittest.TestCase):
             self.m, "a", ["1@g.us", "2@g.us", "9@g.us"], day=DAY, refs={})
         self.assertIn("2@g.us", kept)
         self.assertIn("9@g.us", kept, "an unrecorded group must not be dropped")
-        self.assertEqual("1@g.us" in kept, "a" in decisions["1@g.us"]["allowed"])
+        self.assertEqual("1@g.us" in kept, "a" in promos_in(decisions["1@g.us"]))
 
     def test_no_group_exceeds_its_cap_across_all_promos_on_one_day(self):
         """The property the whole feature exists for, checked the way the seven
@@ -429,7 +563,7 @@ class PausedCampaignTests(unittest.TestCase):
             info = pc.plan(self.m, ["1@g.us"], day=DAY + timedelta(days=offset),
                            refs={}, disabled=set())["1@g.us"]
             self.assertNotIn("a", info["promos"])
-            self.assertNotIn("a", info["allowed"])
+            self.assertNotIn("a", promos_in(info))
             self.assertEqual(len(info["allowed"]), 2)
 
     def test_the_groups_other_campaigns_share_its_whole_cycle(self):
@@ -437,7 +571,7 @@ class PausedCampaignTests(unittest.TestCase):
         for offset in range(3):
             info = pc.plan(self.m, ["1@g.us"], day=DAY + timedelta(days=offset),
                            refs={}, disabled=set())["1@g.us"]
-            turns.update(info["allowed"])
+            turns.update(promos_in(info))
         self.assertEqual(turns, Counter({"b": 2, "c": 2, "d": 2}))
 
     def test_the_pause_is_this_groups_alone(self):
@@ -446,7 +580,7 @@ class PausedCampaignTests(unittest.TestCase):
         for offset in range(4):
             info = pc.plan(self.m, ["2@g.us"], day=DAY + timedelta(days=offset),
                            refs={}, disabled=set())["2@g.us"]
-            seen.update(info["allowed"])
+            seen.update(promos_in(info))
         self.assertIn("a", seen)
 
     def test_filtering_for_the_paused_campaign_drops_the_group(self):
@@ -474,7 +608,7 @@ class DisabledCampaignTests(unittest.TestCase):
             info = pc.plan(self.m, ["1@g.us"], day=day, refs={},
                            disabled={"a"})["1@g.us"]
             self.assertNotIn("a", info["promos"])
-            self.assertNotIn("a", info["allowed"])
+            self.assertNotIn("a", promos_in(info))
             self.assertEqual(len(info["allowed"]), 2, day)
 
     def test_running_campaigns_share_the_whole_cycle(self):
@@ -482,7 +616,7 @@ class DisabledCampaignTests(unittest.TestCase):
         for offset in range(3):
             info = pc.plan(self.m, ["1@g.us"], day=DAY + timedelta(days=offset),
                            refs={}, disabled={"a"})["1@g.us"]
-            turns.update(info["allowed"])
+            turns.update(promos_in(info))
         self.assertEqual(turns, Counter({"b": 2, "c": 2, "d": 2}))
 
     def test_other_campaigns_skip_a_disabled_one_when_filtering(self):
@@ -490,7 +624,7 @@ class DisabledCampaignTests(unittest.TestCase):
             day = DAY + timedelta(days=offset)
             _, decisions = pc.filter_for_promo(self.m, "b", ["1@g.us"], day=day,
                                                refs={}, disabled={"a"})
-            self.assertNotIn("a", decisions["1@g.us"]["allowed"])
+            self.assertNotIn("a", promos_in(decisions["1@g.us"]))
 
     def test_a_manual_run_of_the_disabled_campaign_still_gets_its_rotation(self):
         """Running or dry-running a paused campaign by hand must behave as if it
@@ -612,6 +746,108 @@ class EngineWiringTests(unittest.TestCase):
         self.assertEqual(kept, ["1@g.us"])
         self.assertEqual(decisions, {})
         self.assertIn("WARN", err.getvalue())
+
+
+class LedgerTests(unittest.TestCase):
+    """The cap's last word: what a group has actually had today.
+
+    The rotation is a prediction made from the config as a run read it. These
+    pin that the ledger overrides it, which is what holds the cap when the day
+    changes under a run: a re-run, an overlapping cron, an entry added at noon."""
+
+    JID = "1@g.us"
+
+    def setUp(self):
+        self.m = membership(
+            {self.JID: {"promos": ["a", "b", "c", "d"], "activity": "busy"}},
+            bands={"busy": [4, 4], "normal": [4, 6], "quiet": [1, 3]})
+
+    def plan(self, posts):
+        return pc.plan(self.m, [self.JID], day=DAY, refs={}, history={},
+                       posts=posts)[self.JID]
+
+    def test_plan_reports_what_the_group_has_had_and_what_is_left(self):
+        info = self.plan({self.JID: 3})
+        self.assertEqual(info["cap"], 4)
+        self.assertEqual(info["posts"], 3)
+        self.assertEqual(info["remaining"], 1)
+
+    def test_remaining_never_goes_negative(self):
+        """A cap that moved down under a group that had already had its ads."""
+        self.assertEqual(self.plan({self.JID: 9})["remaining"], 0)
+
+    def test_an_unknown_group_has_nothing_to_have_left(self):
+        info = pc.plan(self.m, ["9@g.us"], day=DAY, refs={}, history={},
+                       posts={})["9@g.us"]
+        self.assertIsNone(info["remaining"])
+        self.assertIsNone(info["allowed"])
+
+    def test_a_full_group_is_dropped_even_though_the_window_allows_it(self):
+        allowed = self.plan({})["allowed"]
+        self.assertIn("a:primary", allowed, "fixture: 'a' holds a slot today")
+        kept, _ = pc.filter_for_promo(self.m, "a", [self.JID], day=DAY, refs={},
+                                      history={}, posts={self.JID: 4})
+        self.assertEqual(kept, [], "a group at its cap takes no more ads")
+
+    def test_a_group_with_room_and_a_slot_is_kept(self):
+        kept, _ = pc.filter_for_promo(self.m, "a", [self.JID], day=DAY, refs={},
+                                      history={}, posts={self.JID: 3})
+        self.assertEqual(kept, [self.JID])
+
+    def test_posts_default_to_the_ledger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            was = promo_posts.POSTS_DIR
+            promo_posts.POSTS_DIR = directory
+            try:
+                promo_posts.reserve(DAY, self.JID, 4, "b:primary")
+                self.assertEqual(self.plan(None)["posts"], 1)
+            finally:
+                promo_posts.POSTS_DIR = was
+
+
+class SlotsAndEntriesTests(unittest.TestCase):
+    """A run asks for its own entry's slot, and gets one even when the schedule
+    does not know about it."""
+
+    JID = "1@g.us"
+
+    def setUp(self):
+        self.m = membership(
+            {self.JID: {"promos": ["a", "b"], "activity": "quiet"}},
+            bands={"busy": [6, 10], "normal": [4, 6], "quiet": [1, 1]},
+            promos=("a", "b"))
+
+    def test_each_entry_of_a_campaign_takes_its_own_turn(self):
+        occurrences = {"a": ["morning", "evening"], "b": ["primary"]}
+        seen = set()
+        for offset in range(3):
+            kept, decisions = pc.filter_for_promo(
+                self.m, "a", [self.JID], day=DAY + timedelta(days=offset),
+                refs={}, history={}, posts={}, entry="morning",
+                occurrences=occurrences)
+            seen.update(decisions[self.JID]["allowed"])
+        self.assertEqual(seen, {"a:morning", "a:evening", "b:primary"},
+                         "a cap of 1 must hand its post to each slot in turn")
+
+    def test_a_run_whose_entry_is_not_scheduled_still_gets_its_turn(self):
+        """A hand run, or --dry-run of an entry the schedule has not got: it is
+        given the slot it would have had rather than being dropped outright."""
+        decisions = pc.filter_for_promo(
+            self.m, "a", [self.JID], day=DAY, refs={}, history={}, posts={},
+            entry="adhoc", occurrences={"a": [], "b": ["primary"]})[1]
+        self.assertIn("a:adhoc", decisions[self.JID]["slots"])
+
+    def test_the_entry_decides_which_run_may_post(self):
+        occurrences = {"a": ["morning", "evening"], "b": ["primary"]}
+        allowed = pc.plan(self.m, [self.JID], day=DAY, refs={}, history={},
+                          posts={}, occurrences=occurrences)[self.JID]["allowed"]
+        self.assertEqual(len(allowed), 1, "cap 1 is one post")
+        for entry in ("morning", "evening"):
+            kept, _ = pc.filter_for_promo(
+                self.m, "a", [self.JID], day=DAY, refs={}, history={}, posts={},
+                entry=entry, occurrences=occurrences)
+            self.assertEqual(bool(kept), pc.slot("a", entry) in allowed,
+                             "%s posts only on its own turn" % entry)
 
 
 if __name__ == "__main__":

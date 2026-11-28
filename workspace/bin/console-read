@@ -47,6 +47,7 @@ if LIB_DIR not in sys.path:
 
 import promo_membership  # noqa: E402
 import promo_caps  # noqa: E402
+import promo_posts  # noqa: E402
 import promo_broadcast  # noqa: E402
 import ad_assets  # noqa: E402
 import promo_config  # noqa: E402
@@ -175,64 +176,78 @@ def disabled_promos(day=None):
 # groups
 # ---------------------------------------------------------------------------
 
-def rotation_of(jid, decision, day, rotate):
-    """``{"cycleDays", "nextDay"}`` for a group whose cap holds campaigns back,
-    or ``None`` for one it does not.
+def rotation_of(m, jid, decision, day, rotate):
+    """``{"cycleDays", "nextDay"}`` for a group whose cap holds posts back, or
+    ``None`` for one it does not.
 
-    ``decision["promos"]`` is already the set the rotation runs over: a group's
-    assignments less the campaigns switched off and the ones it is paused for,
-    neither of which takes a turn."""
+    ``decision["slots"]`` is what the rotation runs over: one entry per scheduled
+    post, from a group's assignments less the campaigns switched off and the ones
+    it is paused for, neither of which takes a turn. ``cycleDays`` counts those
+    slots, so a campaign running two entries lengthens the cycle it shares."""
     allowed = decision.get("allowed")
     cap = decision.get("cap")
-    promos = decision.get("promos") or []
-    if allowed is None or cap is None or not 0 < cap < len(promos):
+    slots = decision.get("slots") or []
+    if allowed is None or cap is None or not 0 < cap < len(slots):
         return None
-    held = [promo for promo in promos if promo not in set(allowed)]
     return {
-        "cycleDays": len(promos),
-        "nextDay": next_allowed_days(jid, promos, cap, day, held, rotate),
+        "cycleDays": len(slots),
+        "nextDay": next_allowed_days(m, jid, decision, day, rotate),
     }
 
 
-def next_allowed_days(jid, promos, cap, day, held, rotate):
+def next_allowed_days(m, jid, decision, day, rotate):
     """For each campaign held back on ``day``, the next day the group's rotation
     lets it post, as ``{promo: "YYYY-MM-DD"}``.
 
-    Scanned with :func:`promo_caps.allowed_promos` itself rather than worked out
-    from the rotation's offset, so a screen can never name a day the run would
-    disagree with. ``cap`` is held at today's value across the scan: the real cap
-    moves by at most one a day with the group's reply score, so these are the
-    days today's allowance would fall on, which is what the console says on
-    screen.
+    Scanned with :func:`promo_caps.allowed_slots` itself, over each future day's
+    own occurrences, rather than worked out from the rotation's offset -- so a
+    screen can never name a day the run would disagree with, and an entry that
+    only runs on some weekdays is only offered a day it actually runs. ``cap`` is
+    held at today's value across the scan: the real cap moves by at most one a
+    day with the group's reply score, so these are the days today's allowance
+    would fall on, which is what the console says on screen.
+
+    A campaign is reported by its EARLIEST held slot, because the chip on screen
+    says when that campaign posts here again, not which of its entries does.
 
     With the rotation off the same window comes back every day, nothing is ever
-    found, and the answer is empty -- which is the honest one: a campaign past
-    the cap does not post again until the rotation is switched back on."""
+    found, and the answer is empty -- which is the honest one: a post past the
+    cap does not happen again until the rotation is switched back on."""
+    cap = decision.get("cap")
+    promos = decision.get("promos") or []
+    slots = decision.get("slots") or []
+    pending = set(slots) - set(decision.get("allowed") or [])
     out = {}
-    pending = set(held)
-    for step in range(1, len(promos) + 1):
+    # A weekly entry can sit out six days of a cycle, so look a week past it.
+    for step in range(1, len(slots) + 8):
         if not pending:
             break
         ahead = day + timedelta(days=step)
-        for promo in promo_caps.allowed_promos(jid, promos, cap, day=ahead,
-                                               rotate=rotate):
-            if promo in pending:
-                out[promo] = ahead.isoformat()
-                pending.discard(promo)
+        ahead_slots = promo_caps.slots_for(
+            console_campaigns.occurrences_by_campaign(m, ahead), promos)
+        for token in promo_caps.allowed_slots(jid, ahead_slots, cap, day=ahead,
+                                              rotate=rotate):
+            if token not in pending:
+                continue
+            pending.discard(token)
+            promo = promo_caps.slot_parts(token)[0]
+            out.setdefault(promo, ahead.isoformat())
     return out
 
 
 def group_rows(day):
-    """One record per known group: the membership fields plus today's cap and
-    which campaigns today's rotation hands that allowance to. Mirrors
-    list-groups --json --caps and stays read-only, so it never records a
-    cap snapshot."""
+    """One record per known group: the membership fields, today's cap, how much
+    of it the group has already had, and which of its scheduled posts today's
+    rotation hands the rest to. Mirrors list-groups --json --caps and stays
+    read-only, so it never records a cap snapshot."""
     m = membership()
     groups = promo_membership.groups(m)
     disabled = disabled_promos(day)
     rotate = promo_membership.rotation_enabled(m)
     decisions = promo_caps.plan(m, list(groups), day=day, record=False,
-                                disabled=disabled)
+                                disabled=disabled,
+                                occurrences=console_campaigns.occurrences_by_campaign(m, day))
+    posted = promo_posts.counts(day)
 
     rows = []
     for jid, entry in groups.items():
@@ -244,7 +259,8 @@ def group_rows(day):
         # it installs no cron, so counting it would promise a send that cannot
         # happen. The fallback goes through promos_for_group for the same reason:
         # a campaign the group is paused for cannot post to it today.
-        today = (sorted(allowed) if allowed is not None
+        today = (sorted({promo_caps.slot_parts(token)[0] for token in allowed})
+                 if allowed is not None
                  else promo_membership.promos_for_group(m, jid))
         rows.append(
             {
@@ -265,10 +281,20 @@ def group_rows(day):
                 "cap": decision.get("cap"),
                 "replyScore": decision.get("score"),
                 "allowedToday": [promo for promo in today if promo not in disabled],
+                # Each scheduled post the rotation gave this group today, as
+                # "<campaign>:<entry>": what ``allowedToday`` loses by naming a
+                # campaign once however many times it posts.
+                "allowedSlots": sorted(allowed) if allowed is not None else [],
+                # What the group has actually had today, and who used it. This is
+                # the ledger, not a prediction: at ``capRemaining`` 0 the group
+                # takes no more ads whatever the rotation planned.
+                "postsToday": (posted.get(jid) or {}).get("posts", 0),
+                "capRemaining": decision.get("remaining"),
+                "postedBy": (posted.get(jid) or {}).get("by") or {},
                 # Only when the cap actually bites. A group inside its allowance
                 # holds nothing back, so there is no rotation to describe and
                 # the screen has nothing to explain.
-                "rotation": rotation_of(jid, decision, day, rotate),
+                "rotation": rotation_of(m, jid, decision, day, rotate),
             }
         )
     return rows
@@ -375,7 +401,8 @@ def preview(slug, day):
         m, slug, include_paused=True)
     all_jids = list(daily_jids) + list(weekly_jids)
     decisions = promo_caps.plan(m, list(promo_membership.groups(m)), day=day, record=False,
-                                disabled=disabled_promos(day))
+                                disabled=disabled_promos(day),
+                                occurrences=console_campaigns.occurrences_by_campaign(m, day))
     rotate = promo_membership.rotation_enabled(m)
     numbers = promo_membership.account_numbers(m) or {}
     contact_account = (m.get("defaults") or {}).get("contact_account")
@@ -420,16 +447,24 @@ def preview(slug, day):
                 "caption": rendered,
                 "cap": decision.get("cap"),
                 "paused": paused,
+                # The last clause is the group's own two gates: one of today's
+                # posts is this campaign's, and the group has one left to give.
                 "sendsToday": (enabled and not paused
                                and (not custom or occurrence is not None)
                                and (not weekdays or caption_day.weekday() in weekdays)
-                               and (allowed is None or slug in allowed)),
-                "allowedToday": sorted(allowed) if allowed is not None else [],
+                               and (allowed is None
+                                    or (slug in {promo_caps.slot_parts(token)[0]
+                                                 for token in allowed}
+                                        and decision.get("remaining") != 0))),
+                "allowedToday": (sorted({promo_caps.slot_parts(token)[0] for token in allowed})
+                                 if allowed is not None else []),
+                "postsToday": decision.get("posts", 0),
+                "capRemaining": decision.get("remaining"),
                 # When this campaign's turn in THIS group comes round again,
                 # for a row the cap holds back today. None whenever there is no
                 # such day to name: the campaign posts today, the group is not
                 # capped, or the rotation is switched off and it never returns.
-                "nextDay": (rotation_of(jid, decision, day, rotate) or {})
+                "nextDay": (rotation_of(m, jid, decision, day, rotate) or {})
                            .get("nextDay", {}).get(slug),
                 "weekly": [str(token) for token in (weekly_jids.get(jid) or [])],
             }
@@ -603,7 +638,9 @@ def overview(day):
 
     campaigns = campaign_records(day, include_assets=False)
     rows = group_rows(day)
-    planned = sum(len(row["allowedToday"]) for row in rows if row["status"] == "active")
+    # Posts, not campaigns: a group's slots are what its day holds, so a campaign
+    # posting twice to a group counts twice.
+    planned = sum(len(row["allowedSlots"]) for row in rows if row["status"] == "active")
 
     return {
         "date": day.isoformat(),

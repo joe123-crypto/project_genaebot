@@ -777,7 +777,8 @@ while after a picture is replaced.
 
 How many ads a group got used to be an accident of how many promos listed it: a
 group in six of the eight campaigns took six ads a day whatever its appetite.
-Each group now has a **daily allowance**:
+Each group now has a **daily allowance of posts** -- cap 4 means four ads that
+day, whichever campaigns and schedule entries they come from:
 
 - the operator's `activity` tier picks a band -- `busy` 6-10, `normal` 4-6,
   `quiet` 1-3 (`defaults.bands`, and `daily_cap` on a group overrides the band
@@ -797,11 +798,20 @@ appliance-repairs ad contributes nothing either, because its `AR` prefix is
 deliberately absent from the plugin's `AD_REF_PREFIXES` (that link points at the
 repair shop's own number, so those replies never reach the bot).
 
-When a group's cap is smaller than the number of campaigns targeting it,
-`workspace/lib/promo_caps.py` picks the day's winners by **rotation**: a window
-of `cap` entries over the group's fixed circular order, sliding by one per day,
-so across one cycle every campaign gets exactly `cap` turns and none starves. It
-is a pure function of `(day, jid, promo set, cap)` -- identical in every cron
+When a group's cap is smaller than the posts its campaigns have scheduled for
+it, `workspace/lib/promo_caps.py` picks the day's winners by **rotation** over
+**post slots**. A slot is `"<campaign>:<entry>"`, one scheduled run that would
+post to that group that day (`console_campaigns.occurrences_for_day` works out
+which entries run, so a paused entry, a skipped date or an off weekday asks for
+nothing). Today's winners are a window of `cap` slots over the group's fixed
+circular order, sliding by one per day, so across one cycle every slot gets
+exactly `cap` turns and none starves. A campaign running three entries asks for
+three slots and takes proportionally more turns than one running a single entry.
+The order is keyed on the *campaign*, so a campaign posting once a day sits
+exactly where it did when the cap counted campaigns -- moving to posts reshuffled
+nobody's day.
+
+It is a pure function of `(day, jid, slot set, cap)` -- identical in every cron
 process, needing no shared state and no lock, which matters because
 `json_store` is last-writer-wins and the eight crons can overlap.
 A switched-off campaign takes no turns, so pausing one hands its slots to the
@@ -811,12 +821,37 @@ are switched off comes from the resolved config the run has already read, so the
 caps never guess at it -- and `promo_caps` deliberately has no way to work it
 out for itself.
 
+Arrival order decides nothing. A campaign that runs first but holds none of
+today's slots does not post, which is what keeps the turns fair however the
+schedule is laid out.
+
+#### The post ledger
+
+The rotation is a *prediction*, made from the config as a run read it.
+`workspace/lib/promo_posts.py` is the account of what actually went out, and the
+ceiling that cannot be argued with: one file per day,
+`runtime/promo-caps/posts/<YYYY-MM-DD>.json`, holding each group's `posts` count
+and a `by` map keyed on the slot that took each one. Every run claims a post
+under the file's lock immediately before sending -- `json_store.locked_update_json`
+re-reads inside the lock, so overlapping crons cannot both take the last one --
+and gives it back if the send then does not happen (no permission to post, a
+hard failure, a line that went offline). A post is claimed *before* the send, not
+counted after it: a claim lost to a crash costs a group one ad, where a count
+lost to one would cost it the cap.
+
+That is what holds the cap when the day changes under a run: a re-run after a
+crash, an operator adding a schedule entry at noon, a campaign switched on
+mid-day, a cap that moved down with the group's reply score. The group's number
+is the group's number.
+
 Caps are **on** (`defaults.caps_enabled` is `true` in `settings/defaults`), and
-the engine fails open: a config it cannot read logs a warning and sends to every
-eligible group. Preview the allowances with
-`./workspace/bin/list-groups --caps` (and `--date YYYY-MM-DD` for another day) or
-a promo's `--dry-run`, which prints each group's tier, cap, reply score and the
-campaigns today's rotation gives the allowance to. With every group left at the
+the engine fails open at both layers: a config it cannot read logs a warning and
+sends to every eligible group, and a ledger it cannot read or write logs a
+warning naming the group and posts anyway (so a group can exceed its cap during
+a filesystem failure -- the alternative is a day with no ads at all). Preview the
+allowances with `./workspace/bin/list-groups --caps` (and `--date YYYY-MM-DD` for
+another day) or a promo's `--dry-run`, which prints each group's tier, cap, posts
+already used and the slots today's rotation gives the rest to. With every group left at the
 `normal` default and no reply history, turning caps on cuts the daily total by
 roughly 15%: the seven daily lists hold 99 sends, and a measured Friday (when
 the Mon/Wed/Fri weekly group posts) goes from 101 ads to 86. The band *floor*

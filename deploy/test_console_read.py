@@ -43,11 +43,12 @@ WRITE_KEY = "GCP_SERVICE_ACCOUNT_WRITE_B64"
 GROUP_KEYS = {
     "jid", "name", "source", "status", "activity", "account", "dailyCapOverride",
     "promos", "pausedPromos", "weekly", "note", "cap", "replyScore", "allowedToday", "metrics",
-    "rotation",
+    "rotation", "allowedSlots", "postsToday", "capRemaining", "postedBy",
 }
 PREVIEW_KEYS = {
     "jid", "name", "account", "contactNumber", "ref", "variant", "caption",
     "cap", "paused", "sendsToday", "allowedToday", "nextDay", "weekly",
+    "postsToday", "capRemaining",
 }
 CAMPAIGN_KEYS = {
     "slug", "name", "cron", "hour", "minute", "timezone",
