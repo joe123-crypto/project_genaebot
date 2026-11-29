@@ -599,6 +599,57 @@ def schedule_minutes(campaign, day):
     return occurrence[1] if occurrence else None
 
 
+def occurrences_for_day(campaign, day):
+    """The schedule entries of ``campaign`` that would run on ``day``: the posts
+    it asks a group for that day, as ``promo_caps`` slots.
+
+    ``day`` is a displayed (Africa/Harare) date, the one the caps are evaluated
+    for.
+
+    ``console_schedule_entries.entries`` synthesises a ``"primary"`` entry for a
+    campaign that has no independent ones, and its ``allowed`` rejects a deleted
+    or switched-off campaign, a paused entry and a date in its ``skipDates``.
+    What ``allowed`` does NOT check is a campaign-level schedule's weekdays --
+    for a campaign without entries it answers on the key alone, because the
+    weekday gate lives in :func:`run_campaign` -- so that check is applied here,
+    through :func:`schedule_occurrence`. Without it a Sunday-only campaign would
+    be handed a post slot every day and spend six of them on nothing; with a raw
+    weekday comparison instead, a campaign whose own timezone puts its occurrence
+    on the next displayed day would lose the slot it is about to use.
+
+    Imported late: console_schedule_entries imports this module."""
+    import console_schedule_entries
+
+    entries = console_schedule_entries.entries(campaign)
+    if "scheduleEntries" not in campaign:
+        try:
+            if schedule_occurrence(campaign, day) is None:
+                return []
+        except (KeyError, TypeError, ValueError):
+            return list(entries)
+    running = []
+    for key in entries:
+        try:
+            if console_schedule_entries.allowed(campaign, key, day):
+                running.append(key)
+        except Exception:
+            # An entry whose cron this validator cannot read is still registered
+            # on the gateway and can still fire, so give it its post rather than
+            # starving it on every capped group.
+            running.append(key)
+    return running
+
+
+def occurrences_by_campaign(membership, day):
+    """``{slug: [entry, ...]}`` for every console campaign, for one day.
+
+    Campaigns absent from this map -- anything not configured through the console
+    -- are read by :func:`promo_caps.slots_for` as one primary post a day, which
+    is what every campaign did before schedule entries existed."""
+    return {slug: occurrences_for_day(campaign, day)
+            for slug, campaign in definitions(membership).items()}
+
+
 def definitions(membership):
     return {slug: data for slug, data in (membership.get("promos") or {}).items() if data.get("kind") == "console"}
 
