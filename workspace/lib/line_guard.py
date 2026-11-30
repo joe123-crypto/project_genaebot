@@ -20,6 +20,10 @@ the send loop in :mod:`promo_broadcast` consults before every post:
 * **One sender per line, spaced.** A lock per account, so two campaigns never
   post from one line at once, and a random 1-2x ``PROMO_LINE_MIN_SPACING_SECONDS``
   (default 45, so 45-90 s) between any two posts from it, across runs.
+* **Warm-up.** A line the health journal shows WhatsApp refused (401/403) gets
+  0 posts a day for three days after it reconnects, then 10, 20, 40, then its
+  normal budget (:data:`WARMUP_RAMP`). ``PROMO_LINE_DAILY_BUDGET_<ACCOUNT>``
+  overrides it.
 * **Holds.** ``runtime/promo-lines/holds/<account>.json`` stops a line until a
   time. One is written when WhatsApp rate-limits or restricts a send, and when
   the gateway's health journal (``runtime/whatsapp-health``) shows the line
@@ -79,6 +83,12 @@ FLAP_HOLD_SECONDS = 6 * 3600
 RESTART_QUIET_SECONDS = 45 * 60
 # How far back the health journal is read.
 HEALTH_LOOKBACK_SECONDS = 48 * 3600
+# A line WhatsApp refused comes back slowly: posts allowed on each day after it
+# reconnects (day 0 is the day of the first connect after the refusal), then the
+# normal budget. The health journal keeps 14 days, which bounds how far back a
+# refusal is found.
+WARMUP_RAMP = (0, 0, 0, 10, 20, 40)
+WARMUP_LOOKBACK_SECONDS = 14 * 86400
 
 
 def _warn(message):
@@ -193,23 +203,56 @@ class Guard:
                 % (h1, m1, h2, m2, self.zone.key, local.strftime("%H:%M")))
 
     # ------------------------------------------------------------ budget ----
+    def _env_budget(self, key):
+        """``(set, value)`` for one budget variable; value None means ``off``."""
+        raw = self.env.get(key)
+        if raw in (None, ""):
+            return False, None
+        if raw.strip().lower() == "off":
+            return True, None
+        try:
+            value = int(raw)
+        except ValueError:
+            value = -1
+        if value >= 0:
+            return True, value
+        _warn("ignoring %s=%r" % (key, raw))
+        return False, None
+
     def budget(self, account):
         """Posts a day allowed from ``account``, or None for no limit."""
         name = "PROMO_LINE_DAILY_BUDGET_%s" % _account_file(account).upper().replace("-", "_")
-        for key in (name, "PROMO_LINE_DAILY_BUDGET"):
-            raw = self.env.get(key)
-            if raw in (None, ""):
-                continue
-            if raw.strip().lower() == "off":
-                return None
-            try:
-                value = int(raw)
-            except ValueError:
-                value = -1
-            if value >= 0:
-                return value
-            _warn("ignoring %s=%r" % (key, raw))
-        return DEFAULT_DAILY_BUDGET
+        found, value = self._env_budget(name)
+        if found:
+            return value  # set for this line: wins over the warm-up
+        found, value = self._env_budget("PROMO_LINE_DAILY_BUDGET")
+        base = value if found else DEFAULT_DAILY_BUDGET
+        ramp, _ = self.warmup(account)
+        if ramp is None:
+            return base
+        return ramp if base is None else min(ramp, base)
+
+    def warmup(self, account):
+        """``(posts allowed today, why)`` while ``account`` is warming up after
+        WhatsApp refused it, else ``(None, None)``."""
+        now = self.now()
+        events = self._events(account, now - WARMUP_LOOKBACK_SECONDS)
+        refused = [e for e in events if e.get("event") in ("setup_failure", "disconnected")
+                   and not e.get("planned")
+                   and (e.get("statusCode") in REFUSED_STATUS or e.get("reason") in REFUSED_REASONS)]
+        if not refused:
+            return None, None
+        since = refused[-1]["_at"]
+        back = next((e for e in events if e.get("event") == "connected" and e["_at"] > since), None)
+        if back is None:
+            return 0, ("refused at %s and not reconnected since"
+                       % _stamp(since, self.zone))
+        days = (datetime.datetime.fromtimestamp(now, self.zone).date()
+                - datetime.datetime.fromtimestamp(back["_at"], self.zone).date()).days
+        if days >= len(WARMUP_RAMP):
+            return None, None
+        return WARMUP_RAMP[days], ("warming up after being refused: day %d since it "
+                                   "reconnected at %s" % (days, _stamp(back["_at"], self.zone)))
 
     def _ledger(self, day):
         return os.path.join(self.dir, "sends", "%s.json" % day.isoformat())
@@ -476,9 +519,11 @@ def main(argv):
         print("window: %s" % (guard.window_closed() or "open"))
         for account in accounts:
             budget = guard.budget(account)
-            print("%s: %s; %d/%s posts today" % (
+            _, warming = guard.warmup(account)
+            print("%s: %s; %d/%s posts today%s" % (
                 account, guard.blocked(account) or "may post",
-                guard.sent_today(today, account), "-" if budget is None else budget))
+                guard.sent_today(today, account), "-" if budget is None else budget,
+                " (%s)" % warming if warming else ""))
         return 0
     sys.stderr.write("usage: line_guard.py status [account...] | clear <account>...\n")
     return 2

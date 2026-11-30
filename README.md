@@ -410,6 +410,7 @@ every post, whichever campaign or schedule entry is running:
 | One sender per line | Two campaigns never post from one line at once; 45-90 s between any two posts from it | `PROMO_LINE_MIN_SPACING_SECONDS` (45), `PROMO_LINE_TURN_WAIT_SECONDS` (600) |
 | Hold after a WhatsApp limit | 48 h on the line when a send comes back rate-limited or restricted (it used to stop only that run) | |
 | Hold when the line is refused | 48 h after the health journal records a 401/403 or logged-out | |
+| Warm-up after a refusal | 0 posts a day for 3 days after the line reconnects, then 10, 20, 40, then the normal limit | `PROMO_LINE_DAILY_BUDGET_<ACCOUNT>` overrides it |
 | Hold when the line flaps | 6 h after 4 or more 428/5xx drops within an hour | |
 | Quiet after a restart | 45 min from a line's first connect after a gateway restart (not after a watchdog reconnect) | |
 

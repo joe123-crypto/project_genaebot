@@ -223,6 +223,48 @@ class HealthTests(GuardTestCase):
         self.assertIsNone(guard.blocked("default"))
 
 
+class WarmupTests(GuardTestCase):
+    """A line WhatsApp refused comes back at 0, 0, 0, 10, 20, 40, then normal."""
+
+    REFUSED = datetime.datetime(2026, 11, 29, 17, 34, tzinfo=UTC).timestamp()
+
+    def test_no_refusal_no_warmup(self):
+        self.journal({"at": MORNING - 3600, "event": "connected", "runId": "r"})
+        guard = self.guard()
+        self.assertEqual(guard.warmup("default"), (None, None))
+        self.assertEqual(guard.budget("default"), lg.DEFAULT_DAILY_BUDGET)
+
+    def test_refused_and_not_back_is_zero(self):
+        self.journal({"at": self.REFUSED, "event": "setup_failure", "statusCode": 403})
+        guard = self.guard()
+        self.assertEqual(guard.budget("default"), 0)
+        self.assertIn("not reconnected", guard.warmup("default")[1])
+        self.assertEqual(guard.budget("ads"), lg.DEFAULT_DAILY_BUDGET)
+
+    def test_the_ramp_counts_days_from_the_reconnect(self):
+        back = datetime.datetime(2026, 12, 2, 7, 0, tzinfo=UTC).timestamp()  # 09:00 CAT
+        self.journal({"at": self.REFUSED, "event": "setup_failure", "statusCode": 403},
+                     {"at": back, "event": "connected", "runId": "relinked"})
+        guard = self.guard()
+        seen = []
+        for day in range(8):
+            self.clock.at = back + day * 86400 + 3 * 3600
+            seen.append(guard.budget("default"))
+        self.assertEqual(seen, [0, 0, 0, 10, 20, 40, 60, 60])
+
+    def test_a_lower_global_budget_still_wins_and_a_line_setting_overrides(self):
+        back = MORNING - 4 * 86400
+        self.journal({"at": back - 3600, "event": "disconnected", "statusCode": 401},
+                     {"at": back, "event": "connected", "runId": "r"})
+        self.assertEqual(self.guard(PROMO_LINE_DAILY_BUDGET="15").budget("default"), 15)
+        self.assertEqual(self.guard(PROMO_LINE_DAILY_BUDGET_DEFAULT="50").budget("default"), 50)
+
+    def test_planned_stops_are_not_refusals(self):
+        self.journal({"at": MORNING - 3600, "event": "disconnected", "statusCode": 401,
+                      "planned": True})
+        self.assertEqual(self.guard().warmup("default"), (None, None))
+
+
 class TurnTests(GuardTestCase):
     def test_posts_from_one_line_are_spaced_across_runs(self):
         guard = self.guard()
