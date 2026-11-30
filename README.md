@@ -391,6 +391,49 @@ account, which a GitHub runner has no way to have, and that is why the first
 release after this migration failed its own gate with the gateway healthy. See
 *The release gates' read-scoped token* in `deploy/railway/README.md`.
 
+### Per-line guard (since the 2026-11-29 ban)
+
+WhatsApp refused the default line (+263785632943) with a 403 at 17:34 UTC on
+2026-11-29. In the week before, the gateway sent well over 500 picture ads a day
+to ~140 groups, at up to 80 an hour, including every night between midnight and
+07:00 Harare time. The line was also reconnecting 15-20 times a day and logged a
+burst of `Bad MAC` session errors in the hour before. Each campaign was within
+its own settings. Nothing limited what the LINE did in total.
+
+`workspace/lib/line_guard.py` does that now. The send engine asks it before
+every post, whichever campaign or schedule entry is running:
+
+| Guard | Default | Setting (gateway env) |
+|---|---|---|
+| Send window | 07:30-20:00 Africa/Harare; a run outside it sends nothing, and a run still going at 20:00 stops | `PROMO_SEND_WINDOW` (`HH:MM-HH:MM` or `off`), `PROMO_SEND_WINDOW_TZ` |
+| Posts per line per day | 60, counted across every campaign; if the count can't be read, nothing is sent | `PROMO_LINE_DAILY_BUDGET`, `PROMO_LINE_DAILY_BUDGET_<ACCOUNT>` (`0` pauses that line, `off` removes the limit) |
+| One sender per line | Two campaigns never post from one line at once; 45-90 s between any two posts from it | `PROMO_LINE_MIN_SPACING_SECONDS` (45), `PROMO_LINE_TURN_WAIT_SECONDS` (600) |
+| Hold after a WhatsApp limit | 48 h on the line when a send comes back rate-limited or restricted (it used to stop only that run) | |
+| Hold when the line is refused | 48 h after the health journal records a 401/403 or logged-out | |
+| Hold when the line flaps | 6 h after 4 or more 428/5xx drops within an hour | |
+| Quiet after a restart | 45 min from a line's first connect after a gateway restart (not after a watchdog reconnect) | |
+
+Holds live in `runtime/promo-lines/holds/<account>.json` and the day's counts
+in `runtime/promo-lines/sends/<YYYY-MM-DD>.json`. A deferred group is not marked
+sent and there is no catch-up, as with an offline line. The health checks read
+the gateway's own journal, `runtime/whatsapp-health/` (see "Advertising stability
+trial"). That journal doesn't record `Bad MAC` errors, so those don't trigger a
+hold by themselves.
+
+```bash
+# What the guard says about each line now.
+railway ssh -- runuser -u joseph -- \
+  python3 /home/joseph/.openclaw/workspace/lib/line_guard.py status default ads
+# Lift a hold once the phone has been checked.
+railway ssh -- runuser -u joseph -- \
+  python3 /home/joseph/.openclaw/workspace/lib/line_guard.py clear ads
+```
+
+The guard is on wherever `RAILWAY_DEPLOYMENT_ID` is set, which is every Railway
+container. `PROMO_LINE_GUARD=on` turns it on elsewhere and `PROMO_LINE_GUARD=off`
+turns it off. A campaign's `--dry-run` prints `line guard: on (...)` or
+`line guard: off`. Check that after a release.
+
 ### Send spacing and the start jitter
 
 The shared engine spaces consecutive group sends by a **random 20-60 s gap**
@@ -780,8 +823,9 @@ group in six of the eight campaigns took six ads a day whatever its appetite.
 Each group now has a **daily allowance of posts** -- cap 4 means four ads that
 day, whichever campaigns and schedule entries they come from:
 
-- the operator's `activity` tier picks a band -- `busy` 6-10, `normal` 4-6,
-  `quiet` 1-3 (`defaults.bands`, and `daily_cap` on a group overrides the band
+- the operator's `activity` tier picks a band -- `busy` 2-3, `normal` 1-2,
+  `quiet` 1 by default since the 2026-11-29 ban, down from 6-10 / 4-6 / 1-3
+  (`defaults.bands`, where a stored value still wins, and `daily_cap` on a group overrides the band
   outright);
 - the **ad-reply signal the bot already records** moves the cap inside that
   band. `runtime/public-service-gate/ad-refs.json` counts inbound DMs carrying an

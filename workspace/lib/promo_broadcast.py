@@ -73,6 +73,7 @@ import json_store
 from gateway_campaign import active_client, campaign_transport
 import ad_assets
 import campaign_clicks
+import line_guard
 import operator_config
 import promo_config
 import promo_posts
@@ -797,7 +798,9 @@ def _print_dry_run(jids, weekly, weekday, sent_map, today, image_path, rotating,
 # ----------------------------------------------------------- send spacing ----
 DEFAULT_SEND_DELAY_MIN = 20.0
 DEFAULT_SEND_DELAY_MAX = 60.0
-# Floor for a gap squeezed to fit a short job timeout (see fit_gap_bounds).
+# Floor for a gap squeezed to fit a short job timeout (see fit_gap_bounds). On a
+# live gateway line_guard separately holds 45-90 s between any two posts from
+# one line, whatever these gaps come out as.
 MIN_SEND_DELAY = 5.0
 # Wall-clock budgeted per send when planning a run. Observed sends take ~7 s;
 # the margin covers a slow gateway without being as pessimistic as the 180 s
@@ -1118,7 +1121,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
               send_delay_min=None, send_delay_max=None, rng=None, sleep=None,
               cron_timeout=None, start_jitter=None,
               caps=_PROBE_CAPS, account_status=None,
-              resolve_config=None, run_day=None, cap_day=None, text_only=False):
+              resolve_config=None, run_day=None, cap_day=None, text_only=False,
+              guard=None):
     """Resolve targets, skip groups already sent today (and weekly-limited groups
     off their configured weekday), then send the advert to each pending group,
     committing state per group so a crash or retry never double-posts. Returns a
@@ -1165,7 +1169,11 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     ``rng`` (anything with a ``uniform`` method, default the ``random`` module)
     and ``sleep`` (default ``time.sleep``) are injectable for tests.
     ``cron_timeout`` is the job timeout to fit the run inside; None disables the
-    fit."""
+    fit.
+
+    ``guard`` is the per-line guard (:mod:`line_guard`): send window, daily
+    budget per WhatsApp line, one sender per line and holds. Default
+    :func:`line_guard.default_guard`, which is only active on Railway."""
     args = sys.argv[1:] if argv is None else argv
     show_refs = "--refs" in args
     dry = "--dry-run" in args or show_refs
@@ -1329,6 +1337,15 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                        day=day, variant_images=variant_images,
                        cap_decisions=cap_decisions, promo=promo_key(promo_name),
                        account_for=account_for, number_for=number_for)
+        dry_guard = guard or line_guard.default_guard()
+        print("[dry-run] line guard: %s" % dry_guard.describe)
+        closed = dry_guard.window_closed()
+        if closed:
+            print("[dry-run] a live run now would send nothing: %s" % closed)
+        for account in sorted({account_for(j) for j in pending}):
+            why = dry_guard.blocked(account)
+            if why:
+                print("[dry-run] %s" % why)
         return 0
 
     if not pending:
@@ -1337,6 +1354,16 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
 
     rng = rng or random
     sleep = sleep or time.sleep
+    guard = guard or line_guard.default_guard(sleep=sleep, rng=rng)
+    closed = guard.window_closed()
+    if closed:
+        # Checked before the start jitter too, so a run that fires at night
+        # doesn't sleep first and then send nothing anyway.
+        sys.stderr.write("DEFERRED %d targets: %s. No automatic catch-up.\n"
+                         % (len(pending), closed))
+        print("SENT 0/%d (queued 0, skipped 0, failures 0, deferred %d, capped 0)"
+              % (len(pending), len(pending)))
+        return 0
     jitter_bound = start_jitter_bound(start_jitter)
 
     gap_min, gap_max = send_gap_bounds(send_delay, send_delay_min, send_delay_max)
@@ -1370,6 +1397,11 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     accounts = {account_for(jid) for jid in pending}
     connected = check_accounts(accounts)
     unavailable = {account for account in accounts if connected.get(account) is not True}
+    for account in sorted(accounts - unavailable):
+        why = guard.blocked(account)
+        if why:
+            sys.stderr.write("LINE GUARD: %s\n" % why)
+            unavailable.add(account)
     failures = 0
     skipped = 0
     deferred = 0
@@ -1391,9 +1423,15 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         # Set per group, so a release below can never give back a slot this
         # iteration did not take.
         reserved = False
+        line_reserved = False
         if account in unavailable:
             deferred += 1
             continue
+        closed = guard.window_closed()
+        if closed:
+            sys.stderr.write("LINE GUARD: stopping, %s.\n" % closed)
+            deferred += len(pending) - position
+            break
         if attempted > 0:
             # Random (not fixed) gap between send attempts: a metronome-regular
             # cadence is what WhatsApp spam detection reportedly flags. State is
@@ -1434,8 +1472,27 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                         % (jid, cap, slot_token))
                     continue
                 reserved = True
-            ok, out = send_ad(jid, caption, variant_images.get(idx, image_path),
-                              account=account)
+            # The line's own budget, shared by every campaign that posts from
+            # it. Fails closed: no count, no post.
+            granted, why = guard.reserve(ledger_day, account, slot_token)
+            if not granted:
+                if reserved:
+                    promo_posts.release(ledger_day, jid, slot_token)
+                unavailable.add(account)
+                deferred += 1
+                sys.stderr.write("LINE GUARD: %s; deferring its remaining groups.\n" % why)
+                continue
+            line_reserved = True
+            with guard.turn(account) as my_turn:
+                if my_turn:
+                    ok, out = send_ad(jid, caption, variant_images.get(idx, image_path),
+                                      account=account)
+            if not my_turn:
+                if reserved:
+                    promo_posts.release(ledger_day, jid, slot_token)
+                guard.release(ledger_day, account, slot_token)
+                deferred += 1
+                continue
         attempted += 1
         if not ok and is_account_limited(out):
             # WhatsApp is limiting this line (see ACCOUNT_LIMIT_MARKERS): stop
@@ -1443,8 +1500,14 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             # not marked sent; other accounts keep their turn.
             if reserved:
                 promo_posts.release(ledger_day, jid, slot_token)
+            if line_reserved:
+                guard.release(ledger_day, account, slot_token)
             failures += 1
             unavailable.add(account)
+            # Not just this run: every campaign on this line stops until the
+            # hold expires or an operator clears it.
+            guard.hold(account, line_guard.LIMITED_HOLD_SECONDS,
+                       "WhatsApp limited a send to %s" % jid)
             sys.stderr.write(
                 "HALTED account %r: WhatsApp is limiting it; no more sends from it "
                 "this run. Last target %s:\n%s\n" % (account, jid, out))
@@ -1484,11 +1547,15 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             # automatically. Raw error kept in the log so misclassification shows.
             if reserved:
                 promo_posts.release(ledger_day, jid, slot_token)
+            if line_reserved:
+                guard.release(ledger_day, account, slot_token)
             skipped += 1
             sys.stderr.write("SKIPPED (no permission to post) %s:\n%s\n" % (jid, out))
         else:
             if reserved:
                 promo_posts.release(ledger_day, jid, slot_token)
+            if line_reserved:
+                guard.release(ledger_day, account, slot_token)
             failures += 1
             sys.stderr.write("SEND FAILED for %s:\n%s\n" % (jid, out))
 

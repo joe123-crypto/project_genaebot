@@ -25,7 +25,7 @@ Schema (``version: 1``)::
       "defaults": {"activity": "normal", "caps_enabled": false,
                    "rotation_enabled": true,   # absent means true
                    "contact_account": "ads",
-                   "bands": {"busy": [6, 10], "normal": [4, 6], "quiet": [1, 3]},
+                   "bands": {"busy": [2, 3], "normal": [1, 2], "quiet": [1, 1]},
                    "accounts": {"default": {"number": "+263785632943"},
                                 "ads": {"number": "+2637..."}}},
       "promos": {"cv": {"comment": "...", "weekly_comment": "..."}, ...},
@@ -70,7 +70,9 @@ import promo_broadcast
 STATUSES = ("active", "on-hold", "admin-only", "not-a-member")
 SOURCES = ("whatsapp", "operator", "git")
 DEFAULT_ACTIVITY = "normal"
-DEFAULT_BANDS = {"busy": (6, 10), "normal": (4, 6), "quiet": (1, 3)}
+# Posts a day per group. Lowered from 6-10 / 4-6 / 1-3 after the default line
+# was banned on 2026-11-29; bands stored in settings/defaults override these.
+DEFAULT_BANDS = {"busy": (2, 3), "normal": (1, 2), "quiet": (1, 1)}
 # The bot's original WhatsApp line. A group with no explicit ``account`` is
 # advertised from, and advertises, this line; a second line is tagged per group
 # under ``defaults.accounts`` so the group-load can be split across two numbers.
