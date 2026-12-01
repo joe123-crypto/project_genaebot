@@ -348,7 +348,10 @@ QR for a new link. `whatsapp-web-version.mjs` reads the live `client_revision` f
 lookup for a minute so a reconnect storm makes one request, and falls back to the
 upstream constant. `GENAIE_WHATSAPP_WEB_VERSION=0` restores upstream behaviour. The
 patch anchor is checked like the others, so an upstream rewrite fails visibly instead
-of silently leaving the stale version in place.
+of silently leaving the stale version in place. The resolver logs
+`[whatsapp-version] opening WhatsApp Web sockets with revision <n>` once per
+revision, so a refused handshake can be told apart from a patch that never
+applied; see the root README's WhatsApp Web client version section.
 
 Durable state is a Railway volume at `/home/joseph/.openclaw` (seeded once from the local
 Docker volumes). Seed mode (`OPENCLAW_SEED_MODE=1`) idles the container so state can be

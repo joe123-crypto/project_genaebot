@@ -17,9 +17,10 @@ function resolver(responses, overrides = {}) {
     if (next instanceof Error) throw next;
     return next;
   };
-  const warnings = [];
-  return { calls, warnings,
-    resolve: createWhatsAppWebVersionResolver({ fetchImpl, warn: (m) => warnings.push(m), ...overrides }) };
+  const warnings = [], notices = [];
+  return { calls, warnings, notices,
+    resolve: createWhatsAppWebVersionResolver({ fetchImpl, warn: (m) => warnings.push(m),
+      info: (m) => notices.push(m), ...overrides }) };
 }
 
 test('the live client revision reaches the socket', async () => {
@@ -27,6 +28,19 @@ test('the live client revision reaches the socket', async () => {
   assert.deepEqual(await resolve(fallback), { version: [2, 3000, 1056685290] });
   assert.equal(calls[0].url, 'https://web.whatsapp.com/sw.js');
   assert.equal(calls[0].options.headers['sec-fetch-site'], 'none');
+});
+
+test('the revision in use is stated once, so a silent patch is not mistaken for none', async () => {
+  let clock = 0;
+  const { resolve, notices } = resolver([sw(1056685290), sw(1056685290), sw(1056685291)], { now: () => clock });
+  await resolve(fallback);
+  assert.deepEqual(notices, ['[whatsapp-version] opening WhatsApp Web sockets with revision 1056685290.']);
+  clock += 7 * 3_600_000;
+  await resolve(fallback);
+  assert.equal(notices.length, 1, 'the same revision must not be repeated');
+  clock += 7 * 3_600_000;
+  await resolve(fallback);
+  assert.match(notices[1], /revision 1056685291\./);
 });
 
 test('a resolved revision is reused until its TTL expires', async () => {

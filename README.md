@@ -1751,6 +1751,20 @@ lookup, which is no worse than before. Set `GENAIE_WHATSAPP_WEB_VERSION=0` to ke
 the upstream behaviour. Because the revision is read at connect time, a future
 WhatsApp bump needs no redeploy.
 
+The resolver states the revision it settled on once, and again whenever it
+changes:
+
+```
+[whatsapp-version] opening WhatsApp Web sockets with revision 1056699981.
+```
+
+Read that line before anything else when a handshake is refused. It separates
+three cases a silent resolver cannot: the line present means the live revision
+reached the socket, so look elsewhere; `live WhatsApp Web revision unavailable`
+means the adapter is patched but could not read `sw.js` and fell back to the
+bundled constant; neither line means the load hook never reached the adapter,
+so the patch anchor or the module path is what to check.
+
 ### Gateway commands
 
 Runtime and user operations go through approved commands rather than hand-edited
