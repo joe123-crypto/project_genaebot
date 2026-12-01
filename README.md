@@ -1727,6 +1727,30 @@ before updating OpenClaw. Do not delete the identity archive during a
 relink, or copy Signal session/key files between accounts. Verify reception with
 an outside-number DM and its reply, rather than channel status alone.
 
+### WhatsApp Web client version
+
+WhatsApp refuses a retired web client during setup. The symptom is
+`[whatsapp] Web connection closed during setup (status 403)` or `(status 405)`,
+retried to exhaustion and then a terminal disconnect, with no QR for a new link:
+`web.login.start` answers normally but carries no `qrDataUrl`, so the console says
+`Could not generate a WhatsApp QR`. It affects relinking and fresh pairing alike,
+on any account and with or without saved credentials.
+
+The adapter opened every socket with Baileys' `fetchLatestBaileysVersion()`, which
+reads Baileys' own repository constant rather than WhatsApp. That constant goes stale
+between Baileys releases -- on 2026-12-01 it still declared revision `1043857760`
+while WhatsApp served `1056685290`, and every bundled Baileys from
+`@openclaw/whatsapp` 2026.9.9 through 2026.12.1-beta.4 carried the same stale value,
+so no OpenClaw upgrade repairs it.
+
+`whatsapp-web-version.mjs` resolves the live `client_revision` from
+`https://web.whatsapp.com/sw.js` and the loader passes it to the socket. A resolved
+revision is cached for six hours; a failed lookup is held for a minute so a
+twelve-attempt reconnect storm makes one request, and falls back to the upstream
+lookup, which is no worse than before. Set `GENAIE_WHATSAPP_WEB_VERSION=0` to keep
+the upstream behaviour. Because the revision is read at connect time, a future
+WhatsApp bump needs no redeploy.
+
 ### Gateway commands
 
 Runtime and user operations go through approved commands rather than hand-edited
