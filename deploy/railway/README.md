@@ -340,6 +340,16 @@ checks its patch anchors against the pinned OpenClaw version. See the root
 README's WhatsApp reception troubleshooting before upgrading OpenClaw; a healthy
 channel status alone does not verify inbound messages and replies.
 
+The same loader resolves the WhatsApp Web client version. Upstream opens each socket
+with the version constant Baileys publishes for itself, which WhatsApp rejects once
+that build is retired -- `Web connection closed during setup (status 403/405)`, and no
+QR for a new link. `whatsapp-web-version.mjs` reads the live `client_revision` from
+`web.whatsapp.com/sw.js` at connect time, caches it for six hours, holds a failed
+lookup for a minute so a reconnect storm makes one request, and falls back to the
+upstream constant. `GENAIE_WHATSAPP_WEB_VERSION=0` restores upstream behaviour. The
+patch anchor is checked like the others, so an upstream rewrite fails visibly instead
+of silently leaving the stale version in place.
+
 Durable state is a Railway volume at `/home/joseph/.openclaw` (seeded once from the local
 Docker volumes). Seed mode (`OPENCLAW_SEED_MODE=1`) idles the container so state can be
 pushed via the CLI; auto-seed extracts `openclaw-state.tgz` / `runtime-seed.tgz` from the

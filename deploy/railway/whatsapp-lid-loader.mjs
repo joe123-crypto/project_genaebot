@@ -12,6 +12,7 @@ const DISCOVERY_HELPER = new URL('./whatsapp-group-discovery.mjs', import.meta.u
 const ACTIVITY_HELPER = new URL('./whatsapp-group-activity.mjs', import.meta.url).href;
 const ACTIONS_HELPER = new URL('./whatsapp-group-actions.mjs', import.meta.url).href;
 const TAKEOVER_HELPER = new URL('./whatsapp-human-takeover.mjs', import.meta.url).href;
+const WEB_VERSION_HELPER = new URL('./whatsapp-web-version.mjs', import.meta.url).href;
 const CACHE_MARKER = '// GENAIE_WHATSAPP_EXPIRED_CACHE_CLEANUP_V1';
 const CACHE_START = '\t\tif (started || closed) return;\n\t\tstarted = true;\n\t\tconst listen = (event, listener) => {';
 const FROM = 'const from = group ? remoteJid : await socketSession.resolveInboundJid(remoteJid);';
@@ -181,6 +182,15 @@ export function patchWhatsAppTargets(source) {
 `);
 }
 
+export function patchWhatsAppWebVersion(source) {
+  const marker = '// GENAIE_WHATSAPP_WEB_VERSION_V1';
+  if (source.includes(marker)) return source;
+  const anchor = 'const { version } = await fetchLatestBaileysVersion();';
+  if (source.split(anchor).length !== 2) throw new Error('WhatsApp web version contract changed; review adapter before upgrading');
+  return `${marker}\nimport { createWhatsAppWebVersionResolver as genaieCreateWhatsAppWebVersionResolver } from ${JSON.stringify(WEB_VERSION_HELPER)};\nconst genaieResolveWhatsAppWebVersion = genaieCreateWhatsAppWebVersionResolver();\n` + source
+    .replace(anchor, 'const { version } = await genaieResolveWhatsAppWebVersion(fetchLatestBaileysVersion);');
+}
+
 registerHooks({
   load(url, context, nextLoad) {
     const result = nextLoad(url, context);
@@ -191,7 +201,7 @@ registerHooks({
       if (version !== SUPPORTED_WHATSAPP_VERSION) throw new Error(`WhatsApp compatibility code requires adapter ${SUPPORTED_WHATSAPP_VERSION}; review the patch before upgrading`);
       checkedPackages.add(packageUrl);
     }
-    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : null;
+    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : /\/socket-close-[^/]+\.mjs$/.test(url) && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0' ? patchWhatsAppWebVersion : null;
     if (!patch) return result;
     const source = typeof result.source === 'string' ? result.source : new TextDecoder().decode(result.source);
     let patched = patch(source);
