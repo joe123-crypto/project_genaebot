@@ -463,8 +463,12 @@ railway logs        # expect: [whatsapp] ... starting provider, [gateway] ready,
 
 The release artifact also retains the `GENAIE_RELEASE_READY` record emitted once
 at startup; it contains no credentials, phone numbers or raw account bindings.
-The startup check requires the primary job for each enabled campaign unless
-its primary schedule entry has a confirmed pause. A pause awaiting confirmation
+The startup check requires each live entry job for every enabled campaign,
+including `console-entry-<slug>-<id>` jobs for campaigns created without a schedule.
+The startup reporter includes those names alongside the legacy `-promo` and
+`-feed` names, so a missing or disabled independent run fails verification.
+Confirmed paused or deleted entries are excluded, and a campaign with no runs
+requires no job. A pause awaiting confirmation
 still requires the job. If any required jobs are missing, the check names them
 in the workflow log and rolls back the release.
 
