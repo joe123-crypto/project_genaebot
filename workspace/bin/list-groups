@@ -11,8 +11,9 @@ it is safe to run locally or on the gateway.
 Usage:
   list-groups            table
   list-groups --json     one JSON object per group
-  list-groups --caps     show today's cap, tier, reply score and which promos
-                         today's rotation gives the allowance to
+  list-groups --caps     show today's cap in posts, how many a group has already
+                         had, its tier and reply score, and which of its
+                         scheduled posts today's rotation gives the rest to
   list-groups --date YYYY-MM-DD   evaluate the caps for another day
 
 Std-lib only.
@@ -31,6 +32,7 @@ if LIB_DIR not in sys.path:
 
 import promo_membership  # noqa: E402
 import promo_caps  # noqa: E402
+import console_campaigns  # noqa: E402
 import promo_config  # noqa: E402
 import operator_config  # noqa: E402
 
@@ -62,8 +64,10 @@ def rows(m, day, want_caps, disabled=None):
     decisions = {}
     if want_caps:
         # Never records a snapshot: this tool is strictly read-only.
-        decisions = promo_caps.plan(m, list(promo_membership.groups(m)), day=day,
-                                    record=False, disabled=disabled)
+        decisions = promo_caps.plan(
+            m, list(promo_membership.groups(m)), day=day, record=False,
+            disabled=disabled,
+            occurrences=console_campaigns.occurrences_by_campaign(m, day))
     out = []
     for jid, entry in promo_membership.groups(m).items():
         weekly = entry.get("weekly") or {}
@@ -87,6 +91,8 @@ def rows(m, day, want_caps, disabled=None):
             "cap": info.get("cap"),
             "reply_score": info.get("score"),
             "allowed_today": info.get("allowed"),
+            "posts_today": info.get("posts"),
+            "cap_remaining": info.get("remaining"),
         })
     return out
 
@@ -124,12 +130,13 @@ def print_table(all_rows, m, day, want_caps, label):
                 ("  [%s]" % "; ".join(notes)) if notes else ""))
             if want_caps and r["status"] == "active" and r["promos"]:
                 allowed = r["allowed_today"]
-                print("  %-50s %-30s cap %s/day (%d promos)  tier %s  replies %.1f -> %s"
-                      % ("", "", r["cap"], len(r["promos"]), r["activity"],
+                print("  %-50s %-30s cap %s posts/day, %s used  tier %s  replies %.1f -> %s"
+                      % ("", "", r["cap"], r["posts_today"] or 0, r["activity"],
                          r["reply_score"] or 0.0,
                          ", ".join(allowed) if allowed else "nothing"))
         print()
     active = [r for r in all_rows if r["status"] == "active" and r["promos"]]
+    # Posts, not campaigns: today's slots are what the day holds.
     sends = sum(len(r["allowed_today"] or []) for r in active) if want_caps else None
     print("Total: %d groups (%d advertised to)" % (len(all_rows), len(active)))
     if want_caps:

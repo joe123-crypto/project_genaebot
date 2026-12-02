@@ -318,6 +318,12 @@ class LinkAndPlaceholderTests(unittest.TestCase):
         out = pb.render_caption("Body\n", "BH-7K2", "https://x")
         self.assertEqual(out, "Body\n\n" + pb.DEFAULT_LINK_LINE.replace("{ref_link}", "https://x"))
 
+    def test_direct_ref_link_is_the_same_link_and_suppresses_the_link_line(self):
+        out = pb.render_caption("Body\nNo data? {direct_ref_link}", "BH-7K2", "https://x")
+        self.assertEqual(out, "Body\nNo data? https://x")
+        both = pb.render_caption("{ref_link} / {direct_ref_link}", "BH-7K2", "https://x")
+        self.assertEqual(both, "https://x / https://x")
+
     def test_untracked_caption_unchanged_even_with_braces(self):
         self.assertEqual(pb.render_caption("a {ref} {x}"), "a {ref} {x}")
 
@@ -447,6 +453,18 @@ class ClickLinkTests(unittest.TestCase):
         ])
         self.assertEqual(sent, f"*{self.BASE}/go/{links[0]}* [Call here]({self.BASE}/go/{links[1]}) {untouched}")
 
+    def test_direct_ref_link_is_never_wrapped(self):
+        tracking = {"prefix": "GN", "label": "Genaie"}
+        sent = self.broadcast(tracking, "Tap {ref_link}\nNo data? {direct_ref_link}")
+        direct = pb.tracking_for(tracking, self.JID, bot_number=BOT_NUMBER)[1]
+        links = re.findall(re.escape(self.BASE) + r"/go/([a-f0-9]{32})", sent)
+        self.assertEqual(len(links), 1)
+        self.assertEqual(sent, f"Tap {self.BASE}/go/{links[0]}\nNo data? {direct}")
+        self.assertIn("ref%20" + pb.ref_code("GN", self.JID), direct)
+        (self.root / "sent.json").unlink()
+        alone = self.broadcast(tracking, "Order: {direct_ref_link}")
+        self.assertEqual(alone, f"Order: {direct}")
+
     def test_sender_falls_back_when_store_is_unavailable(self):
         store = campaign_clicks.ClickStore(self.env)
         store.path.parent.mkdir()
@@ -524,15 +542,41 @@ class AccountRoutingTests(unittest.TestCase):
         finally:
             pb.subprocess.run = saved
 
-    def test_config_pins_the_default_account(self):
+    def test_a_text_only_send_attaches_no_media(self):
+        seen = {}
+
+        class _Done:
+            returncode = 0
+            stdout = '{"messageId":"m"}'
+            stderr = ""
+
+        saved = pb.subprocess.run
+        pb.subprocess.run = lambda cmd, **kw: (seen.__setitem__("cmd", cmd) or _Done())
+        try:
+            ok, _ = pb.send_ad("1@g.us", "hi", None)
+            self.assertTrue(ok)
+            self.assertNotIn("--media", seen["cmd"])
+            self.assertEqual(seen["cmd"][seen["cmd"].index("--message") + 1], "hi")
+            self.assertEqual(seen["cmd"][-1], "--json")
+            ok, _ = pb.send_ad("1@g.us", "hi", str(Path(os.devnull)))
+            self.assertEqual(seen["cmd"][seen["cmd"].index("--media") + 1], str(Path(os.devnull)))
+        finally:
+            pb.subprocess.run = saved
+
+    def test_config_pins_the_default_account_and_seeds_no_lines(self):
         # send_ad leaves the default account implicit, so the config must say
         # which account that is: without defaultAccount the gateway picks
-        # "default" if present else the first id sorted, and "ads" sorts first --
-        # which would post every untagged group from the second number.
+        # "default" if present else the first id sorted, so a second line named
+        # anything before "default" would post every untagged group.
+        #
+        # The template itself seeds no account. A workspace starts with no
+        # lines and makes its own from the console, which names the first one
+        # "default" -- so what defaultAccount pins is the line that is created,
+        # never one the template handed over.
         wa = json.loads((ROOT / "config/openclaw.template.json").read_text(
             encoding="utf-8"))["channels"]["whatsapp"]
         self.assertEqual(wa.get("defaultAccount"), pb.DEFAULT_ACCOUNT)
-        self.assertIn(pb.DEFAULT_ACCOUNT, wa.get("accounts") or {})
+        self.assertNotIn("accounts", wa)
 
     def test_each_group_posts_from_and_advertises_its_own_account(self):
         with tempfile.TemporaryDirectory() as tmp:

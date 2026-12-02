@@ -74,17 +74,26 @@ edit it in this repo, open a PR, merge. That's the whole flow. Three sets of
   `runtime/customer-bot/published.json` on the state volume. Live campaign tools
   supply current facts; retired published knowledge is ignored. Prior revisions
   are archived on replacement. Restore the state volume to recover publications.
+  Who the bot replies to (everyone, ref-code customers only, or off) is
+  `runtime/customer-bot/replies.json`, read by the public-service-gate plugin on
+  every inbound DM; see "Customer Bot reply mode" in the top-level README.
 - The entrypoint pauses new WhatsApp CV orders with `GENAIE_CV_ACCEPT_NEW_ORDERS=0`.
   The CV maker continues processing saved orders on their original WhatsApp lines.
-- `deploy/railway/sync-reply-gates.py` sets the eight WhatsApp reply gates
-  (`channels.whatsapp.enabled`, `dmPolicy`, `accounts.default.enabled`,
+- `deploy/railway/sync-reply-gates.py` sets the seven WhatsApp reply gates
+  (`channels.whatsapp.enabled`, `dmPolicy`,
   `plugins.entries.whatsapp.enabled`, both `public-service-gate` `enabled` flags
   and the two `whatsapp-relevance-gate` ones), the two public prompt hook settings, plus the CV payment details
   (`public-service-gate` `cvMakerPaymentDetails`) to their
   `config/openclaw.template.json` values, and appends `"*"` to
   `channels.whatsapp.allowFrom` when `dmPolicy` is `"open"` — without it every DM
-  is dropped. It writes scalar leaves only and never touches `bindings`,
-  `groupPolicy`, the `ads` account or any `PRESERVE_PATHS` entry. Set the Railway
+  is dropped. The two account-scoped gates — `accounts.default.enabled` and
+  `accounts.ads.dmPolicy` — are held in the script's own `ACCOUNT_GATES` rather
+  than read off the template, because the template seeds no WhatsApp account at
+  all: a workspace makes its own lines from the console, and the first one it
+  makes is called `default`. Each is forced only where the live config already
+  has that account, so a bot whose user has not made that line is never handed
+  one. It writes scalar leaves only and never touches `bindings`,
+  `groupPolicy`, the `ads` account's listener or any `PRESERVE_PATHS` entry. Set the Railway
   variable `REPLIES_DISABLED=1` to turn the `default` line's replies off instead of
   editing the volume; it does not touch the `ads` account, which has no tracked
   off-switch here (editing the template does not reach the live config on Railway —
@@ -149,6 +158,42 @@ re-run skips the groups it already reached.
 Group membership and the per-group ad caps are NOT cron state either: they are
 the `groups/<jid>` documents and `settings/defaults` in Firestore, so turning
 the caps on (`caps_enabled`) is a console edit, not a deploy.
+
+## The published bot image
+
+Production is released with `railway up` from uploaded source, so nothing in that path
+ever produces a registry image. A bot the Genaie console creates for a workspace is
+different: the console gives a new Railway service an image **by exact tag**, so one has to
+exist. `.github/workflows/publish-bot-image.yml` is what makes it, building
+`deploy/railway/Dockerfile` and pushing `ghcr.io/<owner>/genaebot:<commit>` (plus
+`:main` on `main`). The commit is baked in as `SOURCE_COMMIT`, so a bot never misreports
+which code it runs, and the job summary prints the `BOT_IMAGE=` line to copy.
+
+It makes **no Railway call at all**. It only builds and pushes, so the running gateway and
+every bot already provisioned keep serving while it runs; only `deploy-main.yml` deploys.
+Publishing an image therefore never needs a quiet promo window.
+
+### Releases reach every workspace's bot
+
+Once a push to `main` has released **and verified** on the gateway, the deploy workflow's
+last job, `promote-workspace-bots`, waits for that commit's image to be published and
+tells the console it is the fleet's new target (`deploy/promote-workspace-bots.py`). The
+gateway is the canary: a release that fails its startup check rolls the gateway back and
+fails the deploy job, so that job never runs and no workspace bot hears of the release.
+
+The console then rolls the image out itself, **one bot at a time**, each only when that
+bot says it is quiet -- `GET /internal/console/release-window`, answered by the bot from
+its own campaigns with exactly this gate's arithmetic (`deploy/release_window.py`). After
+each restart it checks the bot answers for its workspace and that every WhatsApp account
+connected before is connected again; a bot that fails is put back on its previous image
+and the rollout pauses for everyone else until the next release. See the console's
+`docs/provision-bot.md` for the rollout and its operator commands.
+
+New bots are created from the same target, so `BOT_IMAGE` only matters until the first
+release has been promoted. Every tag is an exact commit; `:main` is never used, so a bot's
+code changes only when the rollout changes it. The job needs the repository variable
+`CONSOLE_URL` and the secret `FLEET_RELEASE_TOKEN` (the console's value); without them it
+warns and succeeds, so the gateway's release is never failed for a switched-off step.
 
 ## One-time wiring
 
@@ -295,6 +340,19 @@ checks its patch anchors against the pinned OpenClaw version. See the root
 README's WhatsApp reception troubleshooting before upgrading OpenClaw; a healthy
 channel status alone does not verify inbound messages and replies.
 
+The same loader resolves the WhatsApp Web client version. Upstream opens each socket
+with the version constant Baileys publishes for itself, which WhatsApp rejects once
+that build is retired -- `Web connection closed during setup (status 403/405)`, and no
+QR for a new link. `whatsapp-web-version.mjs` reads the live `client_revision` from
+`web.whatsapp.com/sw.js` at connect time, caches it for six hours, holds a failed
+lookup for a minute so a reconnect storm makes one request, and falls back to the
+upstream constant. `GENAIE_WHATSAPP_WEB_VERSION=0` restores upstream behaviour. The
+patch anchor is checked like the others, so an upstream rewrite fails visibly instead
+of silently leaving the stale version in place. The resolver logs
+`[whatsapp-version] opening WhatsApp Web sockets with revision <n>` once per
+revision, so a refused handshake can be told apart from a patch that never
+applied; see the root README's WhatsApp Web client version section.
+
 Durable state is a Railway volume at `/home/joseph/.openclaw` (seeded once from the local
 Docker volumes). Seed mode (`OPENCLAW_SEED_MODE=1`) idles the container so state can be
 pushed via the CLI; auto-seed extracts `openclaw-state.tgz` / `runtime-seed.tgz` from the
@@ -317,6 +375,27 @@ on any bot with real state: the `exit 78` guard it bypasses is what catches an u
 mis-mounted volume, and losing that turns a mounting mistake into a silent fresh start on
 top of state the bot could not see. Leaving it set after the first boot is harmless (the
 config exists, so the branch is never taken), but clearing it restores the guard.
+
+A new volume also arrives **owned by root**, and that is a separate problem from the config:
+the entrypoint runs as root but the gateway and every setup step that matters run as
+`joseph`, and the state tree OpenClaw makes for itself (`state/`, `credentials/`,
+`identity/`, `agents/`) is created by nobody before it. So step 3 hands the mount point
+itself to `joseph` before anything runs under that account. Without it the first boot
+crash-loops on a `PermissionError`, which is how the first bot the console provisioned
+failed (2026-11-26): the config template had installed fine and the boot still never
+reached the gateway. The chown is not recursive, deliberately -- the tree below it is
+covered path by path, and a whole-volume sweep on every boot is not affordable.
+
+One thing a cold-started bot does **not** get on its first boot: the public agent's
+OpenRouter profile. That is written into the public agent's own OpenClaw database, and on a
+fresh volume no such database exists yet -- OpenClaw creates it when that agent is first
+used. The entrypoint will not create it in OpenClaw's place: a database holding nothing but
+`auth_profile_store` is one OpenClaw refuses to open at all (`user_version` 0 plus an
+application table reads as a schema awaiting migration, so the agent reports "Sessions
+remain unavailable" permanently), which is strictly worse than a missing key. So the step
+logs that it deferred, and the first boot after the agent's database exists provisions the
+key. Watch for `public agent model authentication deferred` in the log of a newly created
+bot; it is expected there and nowhere else.
 
 ## WhatsApp stability and account recovery
 
@@ -361,8 +440,8 @@ account are deferred. Other accounts continue. Deferred work is not queued for a
 catch-up burst. Record seven days of authenticated operation, including nightly
 sleep/wake results and any separately captured phone restriction notice.
 
-For the next round, ads runs **group broadcasts only**. The template and boot
-reply-gate synchronizer enforce `channels.whatsapp.accounts.ads.dmPolicy="disabled"`
+For the next round, ads runs **group broadcasts only**. The boot reply-gate
+synchronizer enforces `channels.whatsapp.accounts.ads.dmPolicy="disabled"`
 without disabling its listener. Native DM admission blocks automated replies,
 typing, service actions and enquiry-triggered alerts, including administrator
 and sibling-line DMs. Default customer replies remain open. Keep enquiry links
@@ -845,6 +924,15 @@ literal link, also replace `{ref_link}` in its captions and clear `tracking` to
 fields together through the audited `config/campaigns/<slug>` API after deploying
 the sender support. Existing links and historical counts remain available.
 
+### Whether a bot may be restarted now
+
+`GET /internal/console/release-window` answers `{quiet, at, nextQuietAt, leadMinutes,
+busy}` from the bot's own campaign list, with the same arithmetic the release gate
+uses (`deploy/release_window.py`, shared with `promo-deploy-window.py`). The console
+asks it before rolling a new image out to a workspace's bot. It needs the workspace
+token (`CONSOLE_API_TOKEN`), not the gate token, and takes no query. A list it cannot
+read is a 503 and never a quiet answer; a bot with no campaigns yet is quiet.
+
 ### The release gates' read-scoped token
 
 The two release gates need one read -- the campaign list -- and must not be able
@@ -1204,7 +1292,7 @@ object must come back `404`, not a redirect or a sign-in page:
 
 ```sh
 curl -sS -o /dev/null -w '%{http_code}\n' \
-  https://pub-63be390258b5461e931301ca810b7a86.r2.dev/ads/cv/does-not-exist.png
+  https://pub-63be390258b5461e931301ca810b7a86.r2.dev/workspaces/does-not-exist.png
 ```
 
 `GENAIE_AD_ASSETS_BASE_URL` is not in the entrypoint's `SECRET_KEYS`, and does
@@ -1270,17 +1358,17 @@ machine signs anything, and the gateway only ever makes unauthenticated GETs.
 ### A bot pinned to one workspace
 
 The Genaie console is per user. Each user's data is a **workspace**, and each
-workspace has its own bot deployment. Two variables pin a deployment to its
+workspace has its own bot deployment. One variable pins a deployment to its
 workspace:
 
 | Variable | Unset | Set |
 |---|---|---|
-| `GENAIE_WORKSPACE_ID` | Root collections (`groups/…`), as before | Every document under `workspaces/<id>/…` |
-| `GENAIE_ASSET_KEY_PREFIX` | `ads/`, or `w/<id>/ads/` when a workspace is set | `ads/` or `w/<id>/ads/` only |
+| `GENAIE_WORKSPACE_ID` | Root collections (`groups/…`), and no new pictures | Every document under `workspaces/<id>/…`, every new picture under `workspaces/<id>/campaigns/` in R2 |
 
-Both are in the entrypoint's `SECRET_KEYS`. That isn't because they are secret.
-It is so they are sanitised and exported the same way for the console API and
-every cron run: a send must never read one workspace while the console edits
+`GENAIE_ASSET_KEY_PREFIX` is no longer read; delete it from any service that
+still has it. The workspace id is in the entrypoint's `SECRET_KEYS`. That isn't
+because it is secret. It is so it is sanitised and exported the same way for the
+console API and every cron run: a send must never read one workspace while the console edits
 another. A malformed `GENAIE_WORKSPACE_ID` fails closed. It is refused, and the
 root is never read in its place.
 
@@ -1304,15 +1392,26 @@ Then, in a window after the day's last run has **ended**:
 
 1. Freeze console edits.
 2. Run `--write` and `--verify` once more.
-3. Set the variables. `GENAIE_ASSET_KEY_PREFIX=ads/` keeps the existing
-   pictures where they are.
+3. Set the variable.
 4. Redeploy.
 
 ```sh
-railway variable set GENAIE_WORKSPACE_ID=<id> GENAIE_ASSET_KEY_PREFIX=ads/ --skip-deploys && railway redeploy --yes
+railway variable set GENAIE_WORKSPACE_ID=<id> --skip-deploys && railway redeploy --yes
 ```
 
-To roll back, delete both variables and redeploy. If edits were made after the
+The copied index still names the old `ads/` keys, which the bot still reads.
+Then move the pictures into the workspace's own prefix:
+
+```sh
+GENAIE_WORKSPACE_ID=<id> deploy/move-pictures-to-workspace-layout.py --key ~/.config/genaie/seed-key.json           # the plan
+GENAIE_WORKSPACE_ID=<id> deploy/move-pictures-to-workspace-layout.py --key ~/.config/genaie/seed-key.json --write
+GENAIE_WORKSPACE_ID=<id> deploy/move-pictures-to-workspace-layout.py --key ~/.config/genaie/seed-key.json --verify  # must say clean
+# after the 48-hour snapshot has rolled over, and a promo run has sent:
+GENAIE_WORKSPACE_ID=<id> deploy/move-pictures-to-workspace-layout.py --key ~/.config/genaie/seed-key.json --delete-old        # lists
+GENAIE_WORKSPACE_ID=<id> deploy/move-pictures-to-workspace-layout.py --key ~/.config/genaie/seed-key.json --delete-old --yes
+```
+
+To roll back, delete the variable and redeploy. If edits were made after the
 cutover, first copy them back with `--from workspace:<id> --to root --write`.
 Once the workspace has run cleanly for a week, `--delete-source --confirm <id>`
 removes the root copy. It refuses while any root document has no copy in the

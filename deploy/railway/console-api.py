@@ -85,6 +85,7 @@ sessions are temporary and can be resumed through a new Link attempt.
 Std-lib only.
 """
 
+import datetime
 import hmac
 import json
 import os
@@ -101,9 +102,14 @@ from urllib.parse import parse_qs, unquote, urlsplit
 # Also works when loaded by importlib in the deployment tests.
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.append(os.path.normpath(os.path.join(os.path.dirname(__file__), "../../workspace/lib")))
+# release_window and gateway_campaigns sit beside this file in the image and one
+# directory up in the repository.
+sys.path.append(os.path.normpath(os.path.join(os.path.dirname(__file__), "..")))
 import campaign_clicks
 from console_accounts import AccountControls
 from console_customer_bot import BODY_LIMIT as CUSTOMER_BOT_BODY_LIMIT, Conflict as CustomerBotConflict, CustomerBot
+import gateway_campaigns
+import release_window
 
 PREFIX = "/internal/console/"
 DATA_ROUTES = ("overview", "groups", "campaigns", "capabilities", "settings", "navigation")
@@ -443,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
             bridge.invalidate(config=False)
         self.send_any(status, body, with_body)
 
-    def customer_bot_request(self, query, method, with_body=True):
+    def customer_bot_request(self, query, method, with_body=True, route="customer-bot"):
         def respond(status, payload):
             self.send_any(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), with_body)
 
@@ -455,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
                 current = store.read()
             except (OSError, ValueError, AttributeError):
                 return respond(503, {"error": "The customer bot's live content is unavailable."})
-            return respond(200, current)
+            return respond(200, store.with_replies(current))
         try:
             size = int(self.headers.get("Content-Length") or "0")
             content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -467,15 +473,22 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError, TimeoutError):
             return respond(400, {"error": "Invalid customer bot request."})
+        if route == "customer-bot/replies":
+            try:
+                return respond(200, store.set_replies(payload))
+            except ValueError as error:
+                return respond(400, {"error": str(error)})
+            except OSError:
+                return respond(503, {"error": "The reply mode could not be confirmed. Check it before retrying."})
         try:
             published = store.publish(payload)
         except CustomerBotConflict as error:
-            return respond(409, {"current": error.current})
+            return respond(409, {"current": store.with_replies(error.current)})
         except ValueError as error:
             return respond(400, {"error": str(error)})
         except OSError:
             return respond(503, {"error": "The publish could not be confirmed. Check the live content before retrying."})
-        return respond(200, published)
+        return respond(200, store.with_replies(published))
 
     def config_request(self, route, query, with_body=True):
         """POST /internal/console/config/<collection>/<id>
@@ -685,12 +698,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.group_action_request(split.path[len(PREFIX):], split.query, removal=True)
             return
-        if split.path == PREFIX + "customer-bot":
+        if split.path in (PREFIX + "customer-bot", PREFIX + "customer-bot/replies"):
             if not authorized(self.headers.get("Authorization"), self.server.console["token"]):
                 self.send_any(401, b'{"error":"unauthorized"}', True)
                 return
             # This copy is on the volume and has no effect on the Firestore index.
-            self.customer_bot_request(split.query, "POST")
+            self.customer_bot_request(split.query, "POST", route=split.path[len(PREFIX):])
             return
         live = self.server.console.get("live")
         if live is not None:
@@ -755,6 +768,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send_any(302, b"", with_body, headers=(("Location", destination),
                                                    ("Referrer-Policy", "no-referrer")))
 
+    def release_window_report(self, query, with_body):
+        """Whether this bot may be restarted now without cutting a campaign off.
+
+        The operator console asks before it rolls a new image out to this bot,
+        and deploys only on ``quiet``. It is this bot's own campaigns, read
+        through the same bridge as ``campaigns``, and the same arithmetic as
+        the gateway's release gate (``release_window.py``). A list it cannot
+        read is a 503, never a quiet answer: whoever asked must not restart a
+        bot that could not see its own schedule."""
+        def respond(status, payload):
+            self.send_any(status, json.dumps(payload).encode("utf-8"), with_body)
+
+        if query:
+            return respond(400, {"error": "The release window takes no query parameters."})
+        status, body = self.server.console["bridge"].run(["campaigns"])
+        if status != 200:
+            return respond(503, {"error": "The campaign list could not be read, so a restart cannot be judged safe."})
+        try:
+            rows = gateway_campaigns.parse(body.decode("utf-8", "replace"), allow_empty=True)
+            answer = release_window.window(rows, datetime.datetime.now(datetime.timezone.utc))
+        except (gateway_campaigns.Unavailable, ValueError, KeyError) as exc:
+            log("release window: %s" % exc)
+            return respond(503, {"error": "The campaign list could not be judged, so a restart cannot be judged safe."})
+        return respond(200, answer)
+
     def campaign_click_report(self, query, with_body):
         fields = parse_qs(query, keep_blank_values=True)
         slugs = fields.get("slug", [])
@@ -815,6 +853,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "live/campaign-clicks":
             self.campaign_click_report(split.query, with_body)
+            return
+
+        if route == "release-window":
+            self.release_window_report(split.query, with_body)
             return
 
         if route.startswith("live/"):

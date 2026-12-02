@@ -28,6 +28,13 @@ cutover is completed, the existing direct integration still deploys `main`
 without waiting for these checks. See [deployment setup](deploy/railway/README.md#one-time-wiring)
 for the credential, cutover and recovery procedure.
 
+A second workflow, `.github/workflows/publish-bot-image.yml`, builds and pushes
+`ghcr.io/<owner>/genaebot:<commit>` on every release. That image is not how this gateway
+is deployed -- it is what the Genaie console gives a workspace's own bot, which needs an
+image by exact tag. It makes no Railway call, so it neither waits for a quiet promo window
+nor disturbs anything already running. See
+[the published bot image](deploy/railway/README.md#the-published-bot-image).
+
 ## Runtime Layout
 
 The gateway runs as a single Railway service. There is no second container.
@@ -60,6 +67,13 @@ Durable state lives on a Railway volume mounted at `/home/joseph/.openclaw`:
   `config/openclaw.template.json` as its first config, because nothing can seed
   a Railway volume before its first boot. The Genaie console sets that on a bot
   it creates; do not set it on this gateway.
+- A new volume also arrives owned by root, so the entrypoint takes its mount
+  point over before anything runs as `joseph`: the state tree OpenClaw makes for
+  itself (`state/`, `credentials/`, `agents/`) is created by nobody before it,
+  and without that the first boot crash-loops. The public agent's model key is
+  the one thing a first boot cannot finish -- it is written into an OpenClaw
+  database that does not exist until that agent is first used, and the entrypoint
+  will not fabricate one, so the boot after that provisions it.
 
 OpenClaw routes administrator DMs to the `main` agent and every other WhatsApp DM
 to the restricted `public` agent. There is no approval step and no service menu:
@@ -200,6 +214,14 @@ removes that job from the startup requirement. A failed release restores the exa
 previous image and owned runtime settings, then checks its startup. Verification
 allows time for the entrypoint's 330-second stale-lease handoff before the gateway
 can begin connecting its accounts.
+
+A release that passes reaches every workspace's bot too: the deploy workflow's
+`promote-workspace-bots` job hands the published image of that commit to the
+console, which rolls it out one bot at a time in each bot's own quiet window and
+pauses on the first one that does not come back. See
+[Releases reach every workspace's bot](deploy/railway/README.md#releases-reach-every-workspaces-bot).
+The gateway's release-profile switches (transport, retirement and allocator
+trials, standby) are never copied to those bots; they run the baseline.
 
 Release and compatibility results remain attached to the workflow as artifacts.
 A normal push preserves the current runtime settings, including sender transport
@@ -613,13 +635,15 @@ with its own bot deployment. With `GENAIE_WORKSPACE_ID` set, every collection
 above sits under `workspaces/<id>/` instead of at the root. That includes the
 picture index, the audit trail and the receipts. The bot then reads, writes and
 caches nothing else. Snapshots and display caches record their tree, and are
-never served across trees. New pictures go under `w/<id>/ads/` unless
-`GENAIE_ASSET_KEY_PREFIX` says otherwise. The console checks both through
-`capabilities` (`writes.workspace`, `writes.campaignCreation.keyPrefix`).
+never served across trees. Pictures in R2 mirror the same tree, under
+`workspaces/<id>/campaigns/<slug>/`, so one workspace is one prefix in both
+stores; a bot with no workspace cannot add pictures. The console checks both
+through `capabilities` (`writes.workspace`, `writes.campaignCreation.keyPrefix`).
 `deploy/copy-workspace-data.py` moves an existing install's documents into its
 workspace and back, and `deploy/init-workspace.py` seeds a new one. A bot the
 console creates for a new workspace starts on an empty volume, so it also needs
-`GENAIE_COLD_START=1` to write its first `openclaw.json`. See
+`GENAIE_COLD_START=1` to write its first `openclaw.json`, and the entrypoint has
+to take that volume's root-owned mount point over before it can boot at all. See
 [A bot pinned to one workspace](deploy/railway/README.md#a-bot-pinned-to-one-workspace)
 and [Volume seeding & recovery](deploy/railway/README.md#volume-seeding--recovery).
 
@@ -685,10 +709,23 @@ include `<state>/runtime`, and `media/` is outside the `workspace/` tree the
 entrypoint wipes on every boot. So the cache survives deploys, and it is cold
 only once.
 
-Object keys are content-addressed -- `ads/<slug>/<sha256>.<ext>` -- so an object
+Object keys are content-addressed --
+`workspaces/<workspace>/campaigns/<slug>/<sha256>.<ext>` -- so an object
 is immutable, no edge cache can serve stale bytes, and a cached file's name
 proves its contents. The digest is re-checked on every run; a few milliseconds
 against broadcasting a corrupt image to thirty groups.
+
+**Older keys.** Pictures used to sit under `ads/<slug>/` (the install that
+predates workspaces) and `w/<id>/ads/<slug>/` (the first workspace bots). That
+`ads` was only ever a folder name, not the WhatsApp line called `ads`. Both
+shapes are still read, never written, until
+`deploy/move-pictures-to-workspace-layout.py` has moved a workspace's pictures:
+it copies each object, repoints `assets/*.key` and `campaigns/*.images` in one
+audited transaction, and with `--delete-old --yes` deletes an old object only
+once its copy holds the same bytes and nothing names it. The bot's cache is
+keyed by slug, digest and filename, never by the object key, so a move costs no
+refetch. `GENAIE_ASSET_KEY_PREFIX`, which pinned the oldest install to `ads/`,
+is no longer read.
 
 Failure falls back to the cache, not closed, because the cache only engages when
 the targeting is good and R2 is not -- and posting a valid cached ad beats
@@ -740,7 +777,8 @@ while after a picture is replaced.
 
 How many ads a group got used to be an accident of how many promos listed it: a
 group in six of the eight campaigns took six ads a day whatever its appetite.
-Each group now has a **daily allowance**:
+Each group now has a **daily allowance of posts** -- cap 4 means four ads that
+day, whichever campaigns and schedule entries they come from:
 
 - the operator's `activity` tier picks a band -- `busy` 6-10, `normal` 4-6,
   `quiet` 1-3 (`defaults.bands`, and `daily_cap` on a group overrides the band
@@ -760,11 +798,20 @@ appliance-repairs ad contributes nothing either, because its `AR` prefix is
 deliberately absent from the plugin's `AD_REF_PREFIXES` (that link points at the
 repair shop's own number, so those replies never reach the bot).
 
-When a group's cap is smaller than the number of campaigns targeting it,
-`workspace/lib/promo_caps.py` picks the day's winners by **rotation**: a window
-of `cap` entries over the group's fixed circular order, sliding by one per day,
-so across one cycle every campaign gets exactly `cap` turns and none starves. It
-is a pure function of `(day, jid, promo set, cap)` -- identical in every cron
+When a group's cap is smaller than the posts its campaigns have scheduled for
+it, `workspace/lib/promo_caps.py` picks the day's winners by **rotation** over
+**post slots**. A slot is `"<campaign>:<entry>"`, one scheduled run that would
+post to that group that day (`console_campaigns.occurrences_for_day` works out
+which entries run, so a paused entry, a skipped date or an off weekday asks for
+nothing). Today's winners are a window of `cap` slots over the group's fixed
+circular order, sliding by one per day, so across one cycle every slot gets
+exactly `cap` turns and none starves. A campaign running three entries asks for
+three slots and takes proportionally more turns than one running a single entry.
+The order is keyed on the *campaign*, so a campaign posting once a day sits
+exactly where it did when the cap counted campaigns -- moving to posts reshuffled
+nobody's day.
+
+It is a pure function of `(day, jid, slot set, cap)` -- identical in every cron
 process, needing no shared state and no lock, which matters because
 `json_store` is last-writer-wins and the eight crons can overlap.
 A switched-off campaign takes no turns, so pausing one hands its slots to the
@@ -774,12 +821,37 @@ are switched off comes from the resolved config the run has already read, so the
 caps never guess at it -- and `promo_caps` deliberately has no way to work it
 out for itself.
 
+Arrival order decides nothing. A campaign that runs first but holds none of
+today's slots does not post, which is what keeps the turns fair however the
+schedule is laid out.
+
+#### The post ledger
+
+The rotation is a *prediction*, made from the config as a run read it.
+`workspace/lib/promo_posts.py` is the account of what actually went out, and the
+ceiling that cannot be argued with: one file per day,
+`runtime/promo-caps/posts/<YYYY-MM-DD>.json`, holding each group's `posts` count
+and a `by` map keyed on the slot that took each one. Every run claims a post
+under the file's lock immediately before sending -- `json_store.locked_update_json`
+re-reads inside the lock, so overlapping crons cannot both take the last one --
+and gives it back if the send then does not happen (no permission to post, a
+hard failure, a line that went offline). A post is claimed *before* the send, not
+counted after it: a claim lost to a crash costs a group one ad, where a count
+lost to one would cost it the cap.
+
+That is what holds the cap when the day changes under a run: a re-run after a
+crash, an operator adding a schedule entry at noon, a campaign switched on
+mid-day, a cap that moved down with the group's reply score. The group's number
+is the group's number.
+
 Caps are **on** (`defaults.caps_enabled` is `true` in `settings/defaults`), and
-the engine fails open: a config it cannot read logs a warning and sends to every
-eligible group. Preview the allowances with
-`./workspace/bin/list-groups --caps` (and `--date YYYY-MM-DD` for another day) or
-a promo's `--dry-run`, which prints each group's tier, cap, reply score and the
-campaigns today's rotation gives the allowance to. With every group left at the
+the engine fails open at both layers: a config it cannot read logs a warning and
+sends to every eligible group, and a ledger it cannot read or write logs a
+warning naming the group and posts anyway (so a group can exceed its cap during
+a filesystem failure -- the alternative is a day with no ads at all). Preview the
+allowances with `./workspace/bin/list-groups --caps` (and `--date YYYY-MM-DD` for
+another day) or a promo's `--dry-run`, which prints each group's tier, cap, posts
+already used and the slots today's rotation gives the rest to. With every group left at the
 `normal` default and no reply history, turning caps on cuts the daily total by
 roughly 15%: the seven daily lists hold 99 sends, and a measured Friday (when
 the Mon/Wed/Fri weekly group posts) goes from 101 ads to 86. The band *floor*
@@ -818,6 +890,12 @@ literal link, also replace `{ref_link}` in its captions and clear `tracking` to
 `{}`; otherwise the reference-link renderer can append a second link. Save these
 fields together through the audited `config/campaigns/<slug>` API after deploying
 the sender support. Existing links and historical counts remain available.
+
+`{direct_ref_link}` is the same `wa.me` reference link as `{ref_link}`, but it is
+never wrapped in the click redirect. The redirect is a web page, so customers on
+WhatsApp-only data bundles cannot open it; a caption can carry both links, or just
+the direct one. Taps on the direct link are not counted, but replies still carry
+the group's ref. Either placeholder stops the default link line being appended.
 
 Home shows all-time and daily clicks across campaigns. The daily count uses
 the campaign day in Africa/Harare and starts when dated counting goes live.
@@ -870,7 +948,8 @@ not confirmed deliveries.
 
 The next round is **ads group advertising without automated DM replies**.
 The tracked account override `channels.whatsapp.accounts.ads.dmPolicy: "disabled"`
-is enforced on every boot, while `ads.enabled` remains operator-controlled.
+is enforced on every boot by `sync-reply-gates.py`, which holds that value
+itself, while `ads.enabled` remains operator-controlled.
 The adapter's native inbound gate drops ads DMs before the agent, typing,
 service actions and enquiry-triggered admin alerts. It sends no pause notice or
 pairing challenge. This covers customer, administrator, self-chat and sibling-line
@@ -969,7 +1048,8 @@ the switch governs **only** the `default` line, so a loop or flood that involves
 `ads` line and an outside party is not stopped by it.
 
 The `ads` line has no equivalent tracked switch on Railway. Nothing on the boot path
-applies `config/openclaw.template.json` (see **Deploying Changes**), and
+applies `config/openclaw.template.json` wholesale (see **Deploying Changes**), the
+template seeds no account for the sync to read, and
 `sync-reply-gates.py` deliberately never writes `accounts.ads.enabled`, so editing
 the template does **not** reach the live config here — it only matters for a Compose
 deploy or a fresh seed. To silence the `ads` line on Railway, hand-edit the live
@@ -1088,7 +1168,6 @@ the trusted public-service plugin's prompt hook:
 |---|---|
 | `channels.whatsapp.enabled` | `true` |
 | `channels.whatsapp.dmPolicy` | `"open"` |
-| `channels.whatsapp.accounts.default.enabled` | `true` |
 | `plugins.entries.whatsapp.enabled` | `true` |
 | `plugins.entries["public-service-gate"].enabled` | `true` |
 | `plugins.entries["public-service-gate"].config.enabled` | `true` |
@@ -1098,6 +1177,16 @@ the trusted public-service plugin's prompt hook:
 
 The last one is not a reply gate: it is where CV buyers are told to pay, governed
 so a change of payee reaches the live bot on the next deploy.
+
+Two more gates belong to one WhatsApp account each — `accounts.default.enabled`
+(`true`) and `accounts.ads.dmPolicy` (`"disabled"`) — and their values are held
+in the script's own `ACCOUNT_GATES` rather than read off the template, because
+the template seeds no WhatsApp account at all: a workspace makes its own lines
+from the console, and the first one it makes is called `default`. Each is forced
+only where the live config already has that account, so this install keeps
+exactly the enforcement it had and a bot whose user has not made that line is
+never handed one. `REPLIES_DISABLED` is guarded the same way: it silences a
+`default` account that exists and never creates one.
 
 It writes **scalar leaves only** -- no object or array is ever replaced -- so the
 live-only plugin keys the strict `configSchema` still requires survive untouched.
@@ -1263,7 +1352,7 @@ where their bytes are**, so the console can show them rather than name them:
  "campaigns": [{"slug": "borehole-drilling",
                 "images": ["borehole-1.jpg", "..."],
                 "assets": [{"filename": "borehole-1.jpg",
-                            "url": "https://pub-....r2.dev/ads/borehole-drilling/8afa....jpg",
+                            "url": "https://pub-....r2.dev/workspaces/wz_…/campaigns/borehole-drilling/8afa....jpg",
                             "sha256": "8afa...", "bytes": 243016,
                             "contentType": "image/jpeg", "rank": 10}]}]}
 ```
@@ -1638,6 +1727,44 @@ before updating OpenClaw. Do not delete the identity archive during a
 relink, or copy Signal session/key files between accounts. Verify reception with
 an outside-number DM and its reply, rather than channel status alone.
 
+### WhatsApp Web client version
+
+WhatsApp refuses a retired web client during setup. The symptom is
+`[whatsapp] Web connection closed during setup (status 403)` or `(status 405)`,
+retried to exhaustion and then a terminal disconnect, with no QR for a new link:
+`web.login.start` answers normally but carries no `qrDataUrl`, so the console says
+`Could not generate a WhatsApp QR`. It affects relinking and fresh pairing alike,
+on any account and with or without saved credentials.
+
+The adapter opened every socket with Baileys' `fetchLatestBaileysVersion()`, which
+reads Baileys' own repository constant rather than WhatsApp. That constant goes stale
+between Baileys releases -- on 2026-12-01 it still declared revision `1043857760`
+while WhatsApp served `1056685290`, and every bundled Baileys from
+`@openclaw/whatsapp` 2026.9.9 through 2026.12.1-beta.4 carried the same stale value,
+so no OpenClaw upgrade repairs it.
+
+`whatsapp-web-version.mjs` resolves the live `client_revision` from
+`https://web.whatsapp.com/sw.js` and the loader passes it to the socket. A resolved
+revision is cached for six hours; a failed lookup is held for a minute so a
+twelve-attempt reconnect storm makes one request, and falls back to the upstream
+lookup, which is no worse than before. Set `GENAIE_WHATSAPP_WEB_VERSION=0` to keep
+the upstream behaviour. Because the revision is read at connect time, a future
+WhatsApp bump needs no redeploy.
+
+The resolver states the revision it settled on once, and again whenever it
+changes:
+
+```
+[whatsapp-version] opening WhatsApp Web sockets with revision 1056699981.
+```
+
+Read that line before anything else when a handshake is refused. It separates
+three cases a silent resolver cannot: the line present means the live revision
+reached the socket, so look elsewhere; `live WhatsApp Web revision unavailable`
+means the adapter is patched but could not read `sw.js` and fell back to the
+bundled constant; neither line means the load hook never reached the adapter,
+so the patch anchor or the module path is what to check.
+
 ### Gateway commands
 
 Runtime and user operations go through approved commands rather than hand-edited
@@ -1865,6 +1992,14 @@ The console signs direct, immutable R2 picture uploads using its own bucket-scop
 write token. The gateway needs no R2 write credentials. `console-campaign-create`
 checks uploaded bytes before saving; `run-console-campaign` uses the shared
 broadcast engine and the runtime read key. Caption overrides are also supported.
+
+Pictures and groups are both optional (`writes.campaignCreation.picturesOptional`
+and `groupsOptional` say so to the console; a bot without them is read as
+requiring both). A campaign saved with no pictures posts each caption as a plain
+text message. That is asked of the broadcast engine explicitly (`text_only`),
+never inferred from an empty list, so a campaign whose pictures went missing
+still fails with nothing sent, as above. A campaign with no groups registers its
+schedule as usual and its runs send nothing until groups are added.
 
 Desired schedules reconcile when the console API starts and every minute.
 Stable `console-<slug>-promo` names and a volume lock recover uncertain gateway
@@ -2104,6 +2239,22 @@ railway ssh -- env -u OPENCLAW_HOME HOME=/home/joseph \
 Pull a backup to your own machine with `railway ssh -- tar cz -C
 /home/joseph/.openclaw/runtime/backups .` and keep at least one copy off the
 volume: a backup that only exists beside the thing it is backing up is not one.
+
+## Customer Bot reply mode
+
+The console's Customer Bot page chooses who the bot replies to on WhatsApp:
+`everyone` (the default), `ref` (only customers who have sent a campaign ref
+code such as `ref BH-7K2`, from that message on) or `off`. The console posts
+`{mode, actor}` to `/internal/console/customer-bot/replies`, which writes
+`runtime/customer-bot/replies.json`. `GET /internal/console/customer-bot` reports it
+as `replies` (`null` when unreadable). The public-service-gate plugin reads it on every inbound DM
+(`lib/reply-mode.js`) and holds a customer it does not reply to silently, as a
+taken-over chat is held, so the operator can answer by hand. The operator's own number
+is never held. A handoff still silences a `ref` customer until `resume`. A
+missing or unreadable file means `everyone`. Promo broadcasts are unaffected.
+"Ref" customers are the senders already counted in `ad-refs.json`, so nobody
+has to be backfilled. A tap on the counted click redirect is not yet told apart from
+`{direct_ref_link}`.
 
 ## Customer live lookup rollout
 

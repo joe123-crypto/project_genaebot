@@ -31,7 +31,9 @@ ad and the ref. A caption may place it with ``{ref_link}`` / ``{ref}``
 placeholders; otherwise a "tap to chat" line is appended. ``--refs`` prints the
 ref -> promo + group JID mapping so codes seen in DMs can be decoded later.
 When ``GENAIE_CAMPAIGN_CLICK_BASE_URL`` is configured, real sends wrap supported
-WhatsApp links in the rendered caption for click tracking.
+WhatsApp links in the rendered caption for click tracking. ``{direct_ref_link}``
+is the same ``wa.me`` link but is never wrapped: the redirect is a web page, and
+customers on WhatsApp-only data bundles cannot open it.
 
 Send spacing: consecutive group sends are spaced by a random gap drawn
 uniformly from [``send_delay_min``, ``send_delay_max``] seconds (default 20-60,
@@ -73,6 +75,7 @@ import ad_assets
 import campaign_clicks
 import operator_config
 import promo_config
+import promo_posts
 
 
 # ------------------------------------------------------------------ gateway ----
@@ -502,6 +505,8 @@ def is_not_dispatched_error(out):
 
 def send_ad(target, text, image_path, account=None):
     """Send the ad (caption + image) to one group. Returns (ok, combined_output).
+    ``image_path`` None sends the caption alone, as a text message: a console
+    campaign saved without pictures (see ``broadcast``'s ``text_only``).
     ``account`` names the WhatsApp line it is sent from. A non-default account is
     passed explicitly; the default one is deliberately NOT, because the gateway
     rejects an account id it does not have in its registry ("Unknown account
@@ -516,8 +521,10 @@ def send_ad(target, text, image_path, account=None):
     if client is not None:
         return client.send(target, text, image_path, account=account)
     cmd = ["openclaw", "message", "send", "--channel", "whatsapp",
-           "--target", target, "--message", text,
-           "--media", image_path, "--json"]
+           "--target", target, "--message", text]
+    if image_path is not None:
+        cmd += ["--media", image_path]
+    cmd += ["--json"]
     if account and account != DEFAULT_ACCOUNT:
         cmd += ["--account", account]
     try:
@@ -630,18 +637,21 @@ def tracking_for(tracking, jid, bot_number=None):
 
 
 def render_caption(caption, ref=None, link=None, link_line=DEFAULT_LINK_LINE,
-                   bot_number=None):
-    """Substitute ``{ref_link}`` / ``{ref}`` / ``{bot_number}`` in ``caption``.
+                   bot_number=None, direct=True):
+    """Substitute ``{ref_link}`` / ``{direct_ref_link}`` / ``{ref}`` /
+    ``{bot_number}`` in ``caption``.
     Uses plain ``str.replace`` (not ``str.format``), so any other braces in
     operator copy are left alone. ``{bot_number}`` renders the posting account's
     own advertised number, so each WhatsApp line advertises itself. With tracking
-    on and no ``{ref_link}`` placeholder in the caption, ``link_line`` is appended
-    after a blank line. With nothing to substitute the caption is returned
-    unchanged."""
+    on and neither link placeholder in the caption, ``link_line`` is appended
+    after a blank line. ``direct=False`` leaves ``{direct_ref_link}`` for the
+    caller to fill after click wrapping (see ``caption_for``). With nothing to
+    substitute the caption is returned unchanged."""
     if not ref and not link and not bot_number:
         return caption
-    had_link = "{ref_link}" in caption
-    out = (caption.replace("{ref_link}", link or "")
+    had_link = "{ref_link}" in caption or "{direct_ref_link}" in caption
+    out = caption.replace("{direct_ref_link}", link or "") if direct else caption
+    out = (out.replace("{ref_link}", link or "")
                   .replace("{ref}", ref or "")
                   .replace("{bot_number}", bot_number or ""))
     if link and not had_link and link_line:
@@ -657,9 +667,12 @@ def caption_for(jid, variants, day=None, allowed=None, tracking=None,
     idx = variant_index(jid, len(variants), day=day, allowed=allowed)
     ref, link = tracking_for(tracking, jid, bot_number=bot_number)
     line = (tracking or {}).get("link_line") or DEFAULT_LINK_LINE
-    caption = render_caption(variants[idx], ref, link, line, bot_number=bot_number)
+    caption = render_caption(variants[idx], ref, link, line, bot_number=bot_number,
+                             direct=False)
     if wrap_link:
         caption = campaign_clicks.wrap_caption_links(caption, wrap_link)
+    # Filled after wrapping so the redirect never touches it.
+    caption = caption.replace("{direct_ref_link}", link or "")
     return (idx, caption, ref)
 
 
@@ -718,8 +731,12 @@ def _print_dry_run(jids, weekly, weekday, sent_map, today, image_path, rotating,
             mark = "skipped today (weekly: %s)" % days
         elif cap_decisions and j not in eligible_set:
             info = cap_decisions.get(j) or {}
-            mark = "skipped today (at daily cap; today goes to %s)" % (
-                ", ".join(info.get("allowed") or []) or "nothing")
+            if info.get("remaining") == 0:
+                mark = "skipped today (full: %s of %s posts already)" % (
+                    info.get("posts"), info.get("cap"))
+            else:
+                mark = "skipped today (not its turn; today's posts go to %s)" % (
+                    ", ".join(info.get("allowed") or []) or "nothing")
         elif sent_map.get(j) == today:
             mark = "already sent today"
         elif allowed is not None:
@@ -730,9 +747,9 @@ def _print_dry_run(jids, weekly, weekday, sent_map, today, image_path, rotating,
         extra = ""
         info = cap_decisions.get(j)
         if info and info.get("known"):
-            extra += "  cap %s/%d (tier %s, replies %.1f)" % (
-                info.get("cap"), len(info.get("promos") or []), info.get("tier"),
-                info.get("score") or 0.0)
+            extra += "  cap %s, %s used, %d scheduled (tier %s, replies %.1f)" % (
+                info.get("cap"), info.get("posts", 0), len(info.get("slots") or []),
+                info.get("tier"), info.get("score") or 0.0)
         account = account_for(j) if account_for else DEFAULT_ACCOUNT
         number = number_for(j) if number_for else None
         if account and account != DEFAULT_ACCOUNT:
@@ -749,7 +766,10 @@ def _print_dry_run(jids, weekly, weekday, sent_map, today, image_path, rotating,
             if variant_images and idx in variant_images:
                 extra += "  image %s" % os.path.basename(variant_images[idx])
         print("  - %s  [%s]%s" % (j, mark, extra))
-    print(("Image (today): %s" if rotating else "Image: %s") % image_path)
+    if image_path is None:
+        print("Image: none (text only)")
+    else:
+        print(("Image (today): %s" if rotating else "Image: %s") % image_path)
     for k, path in sorted((variant_images or {}).items()):
         print("Image (variant %d/%d): %s" % (k + 1, len(variants), path))
     if multi:
@@ -1014,11 +1034,27 @@ def promo_key(promo_name):
     return name
 
 
+def post_slot(promo_name, entry_id=None):
+    """How one run names itself to the rotation and the post ledger:
+    ``"<campaign>:<entry>"``, the same token :func:`promo_caps.slot` builds. One
+    scheduled run is one post, so a campaign with three entries asks a group for
+    three of its daily posts."""
+    return "%s:%s" % (promo_key(promo_name), entry_id or "primary")
+
+
 def apply_caps(promo_name, jids, day, caps=_PROBE_CAPS, record=True,
-               membership=_PROBE_MEMBERSHIP, switches=None):
-    """Drop the groups whose daily ad allowance is spoken for by other campaigns
-    today (see :mod:`promo_caps`). Returns ``(kept, decisions)``, with
-    ``decisions`` empty when caps are off.
+               membership=_PROBE_MEMBERSHIP, switches=None, entry=None):
+    """Drop the groups whose daily posts are spoken for -- by the rotation, which
+    gives this run's slot to another day, or by the ads a group has already had
+    (see :mod:`promo_caps` and :mod:`promo_posts`). Returns ``(kept, decisions)``,
+    with ``decisions`` empty when caps are off.
+
+    ``entry`` is this run's schedule entry, so a campaign running several entries
+    is asking for several of a group's posts and each one takes its own turn.
+
+    This is the run-start filter, and it reads the day as it looks now. The
+    ceiling itself is enforced per send, under the ledger's lock, so a group
+    cannot be pushed past its number by a run that started earlier.
 
     ``membership`` and ``switches`` come from the run's single
     ``promo_config.resolve``, so the caps read the same config the targeting did
@@ -1047,9 +1083,15 @@ def apply_caps(promo_name, jids, day, caps=_PROBE_CAPS, record=True,
         disabled = None
         if switches is not None:
             disabled = [slug for slug, on in switches.items() if not on]
+        # Which entry of each campaign runs today, so the rotation shares out
+        # posts rather than campaigns. Imported late: console_campaigns imports
+        # this module.
+        import console_campaigns
+
+        occurrences = console_campaigns.occurrences_by_campaign(m, day)
         kept, decisions = caps_mod.filter_for_promo(
             m, promo_key(promo_name), list(jids), day=day, record=record,
-            disabled=disabled)
+            disabled=disabled, entry=entry, occurrences=occurrences)
     except Exception as ex:  # fail-open, loudly
         sys.stderr.write("WARN: per-group caps not applied (%s: %s); sending to "
                          "every eligible group.\n" % (type(ex).__name__, ex))
@@ -1058,13 +1100,14 @@ def apply_caps(promo_name, jids, day, caps=_PROBE_CAPS, record=True,
     dropped = [j for j in jids if j not in set(kept)]
     if dropped:
         sys.stderr.write(
-            "CAPS: %d of %d groups are at their daily ad cap and skip %s today.\n"
-            % (len(dropped), len(jids), promo_key(promo_name)))
+            "CAPS: %d of %d groups have no post left for %s today.\n"
+            % (len(dropped), len(jids), post_slot(promo_name, entry)))
         for jid in dropped:
             info = decisions.get(jid) or {}
             sys.stderr.write(
-                "  - %s cap %s (tier %s, score %.1f) goes to: %s\n"
-                % (jid, info.get("cap"), info.get("tier"), info.get("score") or 0.0,
+                "  - %s cap %s, %s used (tier %s, score %.1f); today's posts go to: %s\n"
+                % (jid, info.get("cap"), info.get("posts", 0), info.get("tier"),
+                   info.get("score") or 0.0,
                    ", ".join(info.get("allowed") or []) or "nothing"))
     return kept, decisions
 
@@ -1075,7 +1118,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
               send_delay_min=None, send_delay_max=None, rng=None, sleep=None,
               cron_timeout=None, start_jitter=None,
               caps=_PROBE_CAPS, account_status=None,
-              resolve_config=None, run_day=None, cap_day=None):
+              resolve_config=None, run_day=None, cap_day=None, text_only=False):
     """Resolve targets, skip groups already sent today (and weekly-limited groups
     off their configured weekday), then send the advert to each pending group,
     committing state per group so a crash or retry never double-posts. Returns a
@@ -1091,6 +1134,11 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     ``{variant_index: image_path}`` pins a fixed image to a caption variant (e.g. a
     themed caption that needs its matching photo); other variants keep ``image``.
     ``--refs`` prints the ref mapping and exits without sending or touching state.
+
+    ``text_only=True`` is for a campaign saved with no pictures at all: ``image``
+    is then empty and each group gets the caption as a plain text message. It is
+    asked for explicitly, never inferred from an empty ``image``, so a campaign
+    whose pictures went missing still fails with nothing sent.
 
     Consecutive send attempts are spaced by ``rng.uniform(min, max)`` seconds
     (see :func:`send_gap_bounds`; default 20-60 s), tightened if needed to fit
@@ -1134,7 +1182,10 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     # turns a picture that nonetheless is not there into a failed run with
     # nothing sent, before a single group is posted to.
     image_path, rotating = _resolve_image(image, day)
-    if not image_path or not os.path.exists(image_path):
+    if text_only:
+        if image_path is not None:
+            raise ValueError("text_only campaign was given pictures")
+    elif not image_path or not os.path.exists(image_path):
         sys.stderr.write("ERROR: promo image missing: %s\n" % image_path)
         return 1
     variant_images = dict(variant_images or {})
@@ -1256,10 +1307,15 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     # Per-group daily cap: a group in six campaigns does not have to take six
     # ads a day. Rotation decides which campaigns use today's allowance, so this
     # promo may be asked to stand down for a group it still targets.
-    eligible, cap_decisions = apply_caps(promo_name, eligible, cap_day or day, caps=caps,
+    # One day for the whole fleet: the rotation and the ledger both key on it, so
+    # campaigns in different timezones agree on which day they are filling.
+    ledger_day = cap_day or day
+    slot_token = post_slot(promo_name, entry_id)
+    eligible, cap_decisions = apply_caps(promo_name, eligible, ledger_day, caps=caps,
                                          record=not dry,
                                          membership=source["membership"],
-                                         switches=source["switches"])
+                                         switches=source["switches"],
+                                         entry=entry_id)
     sent_map = st["sent"]
     pending = [j for j in eligible if sent_map.get(j) != today]
 
@@ -1320,6 +1376,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     queued = 0
     sent = 0
     attempted = 0
+    capped = 0
     import campaign_deletion
     campaign_slug = promo_config.promo_key(promo_name)
     try:
@@ -1331,6 +1388,9 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     group_config = source["membership"].get("groups") or {}
     for position, jid in enumerate(pending):
         account = account_for(jid)
+        # Set per group, so a release below can never give back a slot this
+        # iteration did not take.
+        reserved = False
         if account in unavailable:
             deferred += 1
             continue
@@ -1359,6 +1419,21 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                 wrap_link = partial(_tracked_link, click_base, click_store, campaign_slug, jid, name)
             idx, caption, _ = caption_for(jid, variants, day=day, allowed=weekly.get(jid),
                                           tracking=tracking, bot_number=number, wrap_link=wrap_link)
+            # Claim one of this group's posts for today. Last word on the cap:
+            # the rotation above planned the day, this is the ledger every run
+            # shares, so a re-run, an overlapping cron or an entry added at noon
+            # cannot push the group past its number. Taken before the send, not
+            # after it succeeds -- a slot lost to a crash costs the group one ad,
+            # a count lost to one would cost it the cap.
+            cap = (cap_decisions.get(jid) or {}).get("cap")
+            if cap is not None:
+                if not promo_posts.reserve(ledger_day, jid, cap, slot_token):
+                    capped += 1
+                    sys.stderr.write(
+                        "CAPS: %s has had its %d posts today; %s skips it.\n"
+                        % (jid, cap, slot_token))
+                    continue
+                reserved = True
             ok, out = send_ad(jid, caption, variant_images.get(idx, image_path),
                               account=account)
         attempted += 1
@@ -1366,6 +1441,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             # WhatsApp is limiting this line (see ACCOUNT_LIMIT_MARKERS): stop
             # sending from it now. This group and the account's remaining ones are
             # not marked sent; other accounts keep their turn.
+            if reserved:
+                promo_posts.release(ledger_day, jid, slot_token)
             failures += 1
             unavailable.add(account)
             sys.stderr.write(
@@ -1405,9 +1482,13 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             # permanent: log and skip WITHOUT failing the run. Deliberately not
             # marked sent, so if the bot later becomes an admin it resumes posting
             # automatically. Raw error kept in the log so misclassification shows.
+            if reserved:
+                promo_posts.release(ledger_day, jid, slot_token)
             skipped += 1
             sys.stderr.write("SKIPPED (no permission to post) %s:\n%s\n" % (jid, out))
         else:
+            if reserved:
+                promo_posts.release(ledger_day, jid, slot_token)
             failures += 1
             sys.stderr.write("SEND FAILED for %s:\n%s\n" % (jid, out))
 
@@ -1417,6 +1498,6 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         sys.stderr.write("DEFERRED %d targets: WhatsApp accounts unavailable (%s); "
                          "not submitted or marked sent. No automatic catch-up.\n"
                          % (deferred, ", ".join(sorted(unavailable))))
-    print("SENT %d/%d (queued %d, skipped %d, failures %d, deferred %d)"
-          % (sent, len(pending), queued, skipped, failures, deferred))
+    print("SENT %d/%d (queued %d, skipped %d, failures %d, deferred %d, capped %d)"
+          % (sent, len(pending), queued, skipped, failures, deferred, capped))
     return 1 if failures else 0

@@ -70,7 +70,7 @@ def state_directory(slug, campaign=None):
     return Path(config.state_dir()) / "runtime" / "cron-state" / name
 
 
-def validate_definition(slug, data):
+def validate_definition(slug, data, env=None):
     """The rules for a campaign's own fields, whoever is saving them: the
     console's create request, or the one-off conversion of a repository
     campaign (``deploy/migrate-campaigns-to-firestore.py``)."""
@@ -96,7 +96,8 @@ def validate_definition(slug, data):
         except (ValueError, KeyError, TypeError):
             raise writer.WriteRefused("invalid timezone")
     images = data.get("images")
-    need(isinstance(images, list) and 0 < len(images) <= 20, "choose between 1 and 20 pictures")
+    # None is allowed: a campaign without pictures posts its caption as text.
+    need(isinstance(images, list) and len(images) <= 20, "choose at most 20 pictures")
     filenames, keys = set(), set()
     for index, image in enumerate(images):
         need(isinstance(image, dict) and set(image) == {"filename", "key", "sha256", "bytes", "contentType"}, "invalid picture metadata")
@@ -106,7 +107,7 @@ def validate_definition(slug, data):
         except (ValueError, TypeError):
             raise writer.WriteRefused("invalid JPEG/PNG picture metadata (maximum 6 MiB)")
         try:
-            prefix = ad_assets.key_prefix()
+            prefix = ad_assets.key_prefix(env)
         except ad_assets.AssetsUnavailable as ex:
             raise writer.WriteRefused(str(ex))
         need(image["key"].startswith("%s%s/" % (prefix, slug)), "picture belongs to a different campaign")
@@ -136,7 +137,7 @@ def validate_tracking(tracking):
             need(re.fullmatch(r"\+[1-9][0-9]{6,14}", tracking["number"]), "use an international contact number")
 
 
-def validate(data):
+def validate(data, env=None):
     need(isinstance(data, dict), "campaign must be an object")
     allowed = {"requestId", "slug", "name", "enabled", "captions", "images", "schedule", "groups",
                "tracking", "trackClicks", "comment", "weeklyComment", "timeoutSeconds", "failureAlertTo", "actor"}
@@ -144,12 +145,14 @@ def validate(data):
     need(len(json.dumps(data).encode()) <= MAX_REQUEST, "campaign configuration exceeds 60 KiB")
     need(isinstance(data.get("requestId"), str) and re.fullmatch(r"[a-f0-9-]{36}", data["requestId"]), "invalid request ID")
     need(isinstance(data.get("slug"), str) and SLUG.fullmatch(data["slug"]) and data["slug"] != "new", "invalid or reserved campaign ID")
-    validate_definition(data["slug"], data)
+    validate_definition(data["slug"], data, env)
     schedule = data.get("schedule")
     groups = data.get("groups")
     # No upper bound: a campaign's run is given as long as its groups need (see
     # sync_run_timeouts). The request size cap above still bounds one request.
-    need(isinstance(groups, list) and len(groups) > 0, "choose at least one active group")
+    # None is allowed: groups can be added from the campaign's page later, and a
+    # run with nothing to post to sends nothing.
+    need(isinstance(groups, list), "groups must be a list")
     seen = set()
     for group in groups:
         need(isinstance(group, dict) and not set(group) - {"jid", "weekdays", "paused"}, "invalid group assignment")
@@ -289,7 +292,7 @@ def payload_digest(data):
 def create(data, store, env=None, verify=verify_image, reconcile=None):
     env = os.environ if env is None else env
     need(ad_assets.base_url(env) is not None, "campaign creation requires R2 assets")
-    validate(data)
+    validate(data, env)
     slug = data["slug"]
     digest = payload_digest(data)
     # Check before downloading again on retry, then recheck within transaction.
@@ -630,6 +633,57 @@ def schedule_minutes(campaign, day):
     return occurrence[1] if occurrence else None
 
 
+def occurrences_for_day(campaign, day):
+    """The schedule entries of ``campaign`` that would run on ``day``: the posts
+    it asks a group for that day, as ``promo_caps`` slots.
+
+    ``day`` is a displayed (Africa/Harare) date, the one the caps are evaluated
+    for.
+
+    ``console_schedule_entries.entries`` synthesises a ``"primary"`` entry for a
+    campaign that has no independent ones, and its ``allowed`` rejects a deleted
+    or switched-off campaign, a paused entry and a date in its ``skipDates``.
+    What ``allowed`` does NOT check is a campaign-level schedule's weekdays --
+    for a campaign without entries it answers on the key alone, because the
+    weekday gate lives in :func:`run_campaign` -- so that check is applied here,
+    through :func:`schedule_occurrence`. Without it a Sunday-only campaign would
+    be handed a post slot every day and spend six of them on nothing; with a raw
+    weekday comparison instead, a campaign whose own timezone puts its occurrence
+    on the next displayed day would lose the slot it is about to use.
+
+    Imported late: console_schedule_entries imports this module."""
+    import console_schedule_entries
+
+    entries = console_schedule_entries.entries(campaign)
+    if "scheduleEntries" not in campaign:
+        try:
+            if schedule_occurrence(campaign, day) is None:
+                return []
+        except (KeyError, TypeError, ValueError):
+            return list(entries)
+    running = []
+    for key in entries:
+        try:
+            if console_schedule_entries.allowed(campaign, key, day):
+                running.append(key)
+        except Exception:
+            # An entry whose cron this validator cannot read is still registered
+            # on the gateway and can still fire, so give it its post rather than
+            # starving it on every capped group.
+            running.append(key)
+    return running
+
+
+def occurrences_by_campaign(membership, day):
+    """``{slug: [entry, ...]}`` for every console campaign, for one day.
+
+    Campaigns absent from this map -- anything not configured through the console
+    -- are read by :func:`promo_caps.slots_for` as one primary post a day, which
+    is what every campaign did before schedule entries existed."""
+    return {slug: occurrences_for_day(campaign, day)
+            for slug, campaign in definitions(membership).items()}
+
+
 def definitions(membership):
     return {slug: data for slug, data in (membership.get("promos") or {}).items() if data.get("kind") == "console"}
 
@@ -706,7 +760,7 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        return (broadcast or promo_broadcast.broadcast)(text=campaign["captions"], image=paths,
+        return (broadcast or promo_broadcast.broadcast)(text=campaign["captions"], image=paths, text_only=not campaign["images"],
                     state_file=str(state / "state.json"),
                     tracking=campaign.get("tracking") or None, track_clicks=campaign.get("trackClicks", True), promo_name=slug + "-promo", argv=argv or [],
                     cron_timeout=campaign["timeoutSeconds"], run_day=day, cap_day=now.astimezone(ZoneInfo("Africa/Harare")).date(), resolve_config=lambda *args, **kwargs: source)
