@@ -214,6 +214,36 @@ class Creation(unittest.TestCase):
         self.assertEqual(self.store.get("campaigns", "cv"), other)
         self.assertEqual(self.store.get("audit", result["audit"])["after"], dict(before, **fields))
 
+    def test_campaign_created_without_a_schedule_has_no_runs_and_no_job(self):
+        """A campaign may be created unscheduled: it exists and posts nothing
+        until the console's timeline gives it a run."""
+        self.data.pop("schedule")
+        gateway = FakeGateway()
+        result = cc.create(self.data, self.store, env=ENV, verify=lambda *args: None,
+                           reconcile=lambda slug, store: cc.reconcile_one(slug, store, call=gateway))
+        self.assertEqual(result["scheduling"], "ready")
+        campaign = self.store.get("campaigns", "demo")
+        self.assertNotIn("schedule", campaign)
+        self.assertEqual(campaign["scheduleEntries"], {})
+        # No gateway job: there is nothing to fire.
+        self.assertEqual(gateway.jobs, [])
+
+    def test_unscheduled_campaign_reads_as_having_no_time(self):
+        self.data.pop("schedule")
+        self.data["enabled"] = True
+        self.create()
+        self.store.docs["campaigns"]["demo"].update(config.encode_fields({"scheduleStatus": "ready"}))
+        membership, enabled, _ = config.assemble({name: self.store.list(name) for name in config.COLLECTIONS})
+        row = next(row for row in cc.records(membership, dt.date(2026, 11, 9), enabled) if row["slug"] == "demo")
+        self.assertIsNone(row["hour"])
+        self.assertIsNone(row["minute"])
+        self.assertIsNone(row["scheduleMinutes"])
+        self.assertEqual(row["cron"], "")
+        # Switched on but never placed on the timeline is not "posting".
+        self.assertFalse(row["enabled"])
+        self.assertFalse(row["cronEnabled"])
+        self.assertTrue(row["storeEnabled"])
+
     def test_same_operation_retries_without_writes_and_changed_payload_is_refused(self):
         self.create()
         self.create()

@@ -54,6 +54,56 @@ class Entries(unittest.TestCase):
             entries.save({**body, "changes": [{**body["changes"][0], "time": "13:00"}]}, self.store, self.env)
         self.assertEqual(len(self.store.docs["audit"]), 1)
 
+    def unscheduled(self):
+        """The campaign as the console creates it with no posting time."""
+        doc = {key: value for key, value in self.store.get("campaigns", self.slug).items() if key != "schedule"}
+        doc["scheduleEntries"] = {}
+        self.store.docs["campaigns"][self.slug] = config.encode_fields(doc)
+        return self.store.get("campaigns", self.slug)
+
+    def test_first_run_can_be_added_to_a_campaign_that_has_none(self):
+        """Adding a campaign to the timeline is the only way an unscheduled one
+        ever gets a run, so `create` must work with no primary to copy."""
+        doc = self.unscheduled()
+        self.assertEqual(entries.entries(doc), {})
+        body = self.body(entry_id="first-run")
+        self.assertTrue(body["changes"][0]["create"])
+        result = entries.save(body, self.store, self.env)
+        saved = self.store.get("campaigns", self.slug)
+        self.assertEqual(list(saved["scheduleEntries"]), ["first-run"])
+        self.assertNotIn("schedule", saved)
+        self.assertEqual(result["entries"][0]["time"], "12:15")
+        self.assertEqual(result["entries"][0]["recurrence"]["weekdays"], list(range(7)))
+
+    def test_revision_quoted_for_an_unscheduled_campaign_is_the_one_save_checks(self):
+        """The console reads the campaign row's revision when it adds a first
+        run. A row quoting the schedule-level revision would always be refused."""
+        doc = self.unscheduled()
+        row = schedule.read_fields(doc, DAY, self.slug)
+        self.assertEqual(row["scheduleEntries"], [])
+        self.assertIsNone(row["hour"])
+        self.assertEqual(row["cron"], "")
+        self.assertEqual(row["scheduleEdit"]["revision"], entries.revision(doc))
+        body = self.body(entry_id="first-run")
+        body["changes"][0]["expectedRevision"] = row["scheduleEdit"]["revision"]
+        entries.save(body, self.store, self.env)
+        self.assertEqual(list(self.store.get("campaigns", self.slug)["scheduleEntries"]), ["first-run"])
+
+    def test_deleting_the_last_run_keeps_the_campaign_and_reports_no_time(self):
+        """Removing a campaign from the timeline must not delete it, and must
+        not leave readers reporting a time at which nothing fires."""
+        entries.save(self.body(entry_id="primary", deleted=True), self.store, self.env)
+        doc = self.store.get("campaigns", self.slug)
+        self.assertIsNotNone(doc)
+        self.assertFalse(doc.get("deleted", False))
+        self.assertTrue(doc["scheduleEntries"]["primary"]["deleted"])
+        row = schedule.read_fields(doc, DAY, self.slug)
+        self.assertEqual(row["scheduleEntries"], [])
+        self.assertIsNone(row["hour"])
+        self.assertIsNone(row["minute"])
+        self.assertIsNone(row["scheduleMinutes"])
+        self.assertEqual(row["cron"], "")
+
     def test_conflicts_and_failed_commit_leave_all_entries_unchanged(self):
         body = self.body()
         body["changes"].append({**body["changes"][0], "entryId": "repeat-2", "expectedRevision": "b" * 64})

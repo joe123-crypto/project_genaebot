@@ -222,11 +222,23 @@ def job_names(rows):
     A campaign converted from a script keeps its original ``<slug>-promo`` job;
     one created in the console has ``console-<slug>-promo``. Either way the
     gateway reports the name. Its campaign switch can be on while its primary
-    entry is paused, so also honor the last confirmed primary pause."""
+    entry is paused, so also honor the last confirmed primary pause.
+
+    A campaign with no live entries requires no job at all. That covers one
+    created unscheduled -- whose runs, when it gets any, are
+    ``console-entry-<slug>-<id>`` and never the primary name -- and one whose
+    last run was removed from the timeline. Without this, taking a campaign off
+    the timeline would fail the next deploy with "required campaigns are not
+    enabled" for a job that is correctly absent."""
     names = set()
     for row in enabled(rows):
+        entries = row.get("scheduleEntries")
+        if entries is not None and not entries:
+            continue
         if any(entry.get("entryId") == "primary" and (entry.get("confirmed") or {}).get("paused") is True
-               for entry in row.get("scheduleEntries") or []):
+               for entry in entries or []):
+            continue
+        if entries and not any(entry.get("entryId") == "primary" for entry in entries):
             continue
         name = row.get("jobName")
         if not isinstance(name, str) or not name:

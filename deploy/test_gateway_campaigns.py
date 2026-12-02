@@ -67,6 +67,19 @@ class ParseTest(unittest.TestCase):
         ]))
         self.assertEqual(gc.job_names(rows), {"active-promo", "pending-promo"})
 
+    def test_release_does_not_require_a_job_for_a_campaign_with_no_live_runs(self):
+        """Taking a campaign off the timeline, or never putting it on, leaves no
+        primary job. Requiring one failed the next deploy with "required
+        campaigns are not enabled" for a job correctly absent."""
+        rows = gc.parse(reply([
+            row("unscheduled", scheduleEntries=[]),
+            row("entry-only", scheduleEntries=[{"entryId": "d3f2a1", "paused": False,
+                                                "confirmed": {"paused": False}}]),
+            row("active", scheduleEntries=[{"entryId": "primary", "paused": False,
+                                            "confirmed": {"paused": False}}]),
+        ]))
+        self.assertEqual(gc.job_names(rows), {"active-promo"})
+
     def test_an_error_reply_is_unavailable_not_an_empty_list(self):
         # console-read reports a failed read as {"error": ...} with exit 0, so
         # this is the shape most likely to be mistaken for "no campaigns".

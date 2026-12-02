@@ -108,8 +108,13 @@ def live_documents(env, campaign_id, *, opener, signer, now, sleep):
 def public_schedule(doc, day):
     result = []
     desired = entries.entries(doc)
-    if not isinstance(desired, dict) or not desired:
+    if not isinstance(desired, dict):
         raise ValueError("Invalid schedule entries")
+    # An empty map is a campaign with no runs, not a malformed document. It
+    # publishes an empty schedule, and `project` below reads that as not
+    # advertising rather than as a fault.
+    if not desired:
+        return []
     for entry in desired.values():
         if entry.get("deleted", False):
             continue

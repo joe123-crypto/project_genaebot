@@ -30,7 +30,16 @@ def need(condition, message, status=400):
 
 
 def definition(doc):
+    """The campaign's own daily time, or ``None`` when it has no schedule.
+
+    A campaign created without one never gains a ``schedule`` key: its runs live
+    in ``scheduleEntries`` from the first one onwards. Returning ``None`` rather
+    than raising keeps that an ordinary state -- the readers below report no
+    time for it, and a bare ``KeyError`` here used to take the whole campaigns
+    read down with it."""
     need(doc.get("kind") == "console", "unknown campaign", 404)
+    if doc.get("schedule") is None:
+        return None
     return {"cron": campaigns.cron_expression(doc["schedule"]), "timezone": doc["schedule"]["timezone"]}
 
 
@@ -70,6 +79,13 @@ def occurrence(value, day):
 def describe(doc, day):
     value = definition(doc)
     state = doc.get("scheduleEdit") or {}
+    if value is None:
+        # Not a broken cron: a campaign that has never been given a run. Say so
+        # in its own words, so a screen does not report a parse failure for a
+        # campaign whose operator simply has not scheduled it yet.
+        return {"revision": revision(doc), "editable": False,
+                "reason": "This campaign has no scheduled runs.",
+                "status": "pending" if state.get("pending") else "ready", "confirmedMinutes": None}
     try:
         parse(value)
         editable, reason = True, None
@@ -85,17 +101,36 @@ def describe(doc, day):
 def read_fields(doc, day, slug=""):
     value = definition(doc)
     edit = describe(doc, day)
-    if not edit["editable"]:
-        return {"scheduleEdit": edit}
     import console_schedule_entries
+    if "scheduleEntries" in doc:
+        # Once a campaign keeps its runs in entries, the only revision worth
+        # quoting is the entries one: it is what `console_schedule_entries.save`
+        # checks. Reporting the schedule-level revision here would hand the
+        # console a value guaranteed to be refused when it adds the first run to
+        # a campaign that has none on the timeline.
+        edit = {**edit, "revision": console_schedule_entries.revision(doc),
+                "editable": False, "reason": "Use the independent schedule entry controls."}
+    if edit["editable"] is False and value is None:
+        # No runs and no campaign-level time: report the absence plainly rather
+        # than a time nothing fires at.
+        return {"scheduleEntries": console_schedule_entries.rows(slug, doc, day) if "scheduleEntries" in doc else [],
+                "cron": "", "timezone": DISPLAY_ZONE, "hour": None, "minute": None,
+                "scheduleMinutes": None, "scheduleEdit": edit}
+    if not edit["editable"] and "scheduleEntries" not in doc:
+        return {"scheduleEdit": edit}
     entry_rows = console_schedule_entries.rows(slug, doc, day)
     if "scheduleEntries" in doc:
-        edit = {**edit, "editable": False, "reason": "Use the independent schedule entry controls."}
         # The campaign's own time stopped firing anything when it got entries;
         # report the entry that does, or every reader shows a stale time.
         lead = console_schedule_entries.lead_entry(doc)
-        if lead is not None:
-            value = {"cron": lead["cron"], "timezone": lead["timezone"]}
+        if lead is None:
+            # Every entry is deleted, so nothing fires at all. Falling back to
+            # the campaign's original `schedule` here is what made this report a
+            # time at which nothing runs -- the exact fault `lead_entry` exists
+            # to prevent.
+            return {"scheduleEntries": entry_rows, "cron": "", "timezone": (value or {}).get("timezone", DISPLAY_ZONE),
+                    "hour": None, "minute": None, "scheduleMinutes": None, "scheduleEdit": edit}
+        value = {"cron": lead["cron"], "timezone": lead["timezone"]}
     parts = parse(value)
     return {"scheduleEntries": entry_rows, "cron": value["cron"], "timezone": value["timezone"],
             "hour": int(parts[1]), "minute": int(parts[0]), "scheduleMinutes": occurrence(value, day), "scheduleEdit": edit}
