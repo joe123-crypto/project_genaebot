@@ -94,7 +94,17 @@ class ParseTest(unittest.TestCase):
             row("active", scheduleEntries=[{"entryId": "primary", "paused": False,
                                             "confirmed": {"paused": False}}]),
         ]))
-        self.assertEqual(gc.job_names(rows), {"active-promo"})
+        self.assertEqual(gc.job_names(rows), {"active-promo", "console-entry-entry-only-d3f2a1"})
+
+    def test_release_checks_live_extra_entries_even_with_a_paused_primary(self):
+        rows = gc.parse(reply([row("demo", scheduleEntries=[
+            {"entryId": "primary", "confirmed": {"paused": True}},
+            {"entryId": "live", "confirmed": {"paused": False}},
+            {"entryId": "paused", "confirmed": {"paused": True}},
+            {"entryId": "deleted", "confirmed": {"deleted": True}},
+            {"entryId": "pending-pause", "paused": True, "confirmed": {"paused": False}},
+        ])]))
+        self.assertEqual(gc.job_names(rows), {"console-entry-demo-live", "console-entry-demo-pending-pause"})
 
     def test_an_error_reply_is_unavailable_not_an_empty_list(self):
         # console-read reports a failed read as {"error": ...} with exit 0, so

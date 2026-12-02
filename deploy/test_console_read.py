@@ -723,6 +723,22 @@ class PausedAssignmentTests(unittest.TestCase):
         self.console._CATALOGUE["value"] = {"campaigns": {}, "source": None,
                                             "fetchedAt": None, "note": "no index"}
 
+    def test_entry_only_campaign_gets_a_send_in_preview_and_cap_projection(self):
+        campaign = self.config["promos"]["alpha"]
+        campaign.pop("schedule", None)
+        campaign["scheduleEntries"] = {"first-run": {
+            "cron": "15 12 * * *", "timezone": "Africa/Harare", "paused": False,
+            "deleted": False, "skipDates": []}}
+        self.assertNotIn("alpha", self.console.disabled_promos(self.day))
+        sending = [row for row in self.console.preview("alpha", self.day)["groups"] if row["sendsToday"]]
+        self.assertTrue(sending)
+        projected = {row["jid"]: row for row in self.console.group_rows(self.day)}
+        for row in sending:
+            self.assertIn("alpha", projected[row["jid"]]["allowedToday"])
+        campaign["scheduleEntries"]["first-run"]["paused"] = True
+        self.assertIn("alpha", self.console.disabled_promos(self.day))
+        self.assertFalse(any(row["sendsToday"] for row in self.console.preview("alpha", self.day)["groups"]))
+
     def test_a_paused_group_stays_in_the_campaigns_list_marked_paused(self):
         row = next(row for row in self.console.preview("alpha", self.day)["groups"]
                    if row["jid"] == self.paused)

@@ -75,6 +75,19 @@ class Entries(unittest.TestCase):
         self.assertEqual(result["entries"][0]["time"], "12:15")
         self.assertEqual(result["entries"][0]["recurrence"]["weekdays"], list(range(7)))
 
+    def test_entry_only_campaign_reports_its_actual_occurrence(self):
+        self.unscheduled()
+        entries.save(self.body(entry_id="first-run"), self.store, self.env)
+        doc = self.store.get("campaigns", self.slug)
+        self.assertEqual(campaigns.schedule_occurrence(doc, DAY), (DAY, 12 * 60 + 15))
+        self.assertEqual(campaigns.schedule_minutes(doc, DAY), 12 * 60 + 15)
+        self.assertEqual(campaigns.occurrences_for_day(doc, DAY), ["first-run"])
+        doc["scheduleEntries"]["first-run"]["paused"] = True
+        self.assertIsNone(campaigns.schedule_occurrence(doc, DAY))
+        doc["scheduleEntries"]["first-run"]["paused"] = False
+        doc["scheduleEntries"]["first-run"]["skipDates"] = [str(DAY)]
+        self.assertIsNone(campaigns.schedule_occurrence(doc, DAY))
+
     def test_revision_quoted_for_an_unscheduled_campaign_is_the_one_save_checks(self):
         """The console reads the campaign row's revision when it adds a first
         run. A row quoting the schedule-level revision would always be refused."""

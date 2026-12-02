@@ -50,6 +50,17 @@ class ReleaseTests(unittest.TestCase):
         rows = [campaign("console-web-design-promo")]
         self.assertEqual(RELEASE.required_campaigns(rows), {"console-web-design-promo"})
 
+    def test_missing_entry_job_fails_release_readiness(self):
+        rows = [{**campaign("console-demo-promo"), "slug": "demo", "scheduleEntries": [
+            {"entryId": "first-run", "confirmed": {"paused": False}}]}]
+        jobs = RELEASE.required_campaigns(rows)
+        self.assertEqual(jobs, {"console-entry-demo-first-run"})
+        with self.assertRaisesRegex(ValueError, "required campaigns"):
+            RELEASE.validate_readiness(self.report(), "new", SHA, "0", jobs)
+        report = self.report()
+        report["enabledJobs"].append("console-entry-demo-first-run")
+        RELEASE.validate_readiness(report, "new", SHA, "0", jobs)
+
     def test_an_unreachable_gateway_fails_the_release_before_it_starts(self):
         def explode():
             raise RELEASE.gateway_campaigns.Unavailable("railway ssh: no such service")
@@ -343,7 +354,8 @@ class ReadinessTests(unittest.TestCase):
             marker.write_text(f"Source commit: {SHA}\n")
             with closing(sqlite3.connect(state / "state/openclaw.sqlite")) as database:
                 database.execute("CREATE TABLE cron_jobs(name TEXT, enabled INTEGER)")
-                database.executemany("INSERT INTO cron_jobs VALUES (?,?)", [("fixture-promo", 1), ("private-job", 1)])
+                database.executemany("INSERT INTO cron_jobs VALUES (?,?)", [("fixture-promo", 1), ("private-job", 1),
+                    ("console-entry-demo-first-run", 1), ("console-entry-demo-paused", 0)])
                 database.commit()
             channels = {"channelAccounts": {"whatsapp": [{"accountId": key, "connected": True}
                                                         for key in ["default", "ads"]]}}
@@ -351,7 +363,7 @@ class ReadinessTests(unittest.TestCase):
                                                            "GENAIE_WHATSAPP_CACHE_CLEANUP": "1"})
             self.assertEqual(report["sourceCommit"], SHA)
             self.assertEqual(report["whatsappCacheCleanup"], "1")
-            self.assertEqual(report["enabledJobs"], ["fixture-promo"])
+            self.assertEqual(report["enabledJobs"], ["console-entry-demo-first-run", "fixture-promo"])
             self.assertNotIn("fixture-private", json.dumps(report))
             channels["channelAccounts"]["whatsapp"].pop()
             report = READY.inspect(state, marker, channels, {})

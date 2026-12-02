@@ -597,6 +597,18 @@ def reconcile_all(store, problems=None, sync_timeouts=True):
 
 def schedule_occurrence(campaign, day):
     """The local and displayed occurrence on a Harare Schedule date."""
+    if "scheduleEntries" in campaign:
+        import console_schedule_entries
+        import console_schedule
+
+        occurrences = []
+        for key, entry in console_schedule_entries.entries(campaign).items():
+            if not console_schedule_entries.allowed(campaign, key, day):
+                continue
+            minute = console_schedule.occurrence(entry, day)
+            shown = dt.datetime.combine(day, dt.time(), ZoneInfo("Africa/Harare")) + dt.timedelta(minutes=minute)
+            occurrences.append((shown.astimezone(ZoneInfo(entry["timezone"])).date(), minute))
+        return min(occurrences, key=lambda occurrence: occurrence[1]) if occurrences else None
     # An unscheduled campaign has no occurrence on any day, which is a fact
     # about it rather than a fault: say so instead of raising.
     if campaign.get("schedule") is None:

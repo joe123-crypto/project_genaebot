@@ -29,7 +29,7 @@ def inspect(state, marker, channels, environment):
     disconnected = expected - connected
     with closing(sqlite3.connect(f"file:{state / 'state/openclaw.sqlite'}?mode=ro", uri=True)) as database:
         jobs = [row[0] for row in database.execute("SELECT name FROM cron_jobs WHERE enabled=1")
-                if row[0].endswith(("-promo", "-feed"))]
+                if row[0].endswith(("-promo", "-feed")) or row[0].startswith("console-entry-")]
     source = re.search(r"^Source commit: ([0-9a-f]{40})$", marker.read_text(), re.MULTILINE)
     return {
         "ready": True,
