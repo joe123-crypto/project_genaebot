@@ -17,8 +17,12 @@ IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
 def entries(doc):
-    return copy.deepcopy(doc.get("scheduleEntries") if "scheduleEntries" in doc else {
-        "primary": {**schedule.definition(doc), "paused": False, "deleted": False, "skipDates": []}})
+    if "scheduleEntries" in doc:
+        return copy.deepcopy(doc["scheduleEntries"])
+    # `definition` reports None for a campaign with no schedule, so there is no
+    # primary run to synthesise and no time to invent one from.
+    value = schedule.definition(doc)
+    return {} if value is None else {"primary": {**value, "paused": False, "deleted": False, "skipDates": []}}
 
 
 def lead_entry(doc):

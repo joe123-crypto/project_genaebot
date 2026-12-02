@@ -57,6 +57,16 @@ class PublicCampaignTests(Harness):
         self.assertEqual(self.lookup(campaign_id="bricks")["campaigns"][0],
                          {"campaign_id": "bricks", "name": "Bricks", "advertising_status": "disabled"})
 
+    def test_unscheduled_campaign_still_answers_about_its_offer(self):
+        """A campaign created with no posting time, or taken off the timeline,
+        has an empty entries map. That is a campaign that posts nothing, not a
+        malformed document, so the offer still answers a customer."""
+        self.put("bricks", captions=["Red commons: $95 per 1000."], scheduleEntries={})
+        row = self.lookup(campaign_id="bricks")["campaigns"][0]
+        self.assertEqual(row["advertising_status"], "paused")
+        self.assertEqual(row["schedule"], [])
+        self.assertIn("$95", row["advertised_content"][0])
+
     def test_ambiguous_offers_require_clarification_and_conflicting_captions_stay_separate(self):
         self.put("brick-sale", captions=["Red bricks $90 per 1000"])
         result = self.lookup(query="bricks")

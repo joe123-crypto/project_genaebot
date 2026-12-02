@@ -67,6 +67,45 @@ class ParseTest(unittest.TestCase):
         ]))
         self.assertEqual(gc.job_names(rows), {"active-promo", "pending-promo"})
 
+    def test_a_campaign_with_no_runs_is_read_rather_than_refused(self):
+        """`parse` runs before any gate. Demanding a time from a campaign that
+        has none refused the whole fleet -- failing the release gate and the
+        deploy window together, before either could reach its own rules."""
+        rows = gc.parse(reply([row("unscheduled", hour=None, minute=None, scheduleEntries=[]),
+                               row("active")]))
+        self.assertEqual([entry["slug"] for entry in rows], ["unscheduled", "active"])
+        # Nothing fires, so it occupies no window and collides with nothing.
+        self.assertEqual(gc.starts(rows[0]), [])
+
+    def test_a_campaign_with_no_occurrence_today_still_reports_its_window(self):
+        """An empty entries list alone is not "unscheduled": a weekday-restricted
+        campaign reports none on a day it does not run while keeping its hour,
+        and dropping it would stop the overlap lint checking it."""
+        self.assertEqual(len(gc.starts(row("weekly", scheduleEntries=[]))), 1)
+
+    def test_release_does_not_require_a_job_for_a_campaign_with_no_live_runs(self):
+        """Taking a campaign off the timeline, or never putting it on, leaves no
+        primary job. Requiring one failed the next deploy with "required
+        campaigns are not enabled" for a job correctly absent."""
+        rows = gc.parse(reply([
+            row("unscheduled", scheduleEntries=[]),
+            row("entry-only", scheduleEntries=[{"entryId": "d3f2a1", "paused": False,
+                                                "confirmed": {"paused": False}}]),
+            row("active", scheduleEntries=[{"entryId": "primary", "paused": False,
+                                            "confirmed": {"paused": False}}]),
+        ]))
+        self.assertEqual(gc.job_names(rows), {"active-promo", "console-entry-entry-only-d3f2a1"})
+
+    def test_release_checks_live_extra_entries_even_with_a_paused_primary(self):
+        rows = gc.parse(reply([row("demo", scheduleEntries=[
+            {"entryId": "primary", "confirmed": {"paused": True}},
+            {"entryId": "live", "confirmed": {"paused": False}},
+            {"entryId": "paused", "confirmed": {"paused": True}},
+            {"entryId": "deleted", "confirmed": {"deleted": True}},
+            {"entryId": "pending-pause", "paused": True, "confirmed": {"paused": False}},
+        ])]))
+        self.assertEqual(gc.job_names(rows), {"console-entry-demo-live", "console-entry-demo-pending-pause"})
+
     def test_an_error_reply_is_unavailable_not_an_empty_list(self):
         # console-read reports a failed read as {"error": ...} with exit 0, so
         # this is the shape most likely to be mistaken for "no campaigns".
@@ -85,7 +124,7 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(gc.job_names(rows), set())
 
     def test_a_missing_field_names_itself_and_its_campaign(self):
-        for field in gc.REQUIRED:
+        for field in gc.REQUIRED + gc.SCHEDULED_REQUIRED:
             incomplete = row("a")
             del incomplete[field]
             with self.assertRaises(gc.Unavailable) as caught:

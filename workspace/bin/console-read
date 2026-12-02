@@ -580,7 +580,7 @@ def write_capabilities():
         # The two optional flags say a campaign may be created with no pictures
         # (it posts its caption as text) and with no groups (added later). A bot
         # without them is read by the console as requiring both.
-        "campaignCreation": {"create": True,
+        "campaignCreation": {"create": True, "scheduleOptional": True,
                              "images": ad_assets.display_origin()[0] is not None and prefix is not None,
                              "scheduling": True,
                              "keyPrefix": prefix,
@@ -778,7 +778,7 @@ def main(argv):
                 deleted = resolved().get("deleted", [])
                 choices = [{"slug": slug, "name": row.get("name"),
                             "enabled": bool(resolved().get("storeSwitches", {}).get(slug))
-                                       and row.get("scheduleStatus") == "ready"}
+                                       and console_campaigns.is_scheduled(row)}
                            for slug, row in console_campaigns.definitions(membership()).items()
                            if slug not in deleted]
                 payload["context"] = {"writes": write_capabilities(), "actions": action_capabilities(),

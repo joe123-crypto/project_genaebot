@@ -74,8 +74,22 @@ TIMEOUT_SECONDS = 180
 # What a gate is allowed to act on. A campaign is only included when all of
 # these are present and of the right type, because a gate that silently defaults
 # a missing schedule to midnight is worse than one that says it cannot tell.
-REQUIRED = ("slug", "enabled", "hour", "minute", "timezone", "targetCount",
-            "timeoutSeconds")
+REQUIRED = ("slug", "enabled", "timezone", "targetCount", "timeoutSeconds")
+# Only a campaign with a run to report has a time of day. One that has never
+# been put on the timeline, or whose last run was taken off it, reports none --
+# and a gate that demanded one refused to read the whole fleet over a campaign
+# that is correctly unscheduled, before it ever got as far as job_names.
+SCHEDULED_REQUIRED = ("hour", "minute")
+
+
+def unscheduled(row):
+    """No live run at all, as the gateway reports it.
+
+    An older bot reports no entries list at all, which is never this: absent is
+    "this bot does not break runs out into entries", while an empty list is
+    "this campaign has none"."""
+    entries = row.get("scheduleEntries")
+    return isinstance(entries, list) and not entries and row.get("hour") is None
 
 
 # Mirrors of workspace/lib/promo_broadcast.py's defaults, pinned by a test. The
@@ -159,7 +173,8 @@ def parse(text, allow_empty=False):
     for row in rows:
         if not isinstance(row, dict):
             raise Unavailable("a campaign row is not an object")
-        missing = [name for name in REQUIRED if row.get(name) is None]
+        names = REQUIRED if unscheduled(row) else REQUIRED + SCHEDULED_REQUIRED
+        missing = [name for name in names if row.get(name) is None]
         if missing:
             raise Unavailable("campaign %r is missing %s"
                               % (row.get("slug"), ", ".join(missing)))
@@ -220,21 +235,28 @@ def enabled(rows):
 
 
 def job_names(rows):
-    """The primary jobs required by the release startup check.
+    """Jobs required by the release startup check, including independent runs.
 
-    A campaign converted from a script keeps its original ``<slug>-promo`` job;
-    one created in the console has ``console-<slug>-promo``. Either way the
-    gateway reports the name. Its campaign switch can be on while its primary
-    entry is paused, so also honor the last confirmed primary pause."""
+    Use each entry's confirmed pause/deletion while a change is pending. An
+    empty entries list requires no job; legacy rows without entries still use
+    their reported primary job name.
+    """
     names = set()
     for row in enabled(rows):
-        if any(entry.get("entryId") == "primary" and (entry.get("confirmed") or {}).get("paused") is True
-               for entry in row.get("scheduleEntries") or []):
-            continue
-        name = row.get("jobName")
-        if not isinstance(name, str) or not name:
-            raise Unavailable("campaign %r has no job name" % row.get("slug"))
-        names.add(name)
+        entries = row.get("scheduleEntries")
+        if entries is None:
+            entries = [{"entryId": "primary"}]
+        for entry in entries:
+            state = entry.get("confirmed") or entry
+            if state.get("paused") or state.get("deleted"):
+                continue
+            key = entry.get("entryId")
+            if not isinstance(key, str) or not key:
+                raise Unavailable("campaign %r has an entry with no ID" % row.get("slug"))
+            name = row.get("jobName") if key == "primary" else "console-entry-%s-%s" % (row["slug"], key)
+            if not isinstance(name, str) or not name:
+                raise Unavailable("campaign %r has no job name" % row.get("slug"))
+            names.add(name)
     return names
 
 
@@ -279,6 +301,12 @@ def starts(row):
 
     A row without entries (an older bot) falls back to its own time."""
     entries = row.get("scheduleEntries")
+    # Nothing fires, so it holds no window and can collide with nothing. Asked
+    # of `unscheduled` rather than of an empty list alone: a weekday-restricted
+    # campaign with no occurrence today also reports no entries while keeping an
+    # hour, and silently dropping it would stop the overlap lint checking it.
+    if unscheduled(row):
+        return []
     if not isinstance(entries, list) or not entries:
         return [(row.get("jobName") or row["slug"], ZoneInfo(row["timezone"]),
                  int(row["hour"]), int(row["minute"]))]

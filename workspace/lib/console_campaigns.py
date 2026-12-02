@@ -79,16 +79,22 @@ def validate_definition(slug, data, env=None):
     need(type(data.get("trackClicks", True)) is bool, "trackClicks must be boolean")
     captions = data.get("captions")
     need(isinstance(captions, list) and captions and all(isinstance(text, str) and text.strip() for text in captions), "keep at least one nonblank caption")
+    # A campaign may be created with no schedule at all: it exists, it has copy,
+    # pictures and groups, and it posts nothing until the console's timeline
+    # gives it a run. Such a campaign is stored with an empty ``scheduleEntries``
+    # map and no ``schedule`` key, so no reader has to invent a time for it --
+    # see ``console_schedule.definition``.
     schedule = data.get("schedule")
-    need(isinstance(schedule, dict) and not set(schedule) - {"time", "timezone", "weekdays"}, "invalid schedule")
-    need(isinstance(schedule.get("time"), str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", schedule["time"]), "invalid posting time")
-    # Every campaign firing at :00 makes the account's day perfectly periodic.
-    need(not schedule["time"].endswith(":00"), "choose a posting time that is not on the hour")
-    need(valid_days(schedule.get("weekdays")), "choose campaign weekdays")
-    try:
-        ZoneInfo(schedule.get("timezone", ""))
-    except (ValueError, KeyError, TypeError):
-        raise writer.WriteRefused("invalid timezone")
+    if schedule is not None:
+        need(isinstance(schedule, dict) and not set(schedule) - {"time", "timezone", "weekdays"}, "invalid schedule")
+        need(isinstance(schedule.get("time"), str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", schedule["time"]), "invalid posting time")
+        # Every campaign firing at :00 makes the account's day perfectly periodic.
+        need(not schedule["time"].endswith(":00"), "choose a posting time that is not on the hour")
+        need(valid_days(schedule.get("weekdays")), "choose campaign weekdays")
+        try:
+            ZoneInfo(schedule.get("timezone", ""))
+        except (ValueError, KeyError, TypeError):
+            raise writer.WriteRefused("invalid timezone")
     images = data.get("images")
     # None is allowed: a campaign without pictures posts its caption as text.
     need(isinstance(images, list) and len(images) <= 20, "choose at most 20 pictures")
@@ -140,7 +146,7 @@ def validate(data, env=None):
     need(isinstance(data.get("requestId"), str) and re.fullmatch(r"[a-f0-9-]{36}", data["requestId"]), "invalid request ID")
     need(isinstance(data.get("slug"), str) and SLUG.fullmatch(data["slug"]) and data["slug"] != "new", "invalid or reserved campaign ID")
     validate_definition(data["slug"], data, env)
-    schedule = data["schedule"]
+    schedule = data.get("schedule")
     groups = data.get("groups")
     # No upper bound: a campaign's run is given as long as its groups need (see
     # sync_run_timeouts). The request size cap above still bounds one request.
@@ -155,6 +161,9 @@ def validate(data, env=None):
         seen.add(jid)
         need(type(group.get("paused", False)) is bool, "group pause must be boolean")
         if "weekdays" in group:
+            # With no campaign schedule there are no campaign weekdays for a
+            # restriction to be a subset of, so there is nothing to restrict yet.
+            need(schedule is not None, "a campaign with no schedule cannot restrict a group to weekdays")
             need(valid_days(group["weekdays"]) and set(group["weekdays"]) <= set(schedule["weekdays"]), "group weekdays must be a nonempty subset of campaign weekdays")
     for key in ("comment", "weeklyComment"):
         need(isinstance(data.get(key, ""), str) and len(data.get(key, "")) <= 2000, "notes must be at most 2000 characters")
@@ -311,8 +320,13 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
             if group is not None:
                 raw["groups"].append((selection["jid"], config.encode_fields(group)))
         need(slug not in dict(raw["campaigns"]), "a campaign with this ID already exists; choose a different name")
+        # No schedule means no runs: an empty ``scheduleEntries`` map rather
+        # than a ``schedule`` key. ``_reconcile_one`` already routes a document
+        # carrying that key to the entry reconciler, which registers no gateway
+        # job for an empty map -- exactly what an unscheduled campaign wants.
+        timing = {"schedule": data["schedule"]} if data.get("schedule") is not None else {"scheduleEntries": {}}
         campaign = {"kind": "console", "name": data["name"].strip(), "enabled": data["enabled"],
-                    "captions": data["captions"], "schedule": data["schedule"], "tracking": data.get("tracking", {}), "trackClicks": data.get("trackClicks", True),
+                    "captions": data["captions"], **timing, "tracking": data.get("tracking", {}), "trackClicks": data.get("trackClicks", True),
                     "comment": data.get("comment", ""), "weekly_comment": data.get("weeklyComment", ""),
                     # Derived from the groups, never the form: an older console
                     # still sends its own figure, and it is not what the run needs.
@@ -330,7 +344,10 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
             group["promos"] = list(dict.fromkeys(list(group.get("promos") or []) + [slug]))
             if selection.get("paused"):
                 group["paused_promos"] = list(dict.fromkeys(list(group.get("paused_promos") or []) + [slug]))
-            restriction = selection.get("weekdays", data["schedule"]["weekdays"])
+            # With no campaign schedule every day is unrestricted: the runs that
+            # decide the posting days do not exist yet, and `validate` has
+            # already refused a per-group restriction in that case.
+            restriction = selection.get("weekdays", (data.get("schedule") or {}).get("weekdays", list(range(7))))
             if set(restriction) != set(range(7)):
                 group.setdefault("weekly", {})[slug] = [DAYS[day] for day in sorted(restriction)]
             raw["groups"] = [(key, fields) for key, fields in raw["groups"] if key != jid] + [(jid, config.encode_fields(group))]
@@ -580,6 +597,22 @@ def reconcile_all(store, problems=None, sync_timeouts=True):
 
 def schedule_occurrence(campaign, day):
     """The local and displayed occurrence on a Harare Schedule date."""
+    if "scheduleEntries" in campaign:
+        import console_schedule_entries
+        import console_schedule
+
+        occurrences = []
+        for key, entry in console_schedule_entries.entries(campaign).items():
+            if not console_schedule_entries.allowed(campaign, key, day):
+                continue
+            minute = console_schedule.occurrence(entry, day)
+            shown = dt.datetime.combine(day, dt.time(), ZoneInfo("Africa/Harare")) + dt.timedelta(minutes=minute)
+            occurrences.append((shown.astimezone(ZoneInfo(entry["timezone"])).date(), minute))
+        return min(occurrences, key=lambda occurrence: occurrence[1]) if occurrences else None
+    # An unscheduled campaign has no occurrence on any day, which is a fact
+    # about it rather than a fault: say so instead of raising.
+    if campaign.get("schedule") is None:
+        return None
     display = ZoneInfo("Africa/Harare")
     zone = ZoneInfo(campaign["schedule"]["timezone"])
     hour, minute = map(int, campaign["schedule"]["time"].split(":"))
@@ -592,6 +625,19 @@ def schedule_occurrence(campaign, day):
         if shown.date() == day:
             return local_date, shown.hour * 60 + shown.minute
     return None
+
+
+def is_scheduled(campaign):
+    """Whether this campaign has a run that will actually fire.
+
+    Not "was it born with a time": a campaign created unscheduled and later
+    placed on the console's timeline has runs but never a ``schedule`` key, and
+    one created with a time has none left once its last entry is deleted. Every
+    reader that reports a campaign as posting asks here, so the campaigns
+    payload and the group picker's own switch cannot drift apart."""
+    import console_schedule_entries
+    return (any(not entry.get("deleted") for entry in console_schedule_entries.entries(campaign).values())
+            and campaign.get("scheduleStatus") == "ready")
 
 
 def schedule_minutes(campaign, day):
@@ -664,11 +710,24 @@ def records(membership, day, switches=None, only_slug=None):
         for jid in list(daily) + list(weekly):
             line = promo_membership.account_of(membership["groups"][jid])
             accounts[line] = accounts.get(line, 0) + 1
-        hour, minute = map(int, campaign["schedule"]["time"].split(":"))
-        result.append({"slug": slug, "name": campaign["name"], "enabled": bool((switches or {}).get(slug)) and campaign.get("scheduleStatus") == "ready",
-                       "storeEnabled": bool((switches or {}).get(slug)), "cronEnabled": campaign.get("scheduleStatus") == "ready",
-                       "cron": cron_expression(campaign["schedule"]), "hour": hour, "minute": minute,
-                       "scheduleMinutes": schedule_minutes(campaign, day), "timezone": campaign["schedule"]["timezone"],
+        # An unscheduled campaign reports no time at all rather than a stale or
+        # invented one, and no cron, because none is registered for it. The
+        # console reads `hour is None` as "not scheduled" and says so beside the
+        # name, so a campaign switched on but never placed on the timeline
+        # cannot be reported as posting.
+        # "Scheduled" is whether any run survives, not whether the campaign was
+        # born with a time: one created unscheduled and later placed on the
+        # timeline has runs but never a `schedule` key, and one created with a
+        # time has none left once its last entry is deleted. `read_fields`
+        # overlays cron/hour/minute below from the same entries, so the two
+        # cannot disagree.
+        timing = campaign.get("schedule")
+        hour, minute = map(int, timing["time"].split(":")) if timing else (None, None)
+        scheduled = is_scheduled(campaign)
+        result.append({"slug": slug, "name": campaign["name"], "enabled": bool((switches or {}).get(slug)) and scheduled,
+                       "storeEnabled": bool((switches or {}).get(slug)), "cronEnabled": scheduled,
+                       "cron": cron_expression(timing) if timing else "", "hour": hour, "minute": minute,
+                       "scheduleMinutes": schedule_minutes(campaign, day), "timezone": (timing or {}).get("timezone", "Africa/Harare"),
                        "failureAlertTo": campaign.get("failureAlertTo", ""),
                        "timeoutSeconds": campaign["timeoutSeconds"], "captions": campaign["captions"], "tracking": campaign.get("tracking", {}), "trackClicks": campaign.get("trackClicks", True),
                        "images": [image["filename"] for image in campaign["images"]],
@@ -694,8 +753,13 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
     now = now or dt.datetime.now(dt.timezone.utc)
     entry_id = os.environ.get("GENAIE_SCHEDULE_ENTRY", "primary")
     entry = campaign.get("scheduleEntries", {}).get(entry_id)
-    day = now.astimezone(ZoneInfo(entry["timezone"] if entry else campaign["schedule"]["timezone"])).date()
-    if not dry and entry is None and day.weekday() not in campaign["schedule"]["weekdays"]:
+    # A campaign with no schedule and no named entry was never asked to post
+    # anything: there is no day to check it against. Reachable from a stale
+    # gateway job, a dry run or console-campaign-check, none of which should
+    # raise over a campaign that simply has no runs.
+    timing = campaign.get("schedule")
+    day = now.astimezone(ZoneInfo(entry["timezone"] if entry else (timing or {}).get("timezone", "Africa/Harare"))).date()
+    if not dry and entry is None and (timing is None or day.weekday() not in timing["weekdays"]):
         return 0
     # Keep strict all-picture validation for data-only campaigns: there are no
     # baked files to fall back to, and a missing asset must never change rotation.
