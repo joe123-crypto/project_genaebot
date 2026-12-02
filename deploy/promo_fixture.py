@@ -67,12 +67,17 @@ def schedule(time, *, weekdays=None, timezone="Africa/Harare"):
 
 def campaign(name, time, *, enabled=True, captions=None, prefix="XX",
              images=1, weekdays=None, job=None, timeout=7200, status="ready"):
-    """One data-defined campaign document, as the store holds it."""
+    """One data-defined campaign document, as the store holds it.
+
+    ``time=None`` is a campaign with no schedule at all: it exists and posts
+    nothing until the console's timeline gives it a run, which it holds as an
+    empty ``scheduleEntries`` map and no ``schedule`` key."""
     doc = {"kind": "console", "name": name.replace("-", " ").title(),
            "enabled": enabled,
            "captions": captions or ["%s caption one" % name, "%s caption two" % name],
            "tracking": {"label": name, "prefix": prefix},
-           "schedule": schedule(time, weekdays=weekdays),
+           **({"schedule": schedule(time, weekdays=weekdays)} if time is not None
+              else {"scheduleEntries": {}}),
            "timeoutSeconds": timeout, "failureAlertTo": LINES["default"],
            "images": [{"filename": "%s-%d.jpg" % (name, n + 1),
                        "key": "ads/%s/%s.jpg" % (name, "%064x" % (n + 1)),
@@ -108,6 +113,9 @@ def membership():
                               job="alpha-promo"),
             "beta": campaign("beta", "13:21", prefix="BE"),
             "paused": campaign("paused", "15:43", prefix="PA", enabled=False),
+            # Switched on and never given a posting time: it must read as "not
+            # scheduled" everywhere rather than breaking a reader or a gate.
+            "unplaced": campaign("unplaced", None, prefix="UN"),
         },
         "groups": groups,
     }

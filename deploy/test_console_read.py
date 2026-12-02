@@ -189,7 +189,9 @@ class ConsoleReadTests(BridgeCase):
             self.assertIsInstance(record["assets"], list)
             for asset in record["assets"]:
                 self.assertEqual(set(asset), ASSET_KEYS, record["slug"])
-        slots = [(r["hour"], r["minute"]) for r in records]
+        # console-read sorts an unscheduled campaign last rather than at
+        # midnight, so the expected order uses the same key it does.
+        slots = [(r["hour"] if r["hour"] is not None else 99, r["minute"] or 0) for r in records]
         self.assertEqual(slots, sorted(slots))
 
     def test_a_converted_campaign_reports_the_job_name_it_kept(self):
@@ -295,7 +297,12 @@ class ConsoleReadTests(BridgeCase):
         off = self.disabled()
         self.assertTrue(off, "expected the fixture to switch one campaign off")
         for record in self.ok("campaigns", "--date", DAY)["campaigns"]:
-            self.assertTrue(record["scheduleEntries"], record["slug"])
+            # A campaign with no posting time has no runs to carry the switch.
+            # Every other one must still have at least one.
+            if record["hour"] is None:
+                self.assertEqual(record["scheduleEntries"], [], record["slug"])
+            else:
+                self.assertTrue(record["scheduleEntries"], record["slug"])
             for entry in record["scheduleEntries"]:
                 self.assertIs(entry["campaignEnabled"], record["storeEnabled"], record["slug"])
 
@@ -304,10 +311,20 @@ class ConsoleReadTests(BridgeCase):
         self.assertTrue(off, "expected the fixture to switch one campaign off")
         for record in self.ok("campaigns", "--date", DAY)["campaigns"]:
             self.assertIsInstance(record["enabled"], bool, record["slug"])
-            self.assertEqual(record["enabled"], record["slug"] not in off,
+            self.assertIsInstance(record["storeEnabled"], bool, record["slug"])
+            self.assertEqual(record["storeEnabled"], record["slug"] not in off,
                              record["slug"])
-        self.assertEqual(self.ok("groups", "--date", DAY)["disabledPromos"],
-                         sorted(off))
+            # `enabled` is "will post", which a campaign with no runs is not
+            # however its switch is set -- so it is never reported as posting.
+            expected = record["slug"] not in off and record["hour"] is not None
+            self.assertEqual(record["enabled"], expected, record["slug"])
+        # `disabledPromos` is "nothing may predict a send for it today", which
+        # is a wider set than the switch: it already covered a campaign with no
+        # occurrence on this date, and now covers one with no runs at all.
+        records = self.ok("campaigns", "--date", DAY)["campaigns"]
+        silent = sorted(off | {r["slug"] for r in records if r["scheduleMinutes"] is None})
+        self.assertEqual(self.ok("groups", "--date", DAY)["disabledPromos"], silent)
+        self.assertIn("unplaced", silent)
 
     def test_a_switched_off_campaign_is_never_predicted_to_send(self):
         """It stands down whatever the caps say. It stays in each group's

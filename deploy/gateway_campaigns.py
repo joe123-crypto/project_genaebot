@@ -74,8 +74,22 @@ TIMEOUT_SECONDS = 180
 # What a gate is allowed to act on. A campaign is only included when all of
 # these are present and of the right type, because a gate that silently defaults
 # a missing schedule to midnight is worse than one that says it cannot tell.
-REQUIRED = ("slug", "enabled", "hour", "minute", "timezone", "targetCount",
-            "timeoutSeconds")
+REQUIRED = ("slug", "enabled", "timezone", "targetCount", "timeoutSeconds")
+# Only a campaign with a run to report has a time of day. One that has never
+# been put on the timeline, or whose last run was taken off it, reports none --
+# and a gate that demanded one refused to read the whole fleet over a campaign
+# that is correctly unscheduled, before it ever got as far as job_names.
+SCHEDULED_REQUIRED = ("hour", "minute")
+
+
+def unscheduled(row):
+    """No live run at all, as the gateway reports it.
+
+    An older bot reports no entries list at all, which is never this: absent is
+    "this bot does not break runs out into entries", while an empty list is
+    "this campaign has none"."""
+    entries = row.get("scheduleEntries")
+    return isinstance(entries, list) and not entries and row.get("hour") is None
 
 
 # Mirrors of workspace/lib/promo_broadcast.py's defaults, pinned by a test. The
@@ -156,7 +170,8 @@ def parse(text):
     for row in rows:
         if not isinstance(row, dict):
             raise Unavailable("a campaign row is not an object")
-        missing = [name for name in REQUIRED if row.get(name) is None]
+        names = REQUIRED if unscheduled(row) else REQUIRED + SCHEDULED_REQUIRED
+        missing = [name for name in names if row.get(name) is None]
         if missing:
             raise Unavailable("campaign %r is missing %s"
                               % (row.get("slug"), ", ".join(missing)))
@@ -288,6 +303,12 @@ def starts(row):
 
     A row without entries (an older bot) falls back to its own time."""
     entries = row.get("scheduleEntries")
+    # Nothing fires, so it holds no window and can collide with nothing. Asked
+    # of `unscheduled` rather than of an empty list alone: a weekday-restricted
+    # campaign with no occurrence today also reports no entries while keeping an
+    # hour, and silently dropping it would stop the overlap lint checking it.
+    if unscheduled(row):
+        return []
     if not isinstance(entries, list) or not entries:
         return [(row.get("jobName") or row["slug"], ZoneInfo(row["timezone"]),
                  int(row["hour"]), int(row["minute"]))]

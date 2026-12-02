@@ -539,11 +539,11 @@ def write_capabilities():
         "campaignDeletion": __import__("campaign_deletion").capability(),
         "scheduleEditing": {"edit": os.path.isfile(str(Path(__file__).with_name("console-schedule"))),
                             "entries": os.path.isfile(str(Path(__file__).with_name("run-schedule-entry")))},
-        # `unscheduled`: the console may omit `schedule` when creating, and the
+        # `scheduleOptional`: the console may omit `schedule` when creating, and the
         # campaign is stored with no runs until its timeline gives it one. A
         # console talking to an older bot keeps asking for a posting time,
         # because that bot would refuse a request without one.
-        "campaignCreation": {"create": True, "unscheduled": True,
+        "campaignCreation": {"create": True, "scheduleOptional": True,
                              "images": ad_assets.display_origin()[0] is not None and prefix is not None,
                              "scheduling": True,
                              "keyPrefix": prefix},
@@ -737,7 +737,7 @@ def main(argv):
                 deleted = resolved().get("deleted", [])
                 choices = [{"slug": slug, "name": row.get("name"),
                             "enabled": bool(resolved().get("storeSwitches", {}).get(slug))
-                                       and row.get("scheduleStatus") == "ready"}
+                                       and console_campaigns.is_scheduled(row)}
                            for slug, row in console_campaigns.definitions(membership()).items()
                            if slug not in deleted]
                 payload["context"] = {"writes": write_capabilities(), "actions": action_capabilities(),

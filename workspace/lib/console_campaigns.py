@@ -612,6 +612,19 @@ def schedule_occurrence(campaign, day):
     return None
 
 
+def is_scheduled(campaign):
+    """Whether this campaign has a run that will actually fire.
+
+    Not "was it born with a time": a campaign created unscheduled and later
+    placed on the console's timeline has runs but never a ``schedule`` key, and
+    one created with a time has none left once its last entry is deleted. Every
+    reader that reports a campaign as posting asks here, so the campaigns
+    payload and the group picker's own switch cannot drift apart."""
+    import console_schedule_entries
+    return (any(not entry.get("deleted") for entry in console_schedule_entries.entries(campaign).values())
+            and campaign.get("scheduleStatus") == "ready")
+
+
 def schedule_minutes(campaign, day):
     occurrence = schedule_occurrence(campaign, day)
     return occurrence[1] if occurrence else None
@@ -642,11 +655,9 @@ def records(membership, day, switches=None, only_slug=None):
         # time has none left once its last entry is deleted. `read_fields`
         # overlays cron/hour/minute below from the same entries, so the two
         # cannot disagree.
-        import console_schedule_entries
         timing = campaign.get("schedule")
-        live = any(not entry.get("deleted") for entry in console_schedule_entries.entries(campaign).values())
         hour, minute = map(int, timing["time"].split(":")) if timing else (None, None)
-        scheduled = live and campaign.get("scheduleStatus") == "ready"
+        scheduled = is_scheduled(campaign)
         result.append({"slug": slug, "name": campaign["name"], "enabled": bool((switches or {}).get(slug)) and scheduled,
                        "storeEnabled": bool((switches or {}).get(slug)), "cronEnabled": scheduled,
                        "cron": cron_expression(timing) if timing else "", "hour": hour, "minute": minute,
@@ -676,8 +687,13 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
     now = now or dt.datetime.now(dt.timezone.utc)
     entry_id = os.environ.get("GENAIE_SCHEDULE_ENTRY", "primary")
     entry = campaign.get("scheduleEntries", {}).get(entry_id)
-    day = now.astimezone(ZoneInfo(entry["timezone"] if entry else campaign["schedule"]["timezone"])).date()
-    if not dry and entry is None and day.weekday() not in campaign["schedule"]["weekdays"]:
+    # A campaign with no schedule and no named entry was never asked to post
+    # anything: there is no day to check it against. Reachable from a stale
+    # gateway job, a dry run or console-campaign-check, none of which should
+    # raise over a campaign that simply has no runs.
+    timing = campaign.get("schedule")
+    day = now.astimezone(ZoneInfo(entry["timezone"] if entry else (timing or {}).get("timezone", "Africa/Harare"))).date()
+    if not dry and entry is None and (timing is None or day.weekday() not in timing["weekdays"]):
         return 0
     # Keep strict all-picture validation for data-only campaigns: there are no
     # baked files to fall back to, and a missing asset must never change rotation.
