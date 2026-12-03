@@ -157,8 +157,9 @@ export function createWhatsAppGroupDiscovery({ accountId,
 
   function membershipChanged(update) {
     const normalize = value => String(value?.id ?? value ?? '').replace(/:\d+@/, '@');
+    const identities = new Set([socket?.user?.id, socket?.user?.lid].filter(Boolean).map(normalize));
     if (update?.action === 'remove' && GROUP.test(update.id ?? '') &&
-        update.participants?.some(participant => normalize(participant) === normalize(socket?.user?.id))) {
+        update.participants?.some(participant => identities.has(normalize(participant)))) {
       void pruneGroupFromInventory(filename, accountId, update.id, () => now().getTime());
     }
     if (eventTimer) clearTimeout(eventTimer);

@@ -307,3 +307,18 @@ test('self-removal prunes immediately and debounced membership events reconcile 
   assert.ok(calls <= 3);
   d.stop(); assert.equal(ev.listenerCount('groups.upsert'), 0);
 });
+
+
+test('LID self-removal is immediate even when reconciliation fails', async t => {
+  const f = fixture(t), d = f.create(), ev = new EventEmitter(); let fail = false;
+  d.start({ user: { id: '123@s.whatsapp.net', lid: '999@lid' }, ev,
+    groupFetchAllParticipating: async () => { if (fail) throw new Error('offline'); return { '1@g.us': {} }; } });
+  await d.scan();
+  fail = true;
+  ev.emit('group-participants.update', { id: '1@g.us', action: 'remove', participants: [{ id: '999:5@lid' }] });
+  await delay(30);
+  assert.equal(f.read().groups['1@g.us'], undefined);
+  await delay(300); await d.scan();
+  assert.equal(f.read().lastError, 'lookup_failed');
+  assert.equal(f.read().groups['1@g.us'], undefined);
+});
