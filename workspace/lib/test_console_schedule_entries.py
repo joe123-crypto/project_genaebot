@@ -88,6 +88,44 @@ class Entries(unittest.TestCase):
         doc["scheduleEntries"]["first-run"]["skipDates"] = [str(DAY)]
         self.assertIsNone(campaigns.schedule_occurrence(doc, DAY))
 
+    def test_create_with_custom_weekdays_outside_displayed_day(self):
+        doc = self.unscheduled()
+        body = self.body(entry_id="weekly-run")
+        days = [(DAY.weekday() + 1) % 7]
+        body["changes"][0]["weekdays"] = days
+        result = entries.save(body, self.store, self.env)
+        row = result["entries"][0]
+        self.assertFalse(row["occursOnDate"])
+        self.assertEqual(row["time"], "12:15")
+        self.assertEqual(row["recurrence"]["weekdays"], days)
+        self.assertIsNone(row["confirmed"])
+        saved = self.store.get("campaigns", self.slug)
+        self.assertEqual(entries.rows(self.slug, saved, DAY), [])
+        self.assertEqual(len(entries.rows(self.slug, saved, DAY + dt.timedelta(days=1))), 1)
+        self.assertEqual(entries.save(body, self.store, self.env), result)
+        self.assertEqual(len(self.store.get("campaigns", self.slug)["scheduleEntries"]), 1)
+
+    def test_create_with_custom_weekdays_today_keeps_switch(self):
+        self.unscheduled()
+        self.store.docs["campaigns"][self.slug].update(config.encode_fields({"enabled": False}))
+        body = self.body(entry_id="weekly-run")
+        body["changes"][0]["weekdays"] = [DAY.weekday()]
+        result = entries.save(body, self.store, self.env)
+        self.assertTrue(result["entries"][0]["occursOnDate"])
+        self.assertFalse(result["entries"][0]["campaignEnabled"])
+        self.assertFalse(self.store.get("campaigns", self.slug)["enabled"])
+
+    def test_invalid_weekdays_rejected_without_writes(self):
+        for days in ([], [7], [-1], [0, 0], [True], "Monday", None):
+            body = self.body(entry_id="weekly-run")
+            body["changes"][0]["weekdays"] = days
+            with self.assertRaises(writer.WriteRefused):
+                entries.save(body, self.store, self.env)
+        body = self.body(entry_id="primary")
+        body["changes"][0]["weekdays"] = [0]
+        with self.assertRaises(writer.WriteRefused):
+            entries.save(body, self.store, self.env)
+
     def test_revision_quoted_for_an_unscheduled_campaign_is_the_one_save_checks(self):
         """The console reads the campaign row's revision when it adds a first
         run. A row quoting the schedule-level revision would always be refused."""
