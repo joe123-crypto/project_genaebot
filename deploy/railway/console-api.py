@@ -429,6 +429,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError()
                 if parts == ["accounts"] and set(payload) == {"id"}:
                     request = {"action": "link", "accountId": payload["id"], "create": True}
+                elif (len(parts) == 3 and parts[0] == "accounts" and parts[2] == "delete"
+                      and set(payload) == {"actor"} and isinstance(payload["actor"], str) and len(payload["actor"]) <= 500):
+                    request = {"action": "delete", "accountId": parts[1], "actor": payload["actor"]}
                 elif (len(parts) == 3 and parts[0] == "accounts"
                       and parts[2] in {"link", "unlink", "pause", "start"} and not payload):
                     request = {"action": parts[2], "accountId": parts[1]}
@@ -446,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
         # configuration reads even on failure, and never replay it automatically.
         if method == "POST":
             bridge = self.server.console["bridge"]
-            bridge.invalidate(config=False)
+            bridge.invalidate(config=parts[-1] == "delete")
         self.send_any(status, body, with_body)
 
     def customer_bot_request(self, query, method, with_body=True, route="customer-bot"):

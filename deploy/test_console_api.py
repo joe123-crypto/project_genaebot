@@ -104,6 +104,23 @@ class ConsoleApiTests(unittest.TestCase):
             with error:
                 return error.code, error.read(), dict(error.headers)
 
+    def test_line_deletion_route_authentication_validation_actor_and_cache_fence(self):
+        base = self.serve()
+        controls = unittest.mock.Mock()
+        controls.run.return_value = (200, b'{"id":"test","deleted":true,"removedGroups":0,"contactCleared":false}')
+        self.server.console["accounts"] = controls
+        endpoint = base + "/accounts/test/delete"
+        kwargs = {"method": "POST", "data": b'{"actor":"server operator"}', "content_type": "application/json"}
+        self.assertEqual(self.fetch(endpoint, token=None, **kwargs)[0], 401)
+        self.assertEqual(self.fetch(endpoint, **kwargs)[0], 200)
+        controls.run.assert_called_once_with({"action": "delete", "accountId": "test", "actor": "server operator"})
+        controls.run.reset_mock()
+        for body in (b'{}', b'{"actor":"operator","force":true}', b'{"actor":3}'):
+            self.assertNotEqual(self.fetch(endpoint, method="POST", data=body, content_type="application/json")[0], 200)
+        controls.run.assert_not_called()
+        for action in ("forget", "delete-unlink", "delete-check", "session-account"):
+            self.assertEqual(self.fetch(base + "/accounts/test/" + action, method="POST", data=b'{}', content_type="application/json")[0], 404)
+
     def test_live_routes_are_authenticated_uncached_and_do_not_run_legacy_bridge(self):
         base = self.serve()
         live = unittest.mock.Mock()

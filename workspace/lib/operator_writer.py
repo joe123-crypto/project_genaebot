@@ -336,10 +336,18 @@ def prepare(raw, collection, doc_id, patch):
         raise WriteRefused("%s/%s does not exist, and this path does not create "
                            "%s documents" % (collection, doc_id, collection), status=404)
 
+    import line_deletion
+    retired = line_deletion.deleted_ids(raw)
+    if collection == "lines" and doc_id in retired:
+        raise WriteRefused("This line has been deleted. Add it again from WhatsApp lines.", status=409)
+    if collection == "settings" and isinstance(patch, dict) and patch.get("contact_account") in retired:
+        raise WriteRefused("Cannot use a deleted line as the contact line.", status=409)
     current = dict(before or {})
     if before is None:
         current[operator_config.RANK] = next_rank(_decoded(raw, collection))
     fields = apply_fields(collection, current, patch)
+    if collection == "groups":
+        line_deletion.check_group(raw, fields, doc_id)
     problems = reinterpreted(collection, patch, fields)
     if problems:
         raise WriteRefused("this change would be read differently from how it was "
@@ -439,7 +447,8 @@ def write(collection, doc_id, patch, actor, env=None, *, opener=None, signer=Non
         except operator_config.ConfigInvalid as ex:
             raise WriteRefused(str(ex)) from ex
     import campaign_deletion
-    if campaign_deletion.enabled(env) and collection in ("groups", "campaigns"):
+    if (campaign_deletion.enabled(env) and collection in ("groups", "campaigns") or
+            env.get("GENAIE_LINE_DELETION") == "1" and collection in ("groups", "lines", "settings")):
         return campaign_deletion.transactional_write(collection, doc_id, patch, actor, env, dry_run)
     now = now or time.time
     fetch_args = {"opener": opener, "signer": signer, "now": now, "sleep": sleep}

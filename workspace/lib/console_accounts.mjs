@@ -196,7 +196,10 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
       const configured = snap.config.channels?.whatsapp?.accounts?.[id];
       const enabled = configured?.enabled !== false && snap.config.channels?.whatsapp?.enabled !== false;
       const identity = await readIdentity(snap.config, id);
-      const number = row?.self?.e164 ?? identity.number;
+      // A stopped runtime may retain its old self identity after logout. It
+      // must not turn the gateway's implicit default into a real console line.
+      const phantom = !configured && !snap.config.channels?.whatsapp?.authDir && identity.linked === false && row?.linked !== true;
+      const number = phantom ? null : row?.self?.e164 ?? identity.number;
       return { id, number, enabled, configured: Boolean(configured),
         linked: typeof row?.linked === 'boolean' ? row.linked : identity.linked,
         running: typeof row?.running === 'boolean' ? row.running : null,
@@ -242,6 +245,12 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
     async dispatch(input) {
       const { action, accountId } = input;
       if (action === 'list') return status();
+      if (action === 'session-account') {
+        expireSessions();
+        const session = sessions.get(input.sessionId);
+        if (!session) throw new ControlError(404, 'Pairing session expired. Start Link again.');
+        return { accountId: session.accountId };
+      }
       if (action === 'link-status') {
         expireSessions();
         const session = sessions.get(input.sessionId);
@@ -260,6 +269,73 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         return publicSession(session);
       }
       if (typeof accountId !== 'string' || !ACCOUNT_ID.test(accountId)) throw new ControlError(400, 'Use an account ID of 1–64 lowercase letters, digits, underscores or hyphens.');
+      if (['delete-check', 'delete-unlink', 'forget'].includes(action)) {
+        const snap = await snapshot();
+        const channel = snap.config.channels?.whatsapp;
+        const own = channel?.accounts?.[accountId];
+        const exists = Boolean(own) || accountId === 'default' && Boolean(channel?.authDir);
+        if (activeSession(accountId)) throw new ControlError(409, 'A pairing attempt is active. Wait for it to finish or expire.');
+        if (exists || accountId === 'default') {
+          const login = await gateway.request('web.login.wait', { ...params(accountId), timeoutMs: 1000 });
+          if (!login.connected && !/no active .*login|expired|failed|ended without|logged out/i.test(login.message ?? '')) {
+            throw new ControlError(409, 'WhatsApp pairing is still active. Wait for it to finish or expire.');
+          }
+        }
+        // channels.logout clears the auth directory: never clear one shared by
+        // another line, including channel-level legacy authDir inheritance.
+        const state = process.env.OPENCLAW_STATE_DIR || path.join(os.homedir(), '.openclaw');
+        const oauth = process.env.OPENCLAW_OAUTH_DIR?.trim() || path.join(state, 'credentials');
+        const resolvedDir = (id) => {
+          const authored = channel?.accounts?.[id]?.authDir ?? channel?.authDir ?? path.join(oauth, 'whatsapp', id);
+          const absolute = path.resolve(authored.startsWith('~/') ? path.join(os.homedir(), authored.slice(2)) : authored);
+          try { return realpathSync(absolute); } catch { return absolute; }
+        };
+        if (accountId === 'default' && own?.authDir && channel?.authDir && path.resolve(own.authDir) !== path.resolve(channel.authDir)) {
+          throw new ControlError(409, 'This default line has two login directories. Resolve its legacy login directory before deletion.');
+        }
+        if (accountIds(snap.config).some((id) => id !== accountId && resolvedDir(id) === resolvedDir(accountId))) {
+          throw new ControlError(409, 'This line shares a WhatsApp login directory with another line. Separate their login directories before deletion.');
+        }
+        if (action === 'delete-check') return { exists: exists || (await readIdentity(snap.config, accountId)).linked === true };
+        if (action === 'delete-unlink') {
+          const identity = await readIdentity(snap.config, accountId);
+          // A Firestore-only line need not be invented in gateway config to delete it.
+          if (!exists && identity.linked === false) return { unlinked: true };
+          requireAccount(snap.config, accountId);
+          await publishRoster(accountId, 'unlinked', await readIdentity(snap.config, accountId));
+          await setEnabled(accountId, false);
+          const stopped = await gateway.request('channels.stop', params(accountId));
+          if (!stopped.stopped) throw new ControlError(502, 'Stopping the line could not be confirmed. Retry Delete line to continue.');
+          const stoppedAccount = (await status()).accounts.find((row) => row.id === accountId);
+          if (stoppedAccount?.linked !== false) {
+            const logout = await gateway.request('channels.logout', params(accountId));
+            if (!logout.cleared && !logout.loggedOut) throw new ControlError(502, 'Logout could not be confirmed. Retry Delete line to continue.');
+          }
+          const current = (await status()).accounts.find((row) => row.id === accountId);
+          if (current?.linked !== false || current?.running !== false) throw new ControlError(502, 'Logout or stop is not confirmed. Retry Delete line to continue.');
+          return { unlinked: true };
+        }
+        if ((await readIdentity(snap.config, accountId)).linked !== false) throw new ControlError(502, 'Saved login removal is not confirmed. Retry Delete line to continue.');
+        const authored = structuredClone(snap.parsed ?? snap.sourceConfig ?? snap.config);
+        if (own || accountId === 'default' && channel?.authDir) {
+          delete authored.channels.whatsapp.accounts?.[accountId];
+          if (accountId === 'default') delete authored.channels.whatsapp.authDir;
+          await gateway.request('config.set', { baseHash: snap.hash, raw: JSON.stringify(authored) });
+        }
+        for (let attempt = 0; attempt < 30; attempt++) {
+          const applied = await snapshot();
+          if (!applied.config.channels?.whatsapp?.accounts?.[accountId] &&
+              !(accountId === 'default' && applied.config.channels?.whatsapp?.authDir) && isApplied(applied)) {
+            if ((await readIdentity(applied.config, accountId)).linked !== false) {
+              throw new ControlError(409, 'A legacy WhatsApp login remains for this line. Resolve its login directory before completing deletion.');
+            }
+            for (const [id, session] of sessions) if (session.accountId === accountId) sessions.delete(id);
+            return { forgotten: true };
+          }
+          await delay(200);
+        }
+        throw new ControlError(409, 'Line removal is saved; gateway configuration is still being applied. Retry Delete line shortly.');
+      }
       if (!['link', 'unlink', 'pause', 'start'].includes(action)) throw new ControlError(400, 'Unsupported account action.');
       const pending = activeSession(accountId);
       if (pending) {
