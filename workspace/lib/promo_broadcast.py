@@ -1430,7 +1430,11 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                 "SEND FAILED for %s: no advertised number for account %r "
                 "(check membership.json defaults.accounts)\n" % (jid, account))
             continue
-        with campaign_deletion.submission(campaign_slug) as active:
+        with __import__("line_deletion").submission(account, jid) as line_active, campaign_deletion.submission(campaign_slug) as active:
+            if not line_active:
+                unavailable.add(account)
+                deferred += 1
+                continue
             if not active:
                 print("Campaign deleted; stopping remaining sends.")
                 break

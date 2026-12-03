@@ -257,3 +257,75 @@ test('an already connected start or link keeps its current discovery generation'
   await f.controller.dispatch({ action: 'link', accountId: 'ads' });
   assert.deepEqual(changes, []);
 });
+
+test('deletion confirms logout then removes only the requested authored account', async () => {
+  const f = fixture();
+  const before = structuredClone(f.config());
+  assert.equal((await f.controller.dispatch({ action: 'delete-check', accountId: 'ads' })).exists, true);
+  await f.controller.dispatch({ action: 'delete-unlink', accountId: 'ads' });
+  await f.controller.dispatch({ action: 'forget', accountId: 'ads' });
+  assert.equal(f.config().channels.whatsapp.accounts.ads, undefined);
+  assert.deepEqual(f.config().channels.whatsapp.accounts.default, before.channels.whatsapp.accounts.default);
+  assert.deepEqual(f.config().gateway, before.gateway);
+  assert.equal((await f.controller.dispatch({ action: 'list' })).accounts.some((a) => a.id === 'ads'), false);
+  await f.controller.dispatch({ action: 'forget', accountId: 'ads' });
+});
+test('deleting the final default leaves only an unconfigured unlinked placeholder', async () => {
+  const f = fixture({ accounts: { default: { enabled: true } }, states: { default: { linked: true, connected: true, running: true } } });
+  await f.controller.dispatch({ action: 'delete-unlink', accountId: 'default' });
+  await f.controller.dispatch({ action: 'forget', accountId: 'default' });
+  const fresh = createAccountController(f.gateway, { readIdentity: async () => ({ linked: false, number: null }) });
+  const result = await fresh.dispatch({ action: 'list' });
+  assert.equal(result.accounts[0].configured, false);
+  assert.equal(result.accounts[0].linked, false);
+  assert.equal(result.accounts[0].number, null);
+  assert.deepEqual(f.config().channels.whatsapp.accounts, {});
+  await fresh.dispatch({ action: 'link', accountId: 'default', create: true });
+});
+test('delete cannot bypass pairing, unconfirmed logout, or config hash conflicts', async () => {
+  const f = fixture();
+  await f.controller.dispatch({ action: 'link', accountId: 'sales', create: true });
+  await assert.rejects(f.controller.dispatch({ action: 'delete-check', accountId: 'sales' }), /pairing attempt/);
+  await assert.rejects(f.controller.dispatch({ action: 'forget', accountId: 'default' }), /login removal/);
+  const conflict = fixture({ conflict: true });
+  await assert.rejects(conflict.controller.dispatch({ action: 'delete-unlink', accountId: 'default' }), /Configuration changed/);
+  assert.equal(conflict.calls.some((call) => call.method === 'channels.logout'), false);
+});
+test('a Firestore-only line does not create gateway settings during deletion', async () => {
+  const f = fixture();
+  const before = structuredClone(f.config());
+  await f.controller.dispatch({ action: 'delete-unlink', accountId: 'absent' });
+  await f.controller.dispatch({ action: 'forget', accountId: 'absent' });
+  assert.deepEqual(f.config(), before);
+});
+
+test('shared and conflicting legacy auth directories refuse deletion before changes', async () => {
+  const f = fixture({ accounts: { default: { enabled: true, authDir: '/shared' }, ads: { enabled: true, authDir: '/shared' } } });
+  const before = structuredClone(f.config());
+  await assert.rejects(f.controller.dispatch({ action: 'delete-check', accountId: 'ads' }), /shares a WhatsApp login/);
+  assert.deepEqual(f.config(), before);
+});
+
+test('retrying deletion of an already unlinked line does not require another logout acknowledgement', async () => {
+  const f = fixture({ states: { default: { linked: false, running: false, connected: false }, ads: { linked: false, running: false, connected: false } } });
+  await f.controller.dispatch({ action: 'delete-unlink', accountId: 'ads' });
+  assert.equal(f.calls.some((call) => call.method === 'channels.logout'), false);
+  await f.controller.dispatch({ action: 'forget', accountId: 'ads' });
+});
+
+test('native pairing after API restart refuses deletion before changing gateway config', async () => {
+  const f = fixture({ nativePairing: true });
+  f.pairing.add('ads');
+  const before = structuredClone(f.config());
+  const restarted = createAccountController(f.gateway, { readIdentity: async () => ({ linked: true, number: null }) });
+  await assert.rejects(restarted.dispatch({ action: 'delete-check', accountId: 'ads' }), /pairing is still active/);
+  assert.deepEqual(f.config(), before);
+});
+test('lost logout acknowledgement cannot proceed to forgetting an account', async () => {
+  const f = fixture();
+  const request = f.gateway.request.bind(f.gateway);
+  f.gateway.request = async (method, params) => method === 'channels.logout' ? { cleared: false, loggedOut: false } : request(method, params);
+  await assert.rejects(f.controller.dispatch({ action: 'delete-unlink', accountId: 'ads' }), /Logout could not be confirmed/);
+  assert.equal(f.config().channels.whatsapp.accounts.ads.enabled, false);
+  assert.ok(f.config().channels.whatsapp.accounts.ads);
+});

@@ -348,6 +348,7 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
             jid = selection["jid"]
             effective = roster["groups"].get(jid)
             need(effective is not None and promo_membership.is_active(effective), "%s is no longer an active discovered group" % jid)
+            __import__("line_deletion").check_group(raw, effective, jid)
             group = copy.deepcopy(group_docs.get(jid) or {})
             group["promos"] = list(dict.fromkeys(list(group.get("promos") or []) + [slug]))
             if selection.get("paused"):

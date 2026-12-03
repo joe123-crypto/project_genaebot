@@ -2290,3 +2290,29 @@ Validate with `python3 workspace/lib/test_public_campaigns.py`,
 `deploy/ci-check.sh`. The installed-runtime customer-bot integration checks
 prompt freshness and instruction publishing in an existing WhatsApp session.
 Campaign ownership and private advert status remain deferred.
+
+
+### Permanent WhatsApp line deletion
+
+With `GENAIE_LINE_DELETION=1` and the console API's existing write key installed,
+`POST /internal/console/accounts/<id>/delete` accepts `{ "actor": "..." }` and
+returns `{ "id": "...", "deleted": true, "removedGroups": 0, "contactCleared": false }`
+only after stopping/logout, audited group configuration removal, contact-setting
+cleanup and applied gateway account removal. WhatsApp groups, campaign definitions
+and history are retained. `write_capabilities.lineDeletion` advertises support.
+
+The durable line tombstone and `line_deletions/<id>` receipt allow a manual retry
+to resume after an uncertain acknowledgement or process restart. Pending rows
+stay visible in live account status with `deletionPending: true`; other mutations
+are refused. Large cleanups checkpoint and ask for another Delete request.
+Active pairing and shared login directories refuse deletion before acceptance.
+An explicit Add can reuse an ID only after cleanup is complete.
+
+Set the flag on the whole bot service, including campaign runners: live line and
+group checks prevent a previously started campaign from sending through a deleted
+line or an assignment removed during deletion. Keep the flag enabled while
+retirement markers exist. Deploy this bot support before the console controls.
+Validate with `workspace/lib/test_line_deletion.py`, the account-controller Node
+suite, deployment account/API/write suites, operator config/writer suites,
+`deploy/test_promo_account_connectivity.py` and the live-index suite
+(with `deploy/railway/requirements-console.txt` installed).
