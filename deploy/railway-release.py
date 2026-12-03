@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+import urllib.request
 
 OWNED = ("SOURCE_COMMIT", "GENAIE_CAMPAIGN_TRANSPORT", "GENAIE_CATALOG_IDLE_RETIREMENT",
          "GENAIE_HISTORY_IDLE_RETIREMENT", "MALLOC_ARENA_MAX", "GENAIE_WHATSAPP_CACHE_CLEANUP", "GENAIE_OVERNIGHT_STANDBY")
@@ -62,7 +63,7 @@ def wait_for(deployment_id, timeout=600):
     raise TimeoutError(f"Deployment {deployment_id} did not become successful")
 
 
-def validate_readiness(report, deployment_id, sha, profile, jobs, settings=None, required_accounts=None):
+def validate_readiness(report, deployment_id, sha, profile, jobs, settings=None, required_accounts=None, paused_accounts=None):
     if not report.get("ready") or report.get("deploymentId") != deployment_id:
         raise ValueError("release startup verification failed or references another deployment")
     if report.get("sourceCommit") != sha:
@@ -72,8 +73,13 @@ def validate_readiness(report, deployment_id, sha, profile, jobs, settings=None,
     if any(report.get(key) != value for key, value in expected.items()):
         raise ValueError("runtime settings do not match the release profile")
     required = {"default"} if required_accounts is None else required_accounts
-    if not required or not required.issubset(report.get("connectedAccounts", [])):
-        raise ValueError("required WhatsApp accounts must be connected")
+    paused = set(paused_accounts or [])
+    if not required or not paused.issubset(required):
+        raise ValueError("required WhatsApp accounts must be nonempty and match the pause snapshot")
+    if set(report.get("pausedAccounts", [])) != paused or paused.intersection(report.get("connectedAccounts", [])):
+        raise ValueError("required WhatsApp pause state changed during release")
+    if not (required - paused).issubset(report.get("connectedAccounts", [])):
+        raise ValueError("required active WhatsApp accounts must be connected")
     if set(report.get("requiredAccounts", required)) != required:
         raise ValueError("startup report names different required WhatsApp accounts")
     if {"vacancy-lamp-feed", "hustlers-feed", "job-scout-group-feed",
@@ -94,7 +100,7 @@ def required_campaigns(rows):
     return gateway_campaigns.job_names(rows)
 
 
-def startup_result(deployment_id, sha, profile, jobs, timeout=600, settings=None, required_accounts=None):
+def startup_result(deployment_id, sha, profile, jobs, timeout=600, settings=None, required_accounts=None, paused_accounts=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = subprocess.run(["railway", "logs", deployment_id, *SCOPE, "--lines", "100",
@@ -109,7 +115,7 @@ def startup_result(deployment_id, sha, profile, jobs, timeout=600, settings=None
                     report = json.loads(message[len(PREFIX):])
                 except (ValueError, AttributeError):
                     continue
-                validate_readiness(report, deployment_id, sha, profile, jobs, settings, required_accounts)
+                validate_readiness(report, deployment_id, sha, profile, jobs, settings, required_accounts, paused_accounts)
                 return report
         time.sleep(5)
     raise TimeoutError("No validated startup result for the released deployment")
@@ -135,7 +141,7 @@ def cancel_pending(deployment_id, timeout=60):
     raise TimeoutError("failed candidate did not leave its pending state")
 
 
-def restore(previous, variables, required_accounts=None):
+def restore(previous, variables, required_accounts=None, paused_accounts=None):
     present = [f"{key}={value}" for key, value in variables.items() if value is not None]
     if present:
         railway("variable", "set", *present, *SCOPE, "--skip-deploys", "--json")
@@ -148,11 +154,11 @@ def restore(previous, variables, required_accounts=None):
     expected = previous.get("meta", {}).get("imageDigest")
     if not expected or restored.get("meta", {}).get("imageDigest") != expected:
         raise RuntimeError("rollback image digest does not match the previous successful deployment")
-    verify_rollback_startup(restored["id"], required_accounts=required_accounts)
+    verify_rollback_startup(restored["id"], required_accounts=required_accounts, paused_accounts=paused_accounts)
     return {"deploymentId": restored["id"], "imageDigest": expected, "startupVerified": True}
 
 
-def verify_rollback_startup(deployment_id, timeout=600, required_accounts=None):
+def verify_rollback_startup(deployment_id, timeout=600, required_accounts=None, paused_accounts=None):
     """Older known images predate configurable lines; verify identified listeners too."""
     required = {"default"} if required_accounts is None else required_accounts
     if not required:
@@ -171,7 +177,10 @@ def verify_rollback_startup(deployment_id, timeout=600, required_accounts=None):
                 report = json.loads(message[len(PREFIX):])
                 if report.get("deploymentId") == deployment_id:
                     if report.get("ready"):
-                        if required.issubset(report.get("connectedAccounts", [])):
+                        paused = set(paused_accounts or [])
+                        if (paused.issubset(required) and set(report.get("pausedAccounts", [])) == paused
+                                and not paused.intersection(report.get("connectedAccounts", []))
+                                and (required - paused).issubset(report.get("connectedAccounts", []))):
                             return
                         raise RuntimeError("rollback startup report is missing a required WhatsApp account")
                     # An older image may insist on default even when the operator
@@ -182,7 +191,7 @@ def verify_rollback_startup(deployment_id, timeout=600, required_accounts=None):
             messages.append(message)
         # Require an identified listener for EVERY pinned account, together with
         # gateway readiness. Optional or unlabeled listeners prove nothing.
-        if any("[gateway] ready" in message for message in messages) and all(
+        if not paused_accounts and any("[gateway] ready" in message for message in messages) and all(
             any(f"[{account}]" in message and "Listening for WhatsApp inbound messages" in message
                 for message in messages) for account in required):
             return
@@ -240,6 +249,38 @@ def resolve_settings(requested, variables):
     return settings
 
 
+def paused_required_accounts(variables, required):
+    """Capture intentional stops before deployment; never start a verification line."""
+    token = variables.get("CONSOLE_API_TOKEN")
+    if not isinstance(token, str) or not token:
+        raise RuntimeError("Cannot verify line pause state without the service console credential")
+    origin = os.environ.get("GENAIE_CONSOLE_URL") or gateway_campaigns.CONSOLE_URL
+    request = urllib.request.Request(origin.rstrip("/") + "/internal/console/accounts",
+                                     headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read(1024 * 1024))
+        rows = payload["accounts"]
+        if not isinstance(rows, list):
+            raise ValueError()
+        selected = [row for row in rows if isinstance(row, dict) and row.get("id") in required]
+        if len(selected) != len(required) or {row["id"] for row in selected} != required:
+            raise ValueError()
+        paused = set()
+        for row in selected:
+            if row.get("deletionPending") is True or row.get("configured") is False:
+                raise ValueError()
+            if type(row.get("enabled")) is not bool:
+                raise ValueError()
+            if not row["enabled"]:
+                if row.get("running") is not False or row.get("connected") is True:
+                    raise ValueError()
+                paused.add(row["id"])
+        return paused
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("Cannot verify required line pause state before release; nothing was deployed") from error
+
+
 def release(root, sha, profile, report):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("a full commit SHA is required")
@@ -270,6 +311,8 @@ def release(root, sha, profile, report):
         # back up; this never installs or edits crons. Read before the release so
         # an unreachable gateway fails the job while production is still intact.
         jobs = required_campaigns(gateway_campaigns.read())
+        paused = paused_required_accounts(raw_variables, accounts)
+        report["pausedAccounts"] = sorted(paused)
         idle = settings["GENAIE_CATALOG_IDLE_RETIREMENT"]
         identifier = None
         upload_started = False
@@ -288,7 +331,7 @@ def release(root, sha, profile, report):
             report["imageDigest"] = deployed.get("meta", {}).get("imageDigest")
             if not report["imageDigest"]:
                 raise RuntimeError("released image digest is missing")
-            report["startup"] = startup_result(identifier, sha, idle, jobs, settings=settings, required_accounts=accounts)
+            report["startup"] = startup_result(identifier, sha, idle, jobs, settings=settings, required_accounts=accounts, paused_accounts=paused)
             report["status"] = "healthy"
         except Exception:
             report["status"] = "failed"
@@ -305,7 +348,7 @@ def release(root, sha, profile, report):
                 except Exception as error:
                     report["candidateCancellationError"] = str(error)
             try:
-                report["rollback"] = restore(previous, variables, required_accounts=accounts)
+                report["rollback"] = restore(previous, variables, required_accounts=accounts, paused_accounts=paused)
             except Exception as error:
                 report["rollbackError"] = str(error)
             raise

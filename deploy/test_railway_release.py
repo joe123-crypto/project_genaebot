@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 import importlib.util
 import json
 from pathlib import Path
@@ -31,10 +31,12 @@ def campaign(job, *, enabled=True):
             "targetCount": 1, "timeoutSeconds": 7200}
 
 
+@contextmanager
 def live(rows=None):
-    """Patch the gateway read every release path makes before deploying."""
-    return patch.object(RELEASE.gateway_campaigns, "read",
-                        return_value=rows or [campaign("fixture-promo")])
+    """Patch public gateway reads made before deploying."""
+    with patch.object(RELEASE.gateway_campaigns, "read", return_value=rows or [campaign("fixture-promo")]), \
+         patch.object(RELEASE, "paused_required_accounts", return_value=set()):
+        yield
 
 
 class ReleaseTests(unittest.TestCase):
@@ -98,7 +100,7 @@ class ReleaseTests(unittest.TestCase):
                 startup.assert_called_once_with("new", SHA, expected, {"fixture-promo"},
                     settings={"GENAIE_CAMPAIGN_TRANSPORT": "cli", "GENAIE_CATALOG_IDLE_RETIREMENT": expected,
                               "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "MALLOC_ARENA_MAX": "0",
-                              "GENAIE_WHATSAPP_CACHE_CLEANUP": "0", "GENAIE_OVERNIGHT_STANDBY": "0"}, required_accounts={"default"})
+                              "GENAIE_WHATSAPP_CACHE_CLEANUP": "0", "GENAIE_OVERNIGHT_STANDBY": "0"}, required_accounts={"default"}, paused_accounts=set())
                 self.assertEqual(report["requestedProfile"], requested)
                 self.assertEqual(report["profile"], "catalog-trial" if expected == "1" else "baseline")
                 self.assertEqual(report["status"], "healthy")
@@ -167,6 +169,29 @@ class ReleaseTests(unittest.TestCase):
                         RELEASE.validate_readiness(report, "new", SHA, "0", {"fixture-promo"})
                     with self.assertRaises(RuntimeError):
                         RELEASE.verify_rollback_startup("new")
+
+    def test_paused_required_line_must_match_the_predeployment_snapshot(self):
+        report = {**self.report(), "requiredAccounts": ["gfgcfg"], "connectedAccounts": [], "pausedAccounts": ["gfgcfg"]}
+        RELEASE.validate_readiness(report, "new", SHA, "0", {"fixture-promo"}, required_accounts={"gfgcfg"}, paused_accounts={"gfgcfg"})
+        for change, before in [({}, set()), ({"pausedAccounts": []}, {"gfgcfg"}), ({"connectedAccounts": ["gfgcfg"]}, {"gfgcfg"})]:
+            with self.subTest(change=change, before=before), self.assertRaises(ValueError):
+                RELEASE.validate_readiness({**report, **change}, "new", SHA, "0", {"fixture-promo"}, required_accounts={"gfgcfg"}, paused_accounts=before)
+        logs = json.dumps({"message": RELEASE.PREFIX + json.dumps(report)})
+        with patch.object(RELEASE.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=logs)):
+            RELEASE.verify_rollback_startup("new", required_accounts={"gfgcfg"}, paused_accounts={"gfgcfg"})
+
+    def test_pause_snapshot_requires_a_fresh_confirmed_stop_and_never_changes_a_line(self):
+        import io
+        def response(rows): return io.BytesIO(json.dumps({"accounts": rows}).encode())
+        row = {"id": "gfgcfg", "enabled": False, "running": False, "connected": None}
+        with patch.object(RELEASE.urllib.request, "urlopen", return_value=response([row])) as read:
+            self.assertEqual(RELEASE.paused_required_accounts({"CONSOLE_API_TOKEN": "fixture-only"}, {"gfgcfg"}), {"gfgcfg"})
+            self.assertEqual(read.call_args.args[0].get_method(), "GET")
+        for rows in [[], [row, row], [{**row, "running": True}], [{**row, "running": None}], [{**row, "connected": True}], [{**row, "enabled": None}], [{**row, "deletionPending": True}], [{**row, "configured": False}]]:
+            with self.subTest(rows=rows), patch.object(RELEASE.urllib.request, "urlopen", return_value=response(rows)), self.assertRaises(RuntimeError):
+                RELEASE.paused_required_accounts({"CONSOLE_API_TOKEN": "fixture-only"}, {"gfgcfg"})
+        with patch.object(RELEASE.urllib.request, "urlopen", return_value=response([{**row, "enabled": True, "running": True, "connected": True}])):
+            self.assertEqual(RELEASE.paused_required_accounts({"CONSOLE_API_TOKEN": "fixture-only"}, {"gfgcfg"}), set())
 
     def test_selected_connected_line_can_replace_intentionally_paused_default(self):
         report = {**self.report(), "requiredAccounts": ["gfgcfg"], "connectedAccounts": ["gfgcfg"]}
@@ -375,6 +400,23 @@ class ReleaseTests(unittest.TestCase):
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_paused_required_lines_are_verified_stopped_without_connecting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp); (state / "state").mkdir()
+            (state / "openclaw.json").write_text(json.dumps({"channels": {"whatsapp": {"accounts": {"gfgcfg": {"enabled": False}}}}}))
+            marker = state / "marker"; marker.write_text(f"Source commit: {SHA}\n")
+            with closing(sqlite3.connect(state / "state/openclaw.sqlite")) as database:
+                database.execute("CREATE TABLE cron_jobs(name TEXT, enabled INTEGER)")
+            env = {"GENAIE_RELEASE_REQUIRED_ACCOUNTS": "gfgcfg", "RAILWAY_DEPLOYMENT_ID": "new"}
+            row = {"accountId": "gfgcfg", "running": False, "connected": False}
+            report = READY.inspect(state, marker, {"channelAccounts": {"whatsapp": [row]}}, env)
+            self.assertTrue(report["ready"]); self.assertEqual(report["pausedAccounts"], ["gfgcfg"])
+            self.assertEqual(report["connectedAccounts"], [])
+            RELEASE.validate_readiness(report, "new", SHA, "0", set(), required_accounts={"gfgcfg"}, paused_accounts={"gfgcfg"})
+            for rows in [[], [{**row, "running": True}], [{**row, "running": None}], [{**row, "connected": True}]]:
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    READY.inspect(state, marker, {"channelAccounts": {"whatsapp": rows}}, env)
+
     def test_report_has_provenance_and_job_names_without_private_configuration(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)

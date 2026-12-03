@@ -61,9 +61,10 @@ active safeguard.
 When the operator intentionally pauses `default`, set the service-scoped
 `GENAIE_RELEASE_REQUIRED_ACCOUNTS` to the currently connected posting line's ID
 (or comma-separated IDs when several lines must survive the release). The
-startup report and release helper both require every pinned line to be enabled
-and connected; the helper verifies the report against the service's configured
-IDs. The default remains `default` when this variable is absent. Empty, sealed,
+release helper captures the pinned lines' live state before deployment. Enabled
+lines must reconnect; intentionally paused lines must stay configured and report
+stopped, without a connected listener. The startup report must match the exact
+predeployment paused set as well as the service's configured IDs. The default remains `default` when this variable is absent. Empty, sealed,
 duplicate or malformed values fail before deployment. This setting never changes
 any WhatsApp switch. Configure it with deployments skipped so the next verified
 source release picks it up. Exact-image rollback verifies the same pinned lines;
@@ -231,8 +232,11 @@ warns and succeeds, so the gateway's release is never failed for a switched-off 
    all jobs, and no `rollbackError`. A missing secret fails the job before any
    production mutation; provision it before the cutover to avoid a deployment gap.
 
-The required WhatsApp account is `default` (the main line). It must remain enabled
-in configuration and connected at startup. `ads` is optional for deployment and
+The required WhatsApp account is `default` (the main line). When enabled before
+deployment, it must remain enabled and connect at startup. If deliberately
+paused beforehand, it must remain configured and confirmed stopped; the release
+never starts it. Missing lines, ambiguous stops and unexpected pause-state changes
+still fail verification. `ads` is optional for deployment and
 rollback readiness, so its authentication outage no longer forces otherwise
 healthy releases to roll back. Startup records retain `expectedAccounts` and
 `connectedAccounts`, and also expose `requiredAccounts`, `disconnectedAccounts`
@@ -1706,3 +1710,11 @@ shared-group failover cannot retain the deleted line's campaign assignments.
 Historical sends/clicks, campaign definitions and the actual WhatsApp groups stay.
 Deploy this support before the console button. Keep the flag enabled while
 retirement markers exist so old campaign runs continue to check the live barriers.
+
+
+All-paused releases require a fresh authenticated account-status read before any
+production mutation. The verified startup report includes `pausedAccounts`; it
+must exactly match that snapshot. Runtime flags, source provenance, campaign jobs
+and exact rollback image checks remain required. A rollback to an older image
+that cannot report paused readiness may restore the image but remain unverified;
+the release reports that failure rather than treating an unhealthy report as success.

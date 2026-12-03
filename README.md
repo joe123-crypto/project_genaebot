@@ -220,8 +220,10 @@ Release readiness requires `default` unless the service-scoped
 `GENAIE_RELEASE_REQUIRED_ACCOUNTS` explicitly pins a different connected posting
 line (or comma-separated lines). Use that override when `default` is deliberately
 paused; it changes no account switch. The startup reporter and release helper
-require every pinned line to be enabled and connected, and exact-image rollback
-verifies those same lines. Empty or invalid overrides fail before deploying.
+capture each pinned line's live state before changing production. Enabled lines
+must reconnect; intentionally paused lines must remain configured and confirmed
+stopped. The startup report must match that predeployment snapshot, including the
+exact paused-account set, and exact-image rollback checks the same contract. Empty or invalid overrides fail before deploying.
 Set it with deployments skipped, then release verified source through this
 pipeline. Other disconnected lines remain visible as degraded readiness.
 
