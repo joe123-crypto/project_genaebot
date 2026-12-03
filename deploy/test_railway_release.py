@@ -187,7 +187,7 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(RELEASE.urllib.request, "urlopen", return_value=response([row])) as read:
             self.assertEqual(RELEASE.paused_required_accounts({"CONSOLE_API_TOKEN": "fixture-only"}, {"gfgcfg"}), {"gfgcfg"})
             self.assertEqual(read.call_args.args[0].get_method(), "GET")
-        for rows in [[], [row, row], [{**row, "running": True}], [{**row, "running": None}], [{**row, "connected": True}], [{**row, "enabled": None}]]:
+        for rows in [[], [row, row], [{**row, "running": True}], [{**row, "running": None}], [{**row, "connected": True}], [{**row, "enabled": None}], [{**row, "deletionPending": True}], [{**row, "configured": False}]]:
             with self.subTest(rows=rows), patch.object(RELEASE.urllib.request, "urlopen", return_value=response(rows)), self.assertRaises(RuntimeError):
                 RELEASE.paused_required_accounts({"CONSOLE_API_TOKEN": "fixture-only"}, {"gfgcfg"})
         with patch.object(RELEASE.urllib.request, "urlopen", return_value=response([{**row, "enabled": True, "running": True, "connected": True}])):

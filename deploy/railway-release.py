@@ -268,6 +268,8 @@ def paused_required_accounts(variables, required):
             raise ValueError()
         paused = set()
         for row in selected:
+            if row.get("deletionPending") is True or row.get("configured") is False:
+                raise ValueError()
             if type(row.get("enabled")) is not bool:
                 raise ValueError()
             if not row["enabled"]:
