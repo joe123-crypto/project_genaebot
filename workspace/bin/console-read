@@ -573,7 +573,8 @@ def write_capabilities():
         "delete": list(operator_writer.DELETABLE),
         "campaignDeletion": __import__("campaign_deletion").capability(),
         "scheduleEditing": {"edit": os.path.isfile(str(Path(__file__).with_name("console-schedule"))),
-                            "entries": os.path.isfile(str(Path(__file__).with_name("run-schedule-entry")))},
+                            "entries": os.path.isfile(str(Path(__file__).with_name("run-schedule-entry"))),
+                            "weekdays": True},
         # A line is made when its WhatsApp account is linked, not typed into a
         # form, so this says only that the writer will create the document.
         "lineCreation": {"create": True},

@@ -74,18 +74,27 @@ def state(entry, day):
             "skipped": str(day) in entry.get("skipDates", []), "deleted": entry.get("deleted", False)}
 
 
-def rows(slug, doc, day, include_deleted=False):
+def rows(slug, doc, day, include_deleted=False, include_non_occurring=False):
     result = []
     current_revision = revision(doc)
     for key, entry in entries(doc).items():
         current = state(entry, day)
-        if current is None or (current["deleted"] and not include_deleted):
+        occurs_on_date = current is not None
+        if current is None:
+            if not include_non_occurring:
+                continue
+            parts = schedule.parse(entry)
+            native = dt.datetime.combine(day, dt.time(int(parts[1]), int(parts[0])), ZoneInfo(entry["timezone"]))
+            shown = native.astimezone(ZoneInfo(schedule.DISPLAY_ZONE))
+            current = {"minutes": shown.hour * 60 + shown.minute, "paused": entry.get("paused", False),
+                       "skipped": str(day) in entry.get("skipDates", []), "deleted": entry.get("deleted", False)}
+        if current["deleted"] and not include_deleted:
             continue
         confirmed_entry = entry.get("confirmed") if "scheduleEntries" in doc else {**entry, **(doc.get("scheduleEdit", {}).get("confirmed") or {})}
         confirmed = state(confirmed_entry, day) if confirmed_entry else None
         parts = schedule.parse(entry)
         weekdays = list(range(7)) if parts[4] == "*" else sorted({(int(value) + 6) % 7 for value in parts[4].split(",")})
-        result.append({"slug": slug, "entryId": key, **current, "time": "%02d:%02d" % divmod(current["minutes"], 60),
+        result.append({"slug": slug, "entryId": key, **current, "occursOnDate": occurs_on_date, "time": "%02d:%02d" % divmod(current["minutes"], 60),
             "campaignEnabled": doc.get("enabled", True), "recurrence": {"timezone": entry["timezone"], "weekdays": weekdays},
             "confirmed": confirmed, "scheduleEdit": {"revision": current_revision, "editable": True,
                 "status": "ready" if confirmed_entry == {field: value for field, value in entry.items() if field != "confirmed"} else "pending",
@@ -104,9 +113,14 @@ def validate(data):
     schedule.need(isinstance(changes, list) and 1 <= len(changes) <= 100, "Choose 1 to 100 changed entries.")
     seen = set()
     for change in changes:
-        schedule.need(isinstance(change, dict) and set(change) == {"slug", "entryId", "expectedRevision", "create", "time", "paused", "skipped", "deleted"}, "Invalid entry change.")
+        schedule.need(isinstance(change, dict) and set(change) - {"weekdays"} == {"slug", "entryId", "expectedRevision", "create", "time", "paused", "skipped", "deleted"}, "Invalid entry change.")
         for field in ("slug", "entryId"):
             schedule.need(isinstance(change[field], str) and IDENTIFIER.fullmatch(change[field]), "Invalid entry ID.")
+        if "weekdays" in change:
+            days = change["weekdays"]
+            schedule.need(change["create"] is True and isinstance(days, list) and 1 <= len(days) <= 7
+                          and all(type(value) is int and 0 <= value <= 6 for value in days)
+                          and len(set(days)) == len(days), "Choose at least one unique posting weekday for a new run.")
         key = (change["slug"], change["entryId"])
         schedule.need(key not in seen and change["slug"] != "new", "Duplicate entry change.")
         seen.add(key)
@@ -156,8 +170,11 @@ def save(data, store, env=None):
                 schedule.need(native.minute != 0, "Choose a posting time that is not on the hour.")
                 parts = schedule.parse(entry)
                 parts[:2] = [str(native.minute), str(native.hour)]
+                if change["create"] and "weekdays" in change:
+                    days = change["weekdays"]
+                    parts[4] = "*" if len(days) == 7 else ",".join(str((value + 1) % 7) for value in sorted(days))
                 entry["cron"] = " ".join(parts)
-                schedule.need(schedule.occurrence(entry, day) == hour * 60 + minute, "The selected time is outside this entry's weekdays.")
+                schedule.need((change["create"] and "weekdays" in change) or schedule.occurrence(entry, day) == hour * 60 + minute, "The selected time is outside this entry's weekdays.")
                 entry.update(paused=change["paused"], deleted=change["deleted"])
                 dates = set(entry.get("skipDates", []))
                 if change["skipped"]:
@@ -170,7 +187,7 @@ def save(data, store, env=None):
             result = {"operationId": data["operationId"], "entries": []}
             writes = []
             for slug, after in updated.items():
-                by_id = {entry["entryId"]: entry for entry in rows(slug, after, day, True)}
+                by_id = {entry["entryId"]: entry for entry in rows(slug, after, day, True, include_non_occurring=True)}
                 result["entries"].extend(by_id[change["entryId"]] for change in data["changes"] if change["slug"] == slug)
                 audit_id, audit = writer.audit_document(data.get("actor"), "campaigns", slug, originals[slug], after)
                 writes.extend([("campaigns", slug, after, True), ("audit", audit_id, audit, False)])
