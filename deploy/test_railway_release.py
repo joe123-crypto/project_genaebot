@@ -98,7 +98,7 @@ class ReleaseTests(unittest.TestCase):
                 startup.assert_called_once_with("new", SHA, expected, {"fixture-promo"},
                     settings={"GENAIE_CAMPAIGN_TRANSPORT": "cli", "GENAIE_CATALOG_IDLE_RETIREMENT": expected,
                               "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "MALLOC_ARENA_MAX": "0",
-                              "GENAIE_WHATSAPP_CACHE_CLEANUP": "0", "GENAIE_OVERNIGHT_STANDBY": "0"})
+                              "GENAIE_WHATSAPP_CACHE_CLEANUP": "0", "GENAIE_OVERNIGHT_STANDBY": "0"}, required_accounts={"default"})
                 self.assertEqual(report["requestedProfile"], requested)
                 self.assertEqual(report["profile"], "catalog-trial" if expected == "1" else "baseline")
                 self.assertEqual(report["status"], "healthy")
@@ -167,6 +167,37 @@ class ReleaseTests(unittest.TestCase):
                         RELEASE.validate_readiness(report, "new", SHA, "0", {"fixture-promo"})
                     with self.assertRaises(RuntimeError):
                         RELEASE.verify_rollback_startup("new")
+
+    def test_selected_connected_line_can_replace_intentionally_paused_default(self):
+        report = {**self.report(), "requiredAccounts": ["gfgcfg"], "connectedAccounts": ["gfgcfg"]}
+        RELEASE.validate_readiness(report, "new", SHA, "0", {"fixture-promo"}, required_accounts={"gfgcfg"})
+        for patch_value in ({"connectedAccounts": ["ads"]}, {"requiredAccounts": ["ads"]}):
+            with self.subTest(patch_value=patch_value), self.assertRaises(ValueError):
+                RELEASE.validate_readiness({**report, **patch_value}, "new", SHA, "0", {"fixture-promo"}, required_accounts={"gfgcfg"})
+        logs = json.dumps({"message": RELEASE.PREFIX + json.dumps(report)})
+        with patch.object(RELEASE.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=logs)):
+            RELEASE.verify_rollback_startup("new", required_accounts={"gfgcfg"})
+
+    def test_required_account_configuration_is_nonempty_and_validated(self):
+        self.assertEqual(RELEASE.gateway_campaigns.required_accounts({}), {"default"})
+        self.assertEqual(RELEASE.gateway_campaigns.required_accounts({"GENAIE_RELEASE_REQUIRED_ACCOUNTS": "gfgcfg,ads"}), {"gfgcfg", "ads"})
+        for value in ("", " ", ",", "gfgcfg,", "gfgcfg,gfgcfg", "../bad", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                RELEASE.gateway_campaigns.required_accounts({"GENAIE_RELEASE_REQUIRED_ACCOUNTS": value})
+
+    def test_legacy_rollback_uses_only_the_explicitly_selected_line(self):
+        for listener, accepted in [("[gfgcfg] Listening for WhatsApp inbound messages", True),
+                                   ("[ads] Listening for WhatsApp inbound messages", False),
+                                   ("Listening for WhatsApp inbound messages", False)]:
+            messages = [RELEASE.PREFIX + json.dumps({"deploymentId": "new", "ready": False}), "[gateway] ready", listener]
+            logs = "\n".join(json.dumps({"message": message}) for message in messages)
+            with self.subTest(listener=listener), patch.object(RELEASE.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=logs)), \
+                 patch.object(RELEASE.time, "monotonic", side_effect=[0, 0, 2]), patch.object(RELEASE.time, "sleep"):
+                if accepted:
+                    RELEASE.verify_rollback_startup("new", timeout=1, required_accounts={"gfgcfg"})
+                else:
+                    with self.assertRaises(TimeoutError):
+                        RELEASE.verify_rollback_startup("new", timeout=1, required_accounts={"gfgcfg"})
 
     def test_legacy_rollback_requires_main_identified_listener_and_ready_gateway(self):
         for listener, gateway, accepted in [("[default] Listening for WhatsApp inbound messages", True, True),
@@ -382,6 +413,18 @@ class ReadinessTests(unittest.TestCase):
             (state / "openclaw.json").write_text(json.dumps(config))
             with self.assertRaises(ValueError):
                 READY.inspect(state, marker, channels, {})
+            config["channels"]["whatsapp"]["accounts"]["gfgcfg"] = {"enabled": True}
+            (state / "openclaw.json").write_text(json.dumps(config))
+            channels["channelAccounts"]["whatsapp"] = [{"accountId": "gfgcfg", "connected": True}]
+            environment = {"GENAIE_RELEASE_REQUIRED_ACCOUNTS": "gfgcfg"}
+            report = READY.inspect(state, marker, channels, environment)
+            self.assertEqual(report["requiredAccounts"], ["gfgcfg"])
+            self.assertEqual(report["connectedAccounts"], ["gfgcfg"])
+            self.assertNotIn("default", report["expectedAccounts"])
+            self.assertFalse(json.loads((state / "openclaw.json").read_text())["channels"]["whatsapp"]["accounts"]["default"]["enabled"])
+            channels["channelAccounts"]["whatsapp"] = [{"accountId": "ads", "connected": True}]
+            with self.assertRaises(ValueError):
+                READY.inspect(state, marker, channels, environment)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,22 @@ REQUIRED = ("slug", "enabled", "timezone", "targetCount", "timeoutSeconds")
 SCHEDULED_REQUIRED = ("hour", "minute")
 
 
+REQUIRED_ACCOUNTS_VAR = "GENAIE_RELEASE_REQUIRED_ACCOUNTS"
+
+
+def required_accounts(environment):
+    """Pin release verification to operator-selected lines; default stays compatible."""
+    value = environment.get(REQUIRED_ACCOUNTS_VAR, "default")
+    if not isinstance(value, str):
+        raise ValueError("release required accounts must be visible and nonempty")
+    accounts = value.split(",")
+    if not accounts or any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", account) for account in accounts):
+        raise ValueError("release required accounts must be comma-separated account IDs")
+    if len(set(accounts)) != len(accounts):
+        raise ValueError("release required accounts must be unique")
+    return set(accounts)
+
+
 def unscheduled(row):
     """No live run at all, as the gateway reports it.
 

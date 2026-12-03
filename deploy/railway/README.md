@@ -58,6 +58,17 @@ the existing integration can still deploy `main` before checks finish. Branch
 protection is unavailable on the current repository plan; do not treat it as an
 active safeguard.
 
+When the operator intentionally pauses `default`, set the service-scoped
+`GENAIE_RELEASE_REQUIRED_ACCOUNTS` to the currently connected posting line's ID
+(or comma-separated IDs when several lines must survive the release). The
+startup report and release helper both require every pinned line to be enabled
+and connected; the helper verifies the report against the service's configured
+IDs. The default remains `default` when this variable is absent. Empty, sealed,
+duplicate or malformed values fail before deployment. This setting never changes
+any WhatsApp switch. Configure it with deployments skipped so the next verified
+source release picks it up. Exact-image rollback verifies the same pinned lines;
+older images can supply account-identified listener logs plus gateway readiness.
+
 The Docker build stages the curated overlay at `/opt/live-source`; the entrypoint
 syncs it onto the persistent volume at boot. The source marker records the tested
 SHA, and the release verifies that marker instead of trusting a mutable checkout.

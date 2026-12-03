@@ -62,7 +62,7 @@ def wait_for(deployment_id, timeout=600):
     raise TimeoutError(f"Deployment {deployment_id} did not become successful")
 
 
-def validate_readiness(report, deployment_id, sha, profile, jobs, settings=None):
+def validate_readiness(report, deployment_id, sha, profile, jobs, settings=None, required_accounts=None):
     if not report.get("ready") or report.get("deploymentId") != deployment_id:
         raise ValueError("release startup verification failed or references another deployment")
     if report.get("sourceCommit") != sha:
@@ -71,8 +71,11 @@ def validate_readiness(report, deployment_id, sha, profile, jobs, settings=None)
                 {SETTING_FIELDS[key]: value for key, value in settings.items()})
     if any(report.get(key) != value for key, value in expected.items()):
         raise ValueError("runtime settings do not match the release profile")
-    if "default" not in report.get("connectedAccounts", []):
-        raise ValueError("main WhatsApp account must be connected")
+    required = {"default"} if required_accounts is None else required_accounts
+    if not required or not required.issubset(report.get("connectedAccounts", [])):
+        raise ValueError("required WhatsApp accounts must be connected")
+    if set(report.get("requiredAccounts", required)) != required:
+        raise ValueError("startup report names different required WhatsApp accounts")
     if {"vacancy-lamp-feed", "hustlers-feed", "job-scout-group-feed",
         "job-scout-hustlers-feed"}.intersection(report.get("enabledJobs", [])):
         raise ValueError("retired job feeds must not be enabled")
@@ -91,7 +94,7 @@ def required_campaigns(rows):
     return gateway_campaigns.job_names(rows)
 
 
-def startup_result(deployment_id, sha, profile, jobs, timeout=600, settings=None):
+def startup_result(deployment_id, sha, profile, jobs, timeout=600, settings=None, required_accounts=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = subprocess.run(["railway", "logs", deployment_id, *SCOPE, "--lines", "100",
@@ -106,7 +109,7 @@ def startup_result(deployment_id, sha, profile, jobs, timeout=600, settings=None
                     report = json.loads(message[len(PREFIX):])
                 except (ValueError, AttributeError):
                     continue
-                validate_readiness(report, deployment_id, sha, profile, jobs, settings)
+                validate_readiness(report, deployment_id, sha, profile, jobs, settings, required_accounts)
                 return report
         time.sleep(5)
     raise TimeoutError("No validated startup result for the released deployment")
@@ -132,7 +135,7 @@ def cancel_pending(deployment_id, timeout=60):
     raise TimeoutError("failed candidate did not leave its pending state")
 
 
-def restore(previous, variables):
+def restore(previous, variables, required_accounts=None):
     present = [f"{key}={value}" for key, value in variables.items() if value is not None]
     if present:
         railway("variable", "set", *present, *SCOPE, "--skip-deploys", "--json")
@@ -145,12 +148,15 @@ def restore(previous, variables):
     expected = previous.get("meta", {}).get("imageDigest")
     if not expected or restored.get("meta", {}).get("imageDigest") != expected:
         raise RuntimeError("rollback image digest does not match the previous successful deployment")
-    verify_rollback_startup(restored["id"])
+    verify_rollback_startup(restored["id"], required_accounts=required_accounts)
     return {"deploymentId": restored["id"], "imageDigest": expected, "startupVerified": True}
 
 
-def verify_rollback_startup(deployment_id, timeout=600):
-    """Older known images predate the structured startup result; verify their logs too."""
+def verify_rollback_startup(deployment_id, timeout=600, required_accounts=None):
+    """Older known images predate configurable lines; verify identified listeners too."""
+    required = {"default"} if required_accounts is None else required_accounts
+    if not required:
+        raise ValueError("at least one required WhatsApp account is needed")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = subprocess.run(["railway", "logs", deployment_id, *SCOPE, "--lines", "200", "--json"],
@@ -164,16 +170,21 @@ def verify_rollback_startup(deployment_id, timeout=600):
             if message.startswith(PREFIX):
                 report = json.loads(message[len(PREFIX):])
                 if report.get("deploymentId") == deployment_id:
-                    if report.get("ready") and "default" in report.get("connectedAccounts", []):
-                        return
-                    raise RuntimeError("rollback startup report is unhealthy")
+                    if report.get("ready"):
+                        if required.issubset(report.get("connectedAccounts", [])):
+                            return
+                        raise RuntimeError("rollback startup report is missing a required WhatsApp account")
+                    # An older image may insist on default even when the operator
+                    # deliberately paused it. Only an explicitly selected different
+                    # line may use the legacy listener evidence below.
+                    if required == {"default"}:
+                        raise RuntimeError("rollback startup report is unhealthy")
             messages.append(message)
-        # An unlabeled listener can belong to ads. Never accept it as proof of
-        # main-line health; legacy images without account-level evidence fail
-        # closed rather than requiring the optional ads line or guessing.
-        if any("[gateway] ready" in message for message in messages) and \
-           any("[default]" in message and "Listening for WhatsApp inbound messages" in message
-               for message in messages):
+        # Require an identified listener for EVERY pinned account, together with
+        # gateway readiness. Optional or unlabeled listeners prove nothing.
+        if any("[gateway] ready" in message for message in messages) and all(
+            any(f"[{account}]" in message and "Listening for WhatsApp inbound messages" in message
+                for message in messages) for account in required):
             return
         time.sleep(5)
     raise TimeoutError("rollback image was restored but channel startup could not be verified")
@@ -246,6 +257,8 @@ def release(root, sha, profile, report):
     variables = {key: raw_variables.get(key) for key in OWNED}
     if any(key in raw_variables and raw_variables[key] is None for key in OWNED):
         raise RuntimeError("owned release setting is sealed and cannot safely be restored")
+    accounts = gateway_campaigns.required_accounts(raw_variables)
+    report["requiredAccounts"] = sorted(accounts)
     report["requestedProfile"] = profile
     settings = resolve_settings(profile, variables)
     profile = resolve_profile(profile, variables)
@@ -275,7 +288,7 @@ def release(root, sha, profile, report):
             report["imageDigest"] = deployed.get("meta", {}).get("imageDigest")
             if not report["imageDigest"]:
                 raise RuntimeError("released image digest is missing")
-            report["startup"] = startup_result(identifier, sha, idle, jobs, settings=settings)
+            report["startup"] = startup_result(identifier, sha, idle, jobs, settings=settings, required_accounts=accounts)
             report["status"] = "healthy"
         except Exception:
             report["status"] = "failed"
@@ -292,7 +305,7 @@ def release(root, sha, profile, report):
                 except Exception as error:
                     report["candidateCancellationError"] = str(error)
             try:
-                report["rollback"] = restore(previous, variables)
+                report["rollback"] = restore(previous, variables, required_accounts=accounts)
             except Exception as error:
                 report["rollbackError"] = str(error)
             raise
