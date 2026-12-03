@@ -1432,7 +1432,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             continue
         with __import__("line_deletion").submission(account, jid) as line_active, campaign_deletion.submission(campaign_slug) as active:
             if not line_active:
-                unavailable.add(account)
+                # A group barrier/config removal does not make the selected
+                # secondary account unavailable to unrelated groups.
                 deferred += 1
                 continue
             if not active:

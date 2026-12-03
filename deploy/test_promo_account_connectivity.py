@@ -48,6 +48,19 @@ class ConnectivityTests(unittest.TestCase):
         self.assertEqual(set(sent), {"3@g.us"})
         self.assertEqual([c.args[0] for c in calls], ["3@g.us"])
 
+    def test_retiring_shared_group_does_not_disable_its_healthy_secondary_line(self):
+        from contextlib import contextmanager
+        import line_deletion
+        @contextmanager
+        def guard(account, jid=None, env=None):
+            yield jid != "1@g.us"
+        with patch.object(line_deletion, "submission", guard):
+            result, sent, calls = self.run_campaign(lambda accounts: {account: True for account in accounts},
+                                                    lambda *a, **k: (True, '{"messageId":"m"}'))
+        self.assertEqual(result, 0)
+        self.assertEqual([call.args[0] for call in calls], ["2@g.us", "3@g.us"])
+        self.assertEqual(set(sent), {"2@g.us", "3@g.us"})
+
     def test_missing_status_defers_every_target_without_queueing(self):
         _, sent, calls = self.run_campaign(lambda accounts: {}, lambda *a, **k: self.fail("must not send"))
         self.assertEqual(sent, {})
