@@ -24,10 +24,16 @@ def inspect(state, marker, channels, environment):
                 if entry.get("enabled", True) and whatsapp.get("enabled", True)}
     accounts = channels.get("channelAccounts", {}).get("whatsapp", [])
     connected = {entry.get("accountId") for entry in accounts if entry.get("connected") is True}
-    if not required.issubset(expected):
-        raise ValueError("required WhatsApp account is missing or disabled")
-    if not required.issubset(connected):
-        raise ValueError("required WhatsApp account has not connected")
+    configured = whatsapp.get("accounts", {})
+    if not required.issubset(configured):
+        raise ValueError("required WhatsApp account is missing")
+    paused = required - expected
+    for account in paused:
+        row = next((entry for entry in accounts if entry.get("accountId") == account), {})
+        if row.get("running") is not False or row.get("connected") is True:
+            raise ValueError("paused required WhatsApp account is not confirmed stopped")
+    if not (required - paused).issubset(connected):
+        raise ValueError("required active WhatsApp account has not connected")
     disconnected = expected - connected
     with closing(sqlite3.connect(f"file:{state / 'state/openclaw.sqlite'}?mode=ro", uri=True)) as database:
         jobs = [row[0] for row in database.execute("SELECT name FROM cron_jobs WHERE enabled=1")
@@ -44,7 +50,7 @@ def inspect(state, marker, channels, environment):
         "whatsappCacheCleanup": environment.get("GENAIE_WHATSAPP_CACHE_CLEANUP", "0"),
         "overnightStandby": environment.get("GENAIE_OVERNIGHT_STANDBY", "0"),
         "expectedAccounts": sorted(expected), "connectedAccounts": sorted(connected),
-        "requiredAccounts": sorted(required),
+        "requiredAccounts": sorted(required), "pausedAccounts": sorted(paused),
         "disconnectedAccounts": sorted(disconnected), "degraded": bool(disconnected),
         "enabledJobs": sorted(jobs),
         "bindingsHash": hashlib.sha256(json.dumps(config.get("bindings", []), sort_keys=True).encode()).hexdigest(),
