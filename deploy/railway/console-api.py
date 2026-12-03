@@ -656,7 +656,10 @@ class Handler(BaseHTTPRequestHandler):
             doc_id = unquote(parts[1]) if len(parts) == 3 else ""
         except UnicodeError:
             doc_id = ""
-        operation = "remove-discovery" if removal else "actions"
+        if removal:
+            self.send_any(410, b'{"error":"Discovery defines the roster. Reset settings or leave the WhatsApp group instead."}', with_body)
+            return
+        operation = "actions"
         if not (len(parts) == 3 and parts[0] == "groups" and parts[2] == operation
                 and DOC_ID_RE.match(doc_id)):
             self.send_any(404, b'{"error":"not found"}', with_body)

@@ -125,6 +125,9 @@ class PostCapTests(unittest.TestCase):
 
     def run_promo(self, promo, *, entry=None):
         """One real run of ``promo``, with its own state file."""
+        from roster_test_support import memberships
+        memberships(self.tmp, self.source["membership"])
+        self.source["rosterEnv"] = {"OPENCLAW_STATE_DIR": str(self.tmp)}
         environment = {} if entry is None else {"GENAIE_SCHEDULE_ENTRY": entry}
         out, err = io.StringIO(), io.StringIO()
         was = dict(os.environ)

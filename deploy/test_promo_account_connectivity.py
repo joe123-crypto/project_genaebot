@@ -54,11 +54,11 @@ class ConnectivityTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_midrun_disconnect_preserves_uncertain_send_and_stops_more_ads(self):
-        snapshots = iter([{"ads": True, "default": True}])
+        snapshots = iter([{"ads": True, "default": True}, {"ads": True, "default": True}])
         def sender(target, *_args, **_kwargs):
             return ((False, "No active WhatsApp Web listener (account: ads)") if target == "1@g.us"
                     else (True, '{"messageId":"m"}'))
-        result, sent, calls = self.run_campaign(lambda _: next(snapshots, {"ads": False}), sender)
+        result, sent, calls = self.run_campaign(lambda _: next(snapshots, {"ads": False, "default": True}), sender)
         self.assertEqual(result, 0)
         self.assertEqual(set(sent), {"1@g.us", "3@g.us"})
         self.assertEqual([c.args[0] for c in calls], ["1@g.us", "3@g.us"])
@@ -68,11 +68,11 @@ class ConnectivityTests(unittest.TestCase):
     def test_routine_reconnect_mid_run_does_not_defer_the_rest_of_the_line(self):
         # 2026-11-05: a status-500 relink took <1 s, but the send that hit it
         # deferred every later group on that line for the day.
-        snapshots = iter([{"ads": True, "default": True}, {"ads": False}, {"ads": False}])
+        snapshots = iter([{"ads": True, "default": True}, {"ads": True, "default": True}, {"ads": False, "default": True}, {"ads": False, "default": True}])
         def sender(target, *_args, **_kwargs):
             return ((False, "No active WhatsApp Web listener (account: ads)") if target == "1@g.us"
                     else (True, '{"messageId":"m"}'))
-        result, sent, calls = self.run_campaign(lambda _: next(snapshots, {"ads": True}), sender)
+        result, sent, calls = self.run_campaign(lambda _: next(snapshots, {"ads": True, "default": True}), sender)
         self.assertEqual(result, 0)
         self.assertEqual([c.args[0] for c in calls], ["1@g.us", "2@g.us", "3@g.us"])
         self.assertEqual(set(sent), {"1@g.us", "2@g.us", "3@g.us"})
@@ -111,8 +111,8 @@ class ConnectivityTests(unittest.TestCase):
         def sender(target, *_args, **_kwargs):
             return ((False, "No active WhatsApp Web listener (account: ads)") if target == "1@g.us"
                     else (True, '{"messageId":"m"}'))
-        snapshots = iter([{"ads": True, "default": True}])
-        result, sent, calls = self.run_campaign(lambda _: next(snapshots, {"ads": False}),
+        snapshots = iter([{"ads": True, "default": True}, {"ads": True, "default": True}])
+        result, sent, calls = self.run_campaign(lambda _: next(snapshots, {"ads": False, "default": True}),
                                                 sender, cron_timeout=20)
         self.assertEqual(result, 0)
         self.assertEqual([c.args[0] for c in calls], ["1@g.us", "3@g.us"])

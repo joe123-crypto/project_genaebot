@@ -44,6 +44,10 @@ class WritableFirestore(FakeFirestore):
         self.commit_status = None     # e.g. 403 for a key without write access
 
     def __call__(self, request, timeout=None):
+        if request.full_url.endswith(":beginTransaction"):
+            return Response({"transaction": "test-transaction"})
+        if request.full_url.endswith(":rollback"):
+            return Response({})
         if not request.full_url.endswith(":commit"):
             return super().__call__(request, timeout=timeout)
         self.requests.append(request.full_url)
@@ -76,6 +80,10 @@ class Harness(unittest.TestCase):
                     "GCP_SERVICE_ACCOUNT_B64": creds_b64()}
         self.firestore = WritableFirestore(page_size=50)
         self.clock = [1_800_000_000.0]
+        self.env["OPENCLAW_STATE_DIR"] = self.dir
+        from roster_test_support import memberships, inventory
+        memberships(self.dir, membership(), self.clock[0])
+        inventory(self.dir, [JID_A, JID_B, "263700000000-1600000000@g.us", "263700000001-1600000000@g.us"], now=self.clock[0])
 
     def write(self, collection, doc_id, patch, actor="joe", **kw):
         return ow.write(collection, doc_id, patch, actor, self.env,
@@ -132,7 +140,7 @@ class AppliedChanges(Harness):
         self.assertEqual(self.firestore.commits, [])
         self.assertNotEqual(self.stored("groups", JID_A)["status"], "on-hold")
 
-    def test_a_new_group_is_appended_after_the_current_last(self):
+    def test_a_new_discovered_group_gets_a_deterministic_rank(self):
         # Order is send order, so appending is the one position that cannot
         # change who an existing short run reaches.
         ranks = [self.stored("groups", jid)["rank"]
@@ -141,7 +149,7 @@ class AppliedChanges(Harness):
         self.write("groups", new,
                    {"name": "New Group", "source": "operator", "status": "active",
                     "promos": [], "daily_cap": None})
-        self.assertEqual(self.stored("groups", new)["rank"], int(max(ranks)) + ow.RANK_STEP)
+        self.assertEqual(self.stored("groups", new)["rank"], 0)
 
     def test_a_group_can_be_paused_for_one_campaign(self):
         # Bravo is in genaie and cv; pausing cv keeps both assignments.
@@ -447,10 +455,9 @@ class Deletion(Harness):
                 self.assertEqual(caught.exception.status, 400)
         self.assertEqual(self.firestore.commits, [])
 
-    def test_deleting_a_group_that_is_not_there_is_a_404(self):
-        with self.assertRaises(ow.WriteRefused) as caught:
-            self.delete("groups", "263700000000-1600000000@g.us")
-        self.assertEqual(caught.exception.status, 404)
+    def test_resetting_an_unconfigured_group_is_a_noop(self):
+        result = self.delete("groups", "999@g.us")
+        self.assertEqual(result["change"], "unchanged")
         self.assertEqual(self.firestore.commits, [])
 
     def test_a_group_that_cannot_be_read_cannot_be_deleted_blind(self):

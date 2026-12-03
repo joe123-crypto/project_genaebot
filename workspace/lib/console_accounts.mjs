@@ -1,8 +1,8 @@
 // Gateway-side account controls. No credentials or raw gateway errors leave this bridge.
 import { createInterface } from 'node:readline';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile, readFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -106,7 +106,18 @@ export async function readAccountIdentity(config, id) {
   return { linked: false, number: null };
 }
 
-export function createAccountController(gateway, { now = Date.now, killSwitch = false, readIdentity = readAccountIdentity } = {}) {
+export async function publishRosterControl(accountId, state, identity) {
+  const root = process.env.OPENCLAW_STATE_DIR || path.join(os.homedir(), '.openclaw');
+  const directory = path.join(root, 'runtime', 'whatsapp-roster-control');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const filename = path.join(directory, `${accountId}.json`), temporary = `${filename}.${randomUUID()}.tmp`;
+  const normalized = identity?.number ? `${identity.number.replace(/\D/g, '')}@s.whatsapp.net` : '';
+  await writeFile(temporary, JSON.stringify({ state, at: new Date().toISOString(),
+    identity: normalized ? createHash('sha256').update(normalized).digest('hex') : null }), { mode: 0o600 });
+  await rename(temporary, filename);
+}
+
+export function createAccountController(gateway, { now = Date.now, killSwitch = false, readIdentity = readAccountIdentity, publishRoster = publishRosterControl } = {}) {
   const sessions = new Map();
   const params = (accountId) => ({ channel: 'whatsapp', accountId });
   async function snapshot() {
@@ -261,6 +272,8 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         if (sessions.size >= 32) throw new ControlError(409, 'Too many pairing sessions. Wait for older sessions to expire.');
         if (input.create) await setEnabled(accountId, false, { create: true });
         else requireAccount(snap.config, accountId);
+        const current = input.create ? undefined : (await status()).accounts.find(a => a.id === accountId);
+        if (current?.connected !== true) await publishRoster(accountId, 'starting', await readIdentity(snap.config, accountId));
         const session = { id: randomUUID(), accountId, state: 'waiting', qrDataUrl: null, expiresAt: now() + 180_000 };
         sessions.set(session.id, session);
         try {
@@ -282,12 +295,16 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
       if (action === 'start') {
         const current = (await status()).accounts.find((a) => a.id === accountId);
         if (current?.linked !== true) throw new ControlError(409, 'This account needs a WhatsApp login. Use Link.');
+        // An idempotent Start may keep the existing socket. Do not invalidate
+        // that generation and then wait for a reconnect that will never occur.
+        if (current?.connected !== true) await publishRoster(accountId, 'starting', await readIdentity(snap.config, accountId));
         await setEnabled(accountId, true);
         const result = await gateway.request('channels.start', params(accountId));
         if (!result.started) throw new ControlError(502, 'Start is not confirmed yet. Refresh status before retrying.');
       } else {
         // Persist first so watchdogs and future boots cannot undo the stop.
         await setEnabled(accountId, false);
+        await publishRoster(accountId, action === 'pause' ? 'paused' : 'unlinked', await readIdentity(snap.config, accountId));
         const result = await gateway.request('channels.stop', params(accountId));
         if (!result.stopped) throw new ControlError(502, 'Stop is not confirmed yet. Refresh status before retrying.');
         if (action === 'unlink') {

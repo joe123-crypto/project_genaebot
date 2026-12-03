@@ -44,6 +44,7 @@ GROUP_KEYS = {
     "jid", "name", "source", "status", "activity", "account", "dailyCapOverride",
     "promos", "pausedPromos", "weekly", "note", "cap", "replyScore", "allowedToday", "metrics",
     "rotation", "allowedSlots", "postsToday", "capRemaining", "postedBy",
+    "memberAccounts", "preferredAccount", "postingAccount", "canPost",
 }
 PREVIEW_KEYS = {
     "jid", "name", "account", "contactNumber", "ref", "variant", "caption",
@@ -90,6 +91,8 @@ class BridgeCase(unittest.TestCase):
         if self.ASSETS:
             promo_fixture.asset_index(self.firestore, config)
         self.config = config
+        from roster_test_support import memberships
+        memberships(self.state.name, config)
 
     def bridge_env(self, **overrides):
         env = dict(os.environ)
@@ -146,7 +149,7 @@ class ConsoleReadTests(BridgeCase):
 
     def test_groups_describes_every_known_group_the_same_way(self):
         payload = self.ok("groups", "--date", DAY)
-        self.assertEqual(set(payload), {"date", "disabledPromos", "groups", "discoveredGroups", "groupDiscovery", "context"})
+        self.assertEqual(set(payload), {"date", "disabledPromos", "groups", "discoveredGroups", "roster", "context"})
         self.assertEqual(payload["date"], DAY)
         self.assertEqual(len(payload["groups"]), len(self.config["groups"]))
         for row in payload["groups"]:
@@ -357,6 +360,7 @@ class ConsoleReadTests(BridgeCase):
         first = self.ok("groups", "--date", DAY)
         second = self.ok("groups", "--date", DAY)
         for payload in (first, second):
+            payload.pop("roster", None)
             for row in payload["groups"] + payload["discoveredGroups"]:
                 row.pop("metrics", None)
         self.assertEqual(first, second)
@@ -461,7 +465,7 @@ class ConsoleReadTests(BridgeCase):
             self.run_bridge("overview", "--date", DAY, **{WRITE_KEY: ""}).stdout)
         self.assertIs(without["writes"]["enabled"], False)
         self.assertIs(without["actions"]["leaveGroup"], True)
-        self.assertIs(without["actions"]["removeDiscovery"], True)
+        self.assertIs(without["actions"]["removeDiscovery"], False)
 
     def test_the_group_actions_switch_is_reported(self):
         # GENAIE_GROUP_ACTIONS=0 is the gateway's way of turning the surface
@@ -710,6 +714,9 @@ class PausedAssignmentTests(unittest.TestCase):
         self.day = promo_fixture.DAY
         self.console = load_console_read()
         self.config = promo_fixture.membership()
+        # This unit fixture supplies the already projected discovered roster.
+        for entry in self.config["groups"].values():
+            entry["canPost"] = True
         # group 7 in the fixture has alpha configured and alpha paused.
         self.paused = next(jid for jid, entry in self.config["groups"].items()
                            if "alpha" in (entry.get("paused_promos") or []))

@@ -152,48 +152,34 @@ await d.scan(); d.stop();''' % (json.dumps(helper), json.dumps(STAMP))
         self.assertEqual((row["jid"], row["name"]), ("9@g.us", "Live subject"))
         self.assertNotIn("private", json.dumps(row))
 
-    def test_the_console_leaves_out_groups_the_config_already_knows(self):
-        """A configured group is not "unassigned", whatever its status.
-
-        This used to be asserted once per config source, when the console could
-        be reading the committed membership file instead of the store. There is
-        one source now, so what is left to pin is the thing that actually
-        matters: an on-hold, admin-only or deliberately cleared record still
-        suppresses the group, which is what keeps the Unassigned list a list of
-        genuinely new groups."""
+    def test_console_uses_one_roster_and_ignores_legacy_discovery_cutoffs(self):
+        import group_roster
+        from roster_test_support import inventory
         loader = importlib.machinery.SourceFileLoader("discovery_console_test", str(ROOT / "workspace/bin/console-read"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         console = importlib.util.module_from_spec(spec)
         loader.exec_module(console)
-        self.save(groups={"1@g.us": {"name": "Known", "firstSeenAt": STAMP, "lastSeenAt": STAMP},
-                          "2@g.us": {"name": "New", "firstSeenAt": STAMP, "lastSeenAt": STAMP}})
+        observed = inventory(self.temp.name, {"1@g.us": {"name": "Known"}, "2@g.us": {"name": "New"}}, 'ads')
         sys.path.insert(0, str(ROOT / "deploy"))
         import promo_fixture
-        membership = copy.deepcopy(promo_fixture.membership())
         for status in ("on-hold", "admin-only", "not-a-member"):
-            membership["groups"]["1@g.us"] = {"name": "Configured", "status": status, "promos": []}
+            saved = copy.deepcopy(promo_fixture.membership())
+            saved["groups"]["1@g.us"] = {"name": "Configured", "status": status, "promos": []}
+            projected, roster = group_roster.resolve(saved, self.env)
             with self.subTest(status=status), patch.dict(os.environ, self.env), \
                  patch.object(console.promo_config, "resolve", return_value={
-                     "membership": membership, "mode": "firestore", "source": "firestore",
+                     "membership": projected, "roster": roster, "mode": "firestore", "source": "firestore",
                      "switches": {}, "storeSwitches": {}, "report": {}, "notes": []}), \
                  patch.object(console.sys, "stdout") as output:
                 console._RESOLVED.clear()
                 self.assertEqual(console.main(["groups", "--date", "2026-11-08"]), 0)
-                raw = "".join(call.args[0] for call in output.write.call_args_list)
-                payload = json.loads(raw)
-                self.assertEqual([g["jid"] for g in payload["discoveredGroups"]], ["2@g.us"])
-                self.assertFalse(any(g["jid"] == "2@g.us" for g in payload["groups"]))
-
-        discovery.remove("2@g.us", STAMP, self.env)
-        with patch.dict(os.environ, self.env), \
-             patch.object(console.promo_config, "resolve", return_value={
-                 "membership": membership, "mode": "firestore", "source": "firestore",
-                 "switches": {}, "storeSwitches": {}, "report": {}, "notes": []}), \
-             patch.object(console.sys, "stdout") as output:
-            console._RESOLVED.clear()
-            self.assertEqual(console.main(["group", "2@g.us", "--date", "2026-11-08"]), 0)
-            raw = "".join(call.args[0] for call in output.write.call_args_list)
-            self.assertEqual(json.loads(raw)["discoveredGroups"], [])
+                payload = json.loads("".join(call.args[0] for call in output.write.call_args_list))
+                self.assertEqual(payload["discoveredGroups"], [])
+                rows = {row['jid']: row for row in payload['groups']}
+                self.assertEqual(set(rows), {'1@g.us', '2@g.us'})
+                self.assertEqual(rows['1@g.us']['status'], status)
+        discovery.remove('2@g.us', observed['lastSuccessAt'], self.env)
+        self.assertIn('2@g.us', group_roster.resolve(saved, self.env)[0]['groups'])
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ class CapPredictions(unittest.TestCase):
         m['groups'] = {jid: entry}
         # One group, one daily ad, two campaigns configured for it: exactly the
         # contention the reallocation has to resolve.
-        entry.update(promos=['alpha', 'beta'], daily_cap=1, weekly={})
+        entry.update(promos=['alpha', 'beta'], daily_cap=1, weekly={}, canPost=True)
         with patch.object(promo_caps, 'load_ad_refs', return_value={}), \
                 patch.object(promo_caps, 'previous_scores', return_value=None):
             initial = promo_caps.plan(m, [jid], day=DAY, disabled=set())[jid]['allowed']

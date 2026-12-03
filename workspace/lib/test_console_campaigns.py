@@ -163,8 +163,10 @@ class Creation(unittest.TestCase):
         self.env_patch = patch.dict(os.environ, {**ENV, "OPENCLAW_STATE_DIR": self.temp.name})
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
+        from roster_test_support import memberships
+        memberships(self.temp.name, config.assemble({name: self.store.list(name) for name in config.COLLECTIONS})[0])
     def create(self, **kwargs):
-        return cc.create(self.data, self.store, env=ENV, verify=lambda *args: None, reconcile=lambda *args: None, **kwargs)
+        return cc.create(self.data, self.store, env={**ENV, "OPENCLAW_STATE_DIR": self.temp.name}, verify=lambda *args: None, reconcile=lambda *args: None, **kwargs)
     def test_minimum_form_is_atomic_and_preserves_group_configuration(self):
         before = self.store.get("groups", JID_A)
         self.assertEqual(self.create()["scheduling"], "ready")
@@ -222,7 +224,7 @@ class Creation(unittest.TestCase):
         until the console's timeline gives it a run."""
         self.data.pop("schedule")
         gateway = FakeGateway()
-        result = cc.create(self.data, self.store, env=ENV, verify=lambda *args: None,
+        result = cc.create(self.data, self.store, env={**ENV, "OPENCLAW_STATE_DIR": self.temp.name}, verify=lambda *args: None,
                            reconcile=lambda slug, store: cc.reconcile_one(slug, store, call=gateway))
         self.assertEqual(result["scheduling"], "ready")
         campaign = self.store.get("campaigns", "demo")
@@ -280,10 +282,10 @@ class Creation(unittest.TestCase):
     def test_saved_pending_recovers_after_lost_gateway_ack_and_restart(self):
         gateway = FakeGateway(); gateway.lose_add_ack = True
         reconcile = lambda slug, store: cc.reconcile_one(slug, store, call=gateway)
-        result = cc.create(self.data, self.store, ENV, verify=lambda *args: None, reconcile=reconcile)
+        result = cc.create(self.data, self.store, {**ENV, "OPENCLAW_STATE_DIR": self.temp.name}, verify=lambda *args: None, reconcile=reconcile)
         self.assertEqual(result["scheduling"], "pending")
         self.assertEqual(len(gateway.jobs), 1)
-        self.assertEqual(cc.create(self.data, self.store, ENV, verify=lambda *args: None, reconcile=reconcile)["scheduling"], "ready")
+        self.assertEqual(cc.create(self.data, self.store, {**ENV, "OPENCLAW_STATE_DIR": self.temp.name}, verify=lambda *args: None, reconcile=reconcile)["scheduling"], "ready")
         self.assertEqual(len(gateway.jobs), 1)
         edits_before = len([call for call in gateway.calls if call[0] != "list"])
         cc.reconcile_one("demo", self.store, call=gateway)
@@ -293,7 +295,7 @@ class Creation(unittest.TestCase):
         self.data["enabled"] = True
         self.data["schedule"]["weekdays"] = [0, 2, 4]
         gateway = FakeGateway()
-        result = cc.create(self.data, self.store, ENV, verify=lambda *args: None, reconcile=lambda slug, store: cc.reconcile_one(slug, store, gateway))
+        result = cc.create(self.data, self.store, {**ENV, "OPENCLAW_STATE_DIR": self.temp.name}, verify=lambda *args: None, reconcile=lambda slug, store: cc.reconcile_one(slug, store, gateway))
         self.assertEqual(result["scheduling"], "ready")
         self.assertTrue(gateway.jobs[0]["enabled"])
         self.assertEqual(gateway.jobs[0]["schedule"]["expr"], "5 9 * * 1,3,5")
@@ -306,6 +308,8 @@ class Creation(unittest.TestCase):
         jids = ["1203639%011d@g.us" % n for n in range(count)]
         for jid in jids:
             self.store.docs["groups"][jid] = copy.deepcopy(self.store.docs["groups"][JID_A])
+        from roster_test_support import memberships
+        memberships(self.temp.name, config.assemble({name: self.store.list(name) for name in config.COLLECTIONS})[0])
         return jids
     def test_a_campaign_may_have_as_many_groups_as_it_likes(self):
         # There used to be two ceilings here: 100 groups a request, and the 60 a
@@ -466,6 +470,7 @@ class Creation(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader("campaign_preview_test", str(Path(__file__).resolve().parents[1] / "bin/console-read"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         bridge = importlib.util.module_from_spec(spec); loader.exec_module(bridge)
+        source["membership"] = __import__("group_roster").resolve(source["membership"], dict(os.environ))[0]
         with patch.object(bridge, "resolved", return_value=source):
             preview = bridge.preview("demo", dt.date(2026, 11, 10))
         self.assertTrue(preview["enabled"])

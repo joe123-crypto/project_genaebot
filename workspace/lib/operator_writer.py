@@ -425,6 +425,12 @@ def write(collection, doc_id, patch, actor, env=None, *, opener=None, signer=Non
     read at all -- a write must never be applied to a guess at the current state.
     """
     env = os.environ if env is None else env
+    if collection == "groups":
+        from console_campaigns import Store
+        results = []
+        write_group_batch([{"id": doc_id, "fields": patch}], actor, env, dry_run=dry_run,
+                          store=Store(env, opener=opener, signer=signer, now=now, sleep=sleep), now=now, _results=results)
+        return results[0]
     if collection == "campaigns" and "captions" in patch:
         if (env.get("GENAIE_CONFIG_SOURCE") or "").strip().lower() != "firestore":
             raise WriteRefused("caption editing requires Firestore", status=409)
@@ -472,7 +478,7 @@ def write(collection, doc_id, patch, actor, env=None, *, opener=None, signer=Non
     return result
 
 
-def write_group_batch(changes, actor, env=None, *, dry_run=False, store=None):
+def write_group_batch(changes, actor, env=None, *, dry_run=False, store=None, now=None, _results=None):
     """Validate a bounded group edit against one live transactional snapshot.
 
     Shared rules are read once. No writes are issued until every change passes;
@@ -507,29 +513,58 @@ def write_group_batch(changes, actor, env=None, *, dry_run=False, store=None):
                 fields = store.get("groups", jid)
             except ValueError as exc:
                 raise WriteRefused("group %s cannot be read" % jid, status=409) from exc
-            if fields is None:
-                raise WriteRefused("group %s no longer exists" % jid, status=409)
-            raw["groups"].append((jid, operator_config.encode_fields(fields)))
+            if fields is not None:
+                raw["groups"].append((jid, operator_config.encode_fields(fields)))
+        membership, _, _ = operator_config.assemble(raw)
+        import group_roster
+        projected, _ = group_roster.resolve(membership, env, now() if now else None)
         docs = []
         for change in changes:
             jid = change["id"]
+            effective = projected["groups"].get(jid)
+            if effective is None:
+                raise WriteRefused("This group is no longer discovered on an eligible line.", status=409)
+            if "account" in change["fields"] and change["fields"]["account"] is not None and change["fields"]["account"] not in effective["memberAccounts"]:
+                raise WriteRefused("The preferred line must be a discovered member of this group.", status=409)
             fields, before, _, _ = prepare(raw, "groups", jid, change["fields"])
             for key, expected in change.get("expected", {}).items():
-                current = before.get(key)
+                current = effective.get(key)
+                if key == "account":
+                    current = effective.get("preferredAccount") or effective.get("account")
                 if key in ("promos", "paused_promos"):
                     current = current or []
                 elif key == "weekly":
                     current = current or {}
                 if current != expected:
                     raise WriteRefused("group %s changed since the draft was checked" % jid, status=409)
-            if before == fields:
+            unchanged = before == fields or (before is None and all(effective.get(key) == value for key, value in change["fields"].items()))
+            result = {"collection": "groups", "id": jid, "fields": [], "before": before,
+                      "after": fields, "warnings": [], "audit": None,
+                      "change": "unchanged" if unchanged else "created" if before is None else "updated"}
+            if _results is not None:
+                _results.append(result)
+            if unchanged:
                 continue
-            entry_id, entry = audit_document(actor, "groups", jid, before, fields)
-            docs.extend([("groups", jid, fields, True), (AUDIT_COLLECTION, entry_id, entry, False)])
+            entry_id, entry = audit_document(actor, "groups", jid, before, fields, now=now)
+            result["fields"] = entry["fields"]
+            if not dry_run:
+                result["audit"] = entry_id
+            docs.extend([("groups", jid, fields, before is not None), (AUDIT_COLLECTION, entry_id, entry, False)])
         if docs and not dry_run:
+            latest, _ = group_roster.resolve(membership, env, now() if now else None)
+            if any(jid not in latest["groups"] for jid in ids):
+                raise WriteRefused("A selected group is no longer discovered. Refresh and retry.", status=409)
+            if any(change["fields"].get("account") is not None and
+                   change["fields"]["account"] not in latest["groups"][change["id"]]["memberAccounts"]
+                   for change in changes if "account" in change["fields"]):
+                raise WriteRefused("A preferred line is no longer a discovered member. Refresh and retry.", status=409)
             try:
                 store.commit(docs)
             except operator_config.ConfigUnavailable as exc:
+                # A definite server refusal made no changes; retain quota and
+                # permission metadata. Transport failures remain uncertain.
+                if getattr(exc, "metadata", {}).get("upstreamStatus") in (400, 401, 403, 409, 429):
+                    raise
                 raise WriteRefused("The batch outcome is unknown. Reload before retrying; some or all changes may have been saved.", status=503) from exc
         return {"done": ids, "changed": len(docs) // 2}
     finally:
@@ -586,6 +621,9 @@ def delete(collection, doc_id, actor, env=None, *, reason=None, opener=None,
     now = now or time.time
     project, raw = operator_config.fetch(env, opener=opener, signer=signer,
                                          now=now, sleep=sleep, group_ids=[doc_id])
+    if collection == "groups" and not raw.get("groups"):
+        return {"collection": collection, "id": doc_id, "change": "unchanged", "fields": [],
+                "before": None, "after": None, "warnings": [], "audit": None}
     before, report = prepare_delete(raw, collection, doc_id)
     entry_id, entry = audit_document(actor, collection, doc_id, before, None,
                                      now=now, reason=reason)

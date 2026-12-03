@@ -217,7 +217,9 @@ class Payload(unittest.TestCase):
         from test_operator_config import JID_A
         fake = WritableFirestore(page_size=300)
         env = {"GENAIE_FIRESTORE_DIR": self.state_dir, "GCP_SERVICE_ACCOUNT_B64": creds_b64(),
-               CW.WRITE_KEY_VAR: KEY}
+               "OPENCLAW_STATE_DIR": self.state_dir, CW.WRITE_KEY_VAR: KEY}
+        from roster_test_support import inventory
+        inventory(self.state_dir, [JID_A])
         with unittest.mock.patch.object(operator_config.urllib.request, "urlopen", fake), \
                 unittest.mock.patch.object(operator_config, "node_signer", return_value="jwt"):
             before = console_config.load(env)

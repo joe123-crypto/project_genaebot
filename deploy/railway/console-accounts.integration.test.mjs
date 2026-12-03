@@ -84,7 +84,7 @@ test('pinned SDK and schemas accept the full account lifecycle', { skip: !proces
       }
     });
   });
-  const controller = createAccountController(transport, { readIdentity: async () => ({ linked: null, number: null }) });
+  const controller = createAccountController(transport, { publishRoster: async () => {}, readIdentity: async () => ({ linked: null, number: null }) });
   const session = await controller.dispatch({ action: 'link', accountId: 'sales', create: true });
   assert.equal((await controller.dispatch({ action: 'link-status', sessionId: session.id })).state, 'connected');
   await controller.dispatch({ action: 'pause', accountId: 'sales' });

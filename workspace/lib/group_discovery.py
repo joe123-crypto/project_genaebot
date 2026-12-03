@@ -1,8 +1,8 @@
 """Read the durable WhatsApp metadata inventory, independently of ad targeting.
 
 No observation is merged into membership, generated targets, or Firestore.
-The scanner retains old observations. A console removal hides those observations
-through a saved timestamp without editing the scanner's inventory.
+Legacy observation and dismissal helpers remain for historical readers.
+The active roster uses group_roster and never treats history as current presence.
 """
 from contextlib import closing
 import datetime

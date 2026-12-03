@@ -19,6 +19,7 @@ import ad_assets
 import console_live_index
 import group_discovery
 import group_metrics
+import group_roster
 
 PAGE_SIZE = 10
 
@@ -87,15 +88,17 @@ class LiveViews:
             config, revision = self.index.snapshot()
         now = time.time()
         day = datetime.datetime.now(ZoneInfo("Africa/Harare")).date()
-        signature = (revision, str(day))
+        projected, roster = group_roster.resolve(config["membership"], self.env, now)
+        signature = (revision, str(day), roster["revision"])
         # Local histories may change cap allowances without a config write.
         if self.cache and self.cache[0] == signature and now - self.cache_at < 30:
+            self.cache[1]["roster"] = roster
             return self.cache[1]
         bridge = self.bridge
         bridge._RESOLVED.clear()
         bridge._RESOLVED["config"] = bridge.promo_config.resolve(
             None, env=self.env, config_loader=lambda *args, **kwargs: config,
-            err=io.StringIO())
+            roster_resolver=lambda *args, **kwargs: (projected, roster), err=io.StringIO())
         groups = bridge.group_rows(day)
         campaigns = bridge.campaign_records(day, include_assets=False)
         # Summaries use only streamed asset metadata, never a catalogue query.
@@ -123,7 +126,7 @@ class LiveViews:
             self.sql.executemany("INSERT INTO rows VALUES(?,?,?,?)", [
                 (kind, row[key], i, json.dumps(row)) for i, row in enumerate(rows)])
         self.sql.commit()
-        model = {"date": str(day), "groups": groups, "campaigns": campaigns, "config": config,
+        model = {"roster": roster, "date": str(day), "groups": groups, "campaigns": campaigns, "config": config,
                  "context": {"accounts": bridge.accounts(config["membership"]),
                     "capSettings": bridge.cap_settings(config["membership"]),
                     "writes": bridge.write_capabilities(), "actions": bridge.action_capabilities()},
@@ -133,6 +136,16 @@ class LiveViews:
         return model
 
     def handle(self, route, query):
+        return self._handle(route, query)
+
+    def _with_roster(self, result):
+        # Called before releasing the projection lock: rows, revision and lease
+        # must describe the same snapshot even with concurrent visible tabs.
+        result["roster"] = self.cache[1]["roster"] if self.cache else group_roster.resolve({"groups": {}}, self.env)[1]
+        result["groupRoster"] = 1
+        return result
+
+    def _handle(self, route, query):
         values = parse_qs(query, keep_blank_values=True)
         if any(len(v) != 1 for v in values.values()):
             raise ValueError("Repeated query parameters are not supported.")
@@ -155,29 +168,29 @@ class LiveViews:
                 self.index.await_boundary(boundary)
         with self.lock:
             if route == "metrics":
-                return self.metrics(params)
+                return self._with_roster(self.metrics(params))
             if route == "status":
-                return {"sync": self.index.status(), "counters": dict(self.index.counters)}
+                return self._with_roster({"sync": self.index.status(), "counters": dict(self.index.counters)})
             if route == "discoveries":
                 membership = self.index.observation_membership(include_ids=True)
-                result = group_discovery.read(membership, self.env)
-                rows = result.get("discoveredGroups", [])
+                result = {"discoveredGroups": [], "groupDiscovery": {"enabled": True, "accounts": []}}
+                rows = []
                 rows.sort(key=lambda row: (row["name"] or "", row["jid"]))
-                return self.page("discoveries", rows, params, digest(result), self.index.status(),
-                                 {"discovery": result.get("groupDiscovery")})
+                return self._with_roster(self.page("discoveries", rows, params, digest(result), self.index.status(),
+                                 {"discovery": result.get("groupDiscovery")}))
             try:
                 model = self._model()
             except console_live_index.NotReady:
                 if params.get("since"):
                     sync = dict(self.index.status(), stale=True, state="awaiting-commit")
-                    return {"sync": sync, "revision": params["since"], "unchanged": True}
+                    return self._with_roster({"sync": sync, "revision": params["since"], "unchanged": True})
                 raise
             sync = self.index.status()
             if route == "navigation":
-                return {"sync": sync, "campaignTotal": len(model["campaigns"]),
-                        "groupsNeedingReview": sum(row["status"] != "active" for row in model["groups"])}
+                return self._with_roster({"sync": sync, "campaignTotal": len(model["campaigns"]),
+                        "groupsNeedingReview": sum(row["status"] != "active" for row in model["groups"])})
             if route == "settings":
-                return dict(model["context"], sync=sync)
+                return self._with_roster(dict(model["context"], sync=sync))
             if route == "lines":
                 off = set(model["disabledPromos"])
                 lines = []
@@ -192,7 +205,7 @@ class LiveViews:
                     promos.sort(key=lambda row: -row["count"])
                     lines.append(dict(account, groupCount=len(mine), advertisingCount=len(active),
                                       campaignCount=sum(not row["off"] for row in promos), promos=promos))
-                return {"lines": lines, "writes": model["context"]["writes"], "sync": sync}
+                return self._with_roster({"lines": lines, "writes": model["context"]["writes"], "sync": sync})
             if route == "schedule":
                 slots = [{"slug": row["slug"], "name": row["name"],
                           "minutes": row.get("scheduleMinutes", (row["hour"] or 0) * 60 + (row["minute"] or 0)),
@@ -212,29 +225,29 @@ class LiveViews:
                 payload = {"date": model["date"], "timezone": "Africa/Harare", "slots": slots,
                            "writes": model["context"]["writes"]}
                 revision = digest(payload)
-                return {"sync": sync, "revision": revision, **({"unchanged": True} if params.get("since") == revision else payload)}
+                return self._with_roster({"sync": sync, "revision": revision, **({"unchanged": True} if params.get("since") == revision else payload)})
             if route == "group":
                 jid = params.get("ids", "")
                 if not group_discovery.GROUP.fullmatch(jid):
                     raise ValueError("Invalid group.")
-                return {"group": next((row for row in model["groups"] if row["jid"] == jid), None), "sync": sync}
+                return self._with_roster({"group": next((row for row in model["groups"] if row["jid"] == jid), None), "sync": sync})
             if route in ("campaign", "captions", "detail", "preview"):
                 slug = params.get("slug", "")
                 if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", slug):
                     raise ValueError("Invalid campaign.")
                 row = next((row for row in model["campaigns"] if row["slug"] == slug), None)
                 if row is None:
-                    return {"campaign": None, "sync": sync}
+                    return self._with_roster({"campaign": None, "sync": sync})
                 if route == "campaign":
                     revision = digest([row, model["context"]])
-                    return {"sync": sync, "revision": revision, **({"unchanged": True} if params.get("since") == revision
-                            else {"campaign": row, "context": model["context"]})}
+                    return self._with_roster({"sync": sync, "revision": revision, **({"unchanged": True} if params.get("since") == revision
+                            else {"campaign": row, "context": model["context"]})})
                 day = datetime.date.fromisoformat(model["date"])
                 if route == "captions":
                     records = self.bridge.campaign_records(day, only_slug=slug, include_assets=False)
                     campaign = records[0] if records else None
-                    return {"campaign": {key: campaign[key] for key in ("slug", "name", "source")} if campaign else None,
-                            "captions": campaign["captions"] if campaign else [], "writes": model["context"]["writes"], "sync": sync}
+                    return self._with_roster({"campaign": {key: campaign[key] for key in ("slug", "name", "source")} if campaign else None,
+                            "captions": campaign["captions"] if campaign else [], "writes": model["context"]["writes"], "sync": sync})
                 if route == "detail":
                     records = self.bridge.campaign_records(day, only_slug=slug, include_assets=False)
                     campaign = records[0] if records else None
@@ -245,13 +258,13 @@ class LiveViews:
                             ad_assets.console_asset(entry, ad_assets.public_url(entry, self.env) if root else None)
                             for entry in config["assets"].get(slug, [])
                         ]
-                    return {"campaign": campaign, "sync": sync,
+                    return self._with_roster({"campaign": campaign, "sync": sync,
                             "adAssets": {"mode": "r2", "source": "snapshot", "fetchedAt": config["fetchedAt"],
-                                         "warning": None, "lastCheck": None, "note": note}}
+                                         "warning": None, "lastCheck": None, "note": note}})
                 preview = self.bridge.preview(slug, day)
                 rows = preview.pop("groups")
-                return self.page("preview", rows, params, digest(preview | {"groups": rows}), sync,
-                                 {"variantCount": len(preview["captions"]), "context": model["context"]})
+                return self._with_roster(self.page("preview", rows, params, digest(preview | {"groups": rows}), sync,
+                                 {"variantCount": len(preview["captions"]), "context": model["context"]}))
             if route in ("groups", "campaigns"):
                 self.sql.create_function("matches", 1, lambda body: int(matches(route, json.loads(body), params)))
                 rows = [json.loads(body) for (body,) in self.sql.execute(
@@ -260,9 +273,9 @@ class LiveViews:
                 facets = {"lines": [a["id"] for a in model["context"]["accounts"]],
                           "campaigns": [{"slug": c["slug"], "name": c["name"], "enabled": c["enabled"]} for c in model["campaigns"]],
                           "tiers": list((model["context"].get("capSettings") or {}).get("bands", {"busy": [], "normal": [], "quiet": []}))}
-                return self.page(route, rows, params, revision, sync,
+                return self._with_roster(self.page(route, rows, params, revision, sync,
                                  {"context": model["context"], "facets": facets, "disabledPromos": model["disabledPromos"],
-                                  "deletions": self.deletions() if route == "campaigns" else []})
+                                  "deletions": self.deletions() if route == "campaigns" else []}))
             raise ValueError("Unknown live view.")
 
     def deletions(self):

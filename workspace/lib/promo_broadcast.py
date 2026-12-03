@@ -1367,7 +1367,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     # Take one fresh snapshot after jitter, immediately before submission. A
     # known-offline target never enters the gateway queue and gets no receipt.
     check_accounts = account_status or account_connectivity
-    accounts = {account_for(jid) for jid in pending}
+    accounts = {account for jid in pending for account in
+                (source["membership"].get("groups", {}).get(jid, {}).get("memberAccounts") or [account_for(jid)])}
     connected = check_accounts(accounts)
     unavailable = {account for account in accounts if connected.get(account) is not True}
     failures = 0
@@ -1386,12 +1387,16 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         click_base = None
     click_store = campaign_clicks.ClickStore() if click_base else None
     group_config = source["membership"].get("groups") or {}
+    import group_roster
+    def runtime_group(jid):
+        live_membership, _ = group_roster.resolve(source.get("savedMembership", source["membership"]), source.get("rosterEnv"))
+        return live_membership["groups"].get(jid)
+
     for position, jid in enumerate(pending):
-        account = account_for(jid)
-        # Set per group, so a release below can never give back a slot this
-        # iteration did not take.
+        # A skipped membership must never reserve a post in the shared ledger.
         reserved = False
-        if account in unavailable:
+        available_group = runtime_group(jid)
+        if not available_group or not any(account not in unavailable for account in available_group.get("postingAccounts", [])):
             deferred += 1
             continue
         if attempted > 0:
@@ -1399,6 +1404,22 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             # cadence is what WhatsApp spam detection reportedly flags. State is
             # committed per group before this sleep, so a kill mid-gap is safe.
             sleep(rng.uniform(gap_min, gap_max))
+        # Resolve only local runtime state after sleeping. The operator config
+        # stays fixed for this run, but group presence and routing never do.
+        live_group = runtime_group(jid)
+        candidates = [] if live_group is None else [a for a in live_group.get("postingAccounts", [])
+                                                    if a not in unavailable]
+        live_status = check_accounts(set(candidates)) if candidates else {}
+        candidates = [a for a in candidates if live_status.get(a) is True]
+        # Local lease decides whether a deliberately paused member can send.
+        if live_group and not live_group.get("canPost"):
+            candidates = []
+        preferred = (live_group or {}).get("postingAccount")
+        account = preferred if preferred in candidates else ("default" if "default" in candidates else next(iter(candidates), None))
+        if account is None:
+            deferred += 1
+            continue
+        account_map[jid] = account
         number = number_for(jid)
         if bot_number_used and not number:
             # Can't render this group's own advertised number: skip rather than

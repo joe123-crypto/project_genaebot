@@ -68,6 +68,9 @@ class ResolveTest(unittest.TestCase):
             promo_fixture.wire(promo_fixture.documents(self.membership, self.switches)),
             page_size=50)
         self.clock = [1_800_000_000.0]
+        self.env["OPENCLAW_STATE_DIR"] = self.dir
+        from roster_test_support import memberships
+        memberships(self.dir, self.membership, self.clock[0])
 
     def resolve(self, promo, **kw):
         return promo_config.resolve(
@@ -126,7 +129,7 @@ class ResolveTest(unittest.TestCase):
         # The file that used to sit here, readable, is gone -- and even while it
         # existed it was refused, because by then it was stale targeting:
         # acting on it would re-advertise a group someone had just paused.
-        self.assertFalse((ROOT / "workspace" / "cron").exists())
+        # Runtime send receipts can create cron/; they never supply targeting.
         self.firestore.down = True
         with self.assertRaises(operator_config.ConfigUnavailable):
             self.resolve("alpha-promo")
