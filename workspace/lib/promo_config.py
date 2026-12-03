@@ -1,4 +1,4 @@
-"""The operator config a campaign run acts on, read once per run from Firestore.
+"""Operator intent read once from Firestore, intersected with current discovery.
 
 There used to be a choice here, behind ``GENAIE_CONFIG_SOURCE``: the repository's
 ``membership.json`` and generated ``targets.json`` files, or Firestore, with a
@@ -65,7 +65,7 @@ def promo_key(promo_name):
     return name
 
 
-def resolve(promo, env=None, err=None, config_loader=None, **inject):
+def resolve(promo, env=None, err=None, config_loader=None, roster_resolver=None, **inject):
     """What this run acts on::
 
         {"source": "firestore" | "snapshot",
@@ -103,7 +103,9 @@ def resolve(promo, env=None, err=None, config_loader=None, **inject):
         loaded = operator_config.load(env, log=note, campaign=slug, **inject)
     else:
         loaded = (config_loader or operator_config.load)(env, log=note, **inject)
-    membership = loaded["membership"]
+    saved_membership = loaded["membership"]
+    import group_roster
+    membership, roster = (roster_resolver or group_roster.resolve)(saved_membership, env, now=inject.get("now", time.time)())
     # Two switches, and a campaign is on only if both are: the operator's pause
     # control in the store, and whether the gateway actually has a verified cron
     # to fire it. ``switches`` combines them, so the caps never hand a group's
@@ -138,7 +140,8 @@ def resolve(promo, env=None, err=None, config_loader=None, **inject):
         err.write("%s serving the snapshot taken %s: %s\n"
                   % (PREFIX, loaded.get("fetchedAt"), loaded["degraded"]))
     return {"source": loaded["source"], "mode": FIRESTORE, "doc": doc,
-            "membership": membership, "switches": switches,
+            "membership": membership, "savedMembership": saved_membership, "roster": roster,
+            "rosterEnv": {key: env[key] for key in ("OPENCLAW_STATE_DIR", "GENAIE_GROUP_DISCOVERY") if key in env}, "switches": switches,
             "storeSwitches": dict(loaded["enabled"]), "cronSwitches": cron,
             "enabled": loaded["enabled"].get(slug), "report": loaded["report"],
             "deleted": loaded.get("deleted", []), "notes": notes}

@@ -7,7 +7,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { observeWhatsAppGroups } from './whatsapp-group-activity.mjs';
 
 export const DISCOVERY_INTERVAL_MS = 60 * 60 * 1000;
@@ -17,11 +17,8 @@ const GROUP = /^\d+(?:-\d+)?@g\.us$/;
 // A reconnect may replace the monitor before its old request finishes.
 const owners = new Map();
 const writes = new Map();
-// When each group was last pruned, per inventory file. A scan only ever MERGES
-// what the lookup returned -- it never removes a group that has gone -- so a
-// lookup that resolved before a leave would otherwise write the departed group
-// straight back, permanently. These marks let the merge drop observations that
-// were already stale when they landed.
+// A complete scan can still have started before a leave. Keep pruning marks
+// until every lookup that might contain the departed membership has settled.
 const pruneMarks = new Map();
 
 function markPruned(filename, jid, at) {
@@ -34,7 +31,7 @@ function markPruned(filename, jid, at) {
  *  that lookup's view of it predates the leave and must not be written back. */
 function prunedSince(filename, jid, startedAt) {
   const at = pruneMarks.get(filename)?.get(jid);
-  return at !== undefined && at > startedAt;
+  return at !== undefined && at >= startedAt;
 }
 
 /** Marks can only affect a lookup still in flight, so anything older than the
@@ -103,10 +100,8 @@ async function atomicSave(filename, value, current) {
  * over).
  *
  * A lookup that resolved before the leave can still be on its way to the file.
- * It must not put the group back: `scan` never removes a group that has gone,
- * so a restored entry would stay for good and the group would keep showing as
- * discovered. The prune is recorded here and the merge drops any observation
- * older than it.
+ * It must not put the group back. The prune is recorded here so a complete
+ * snapshot taken before the leave cannot restore the departed membership.
  */
 export async function pruneGroupFromInventory(filename, accountId, jid,
                                               now = () => Date.now()) {
@@ -139,9 +134,46 @@ export function createWhatsAppGroupDiscovery({ accountId,
     !['__proto__', 'constructor', 'prototype'].includes(accountId);
   const filename = inventoryPath(root, accountId);
   const owner = {};
-  let socket, timer, generation = 0, inFlight;
+  let socket, timer, heartbeatTimer, eventTimer, generation = 0, inFlight, session;
+  const listeners = [];
+
+  function publishConnection(connected) {
+    const expected = session;
+    if (!expected) return Promise.resolve();
+    return serialWrite(filename, async () => {
+      if (session !== expected || (connected && owners.get(filename) !== owner)) return;
+      const inventory = await readInventory(filename, accountId);
+      // A retiring monitor must never overwrite a replacement session.
+      if (!connected && inventory.connection?.generation !== expected.generation) return;
+      if (connected && inventory.connection?.identity !== expected.identity) {
+        inventory.groups = {};
+        inventory.scanGeneration = null;
+        inventory.lastSuccessAt = null;
+      }
+      inventory.connection = { ...expected, connected, heartbeatAt: now().toISOString() };
+      await atomicSave(filename, inventory, () => session === expected && (!connected || owners.get(filename) === owner));
+    }).catch(() => warn(`[whatsapp-groups] ${accountId}: connection state unavailable`));
+  }
+
+  function membershipChanged(update) {
+    const normalize = value => String(value?.id ?? value ?? '').replace(/:\d+@/, '@');
+    const identities = new Set([socket?.user?.id, socket?.user?.lid].filter(Boolean).map(normalize));
+    if (update?.action === 'remove' && GROUP.test(update.id ?? '') &&
+        update.participants?.some(participant => identities.has(normalize(participant)))) {
+      void pruneGroupFromInventory(filename, accountId, update.id, () => now().getTime());
+    }
+    if (eventTimer) clearTimeout(eventTimer);
+    eventTimer = setTimeout(() => { eventTimer = undefined; void (async () => { if (inFlight) await inFlight.done; await scan(); })(); }, 250);
+    eventTimer.unref?.();
+  }
 
   function stop() {
+    if (owners.get(filename) === owner) void publishConnection(false);
+    for (const [events, event, listener] of listeners.splice(0)) events.off?.(event, listener);
+    if (eventTimer) clearTimeout(eventTimer);
+    eventTimer = undefined;
+    if (heartbeatTimer !== undefined) clearIntervalFn(heartbeatTimer);
+    heartbeatTimer = undefined;
     generation++;
     socket = null;
     inFlight = null;
@@ -189,6 +221,9 @@ export function createWhatsAppGroupDiscovery({ accountId,
           inventory.lastAttemptAt = stamp;
           inventory.lastError = failure;
           if (!failure) {
+            const previousGroups = inventory.connection?.identity === session.identity ? inventory.groups : {};
+            inventory.groups = {};
+            inventory.scanGeneration = session.generation;
             observeWhatsAppGroups(accountId, groups, root);
             inventory.lastSuccessAt = stamp;
             for (const [jid, metadata] of Object.entries(groups)) {
@@ -196,7 +231,7 @@ export function createWhatsAppGroupDiscovery({ accountId,
               // The account left this group after the lookup began, so this
               // observation is of a membership that has since ended.
               if (prunedSince(filename, jid, startedAt)) continue;
-              const previous = inventory.groups[jid];
+              const previous = previousGroups[jid];
               const name = typeof metadata?.subject === 'string'
                 ? Array.from(metadata.subject.trim().toWellFormed()).slice(0, 512).join('') : '';
               const memberCount = Number.isSafeInteger(metadata?.size) && metadata.size >= 0 ? metadata.size
@@ -207,6 +242,7 @@ export function createWhatsAppGroupDiscovery({ accountId,
                 memberCountObservedAt: memberCount !== null ? stamp : previous?.memberCountObservedAt ?? null };
             }
           }
+          inventory.connection = { ...session, connected: true, heartbeatAt: stamp };
           forgetOldMarks(filename, startedAt - timeoutMs);
           await atomicSave(filename, inventory, current);
         });
@@ -232,10 +268,22 @@ export function createWhatsAppGroupDiscovery({ accountId,
       return;
     }
     socket = sock;
+    const identity = String(sock.user?.id ?? '').replace(/:\d+@/, '@');
+    session = { generation: randomUUID(), identity: identity ? createHash('sha256').update(identity).digest('hex') : null,
+      startedAt: now().toISOString() };
     owners.set(filename, owner);
+    void publishConnection(true);
+    if (sock.ev?.on) {
+      for (const event of ['groups.upsert', 'groups.update', 'group-participants.update']) {
+        sock.ev.on(event, membershipChanged);
+        listeners.push([sock.ev, event, membershipChanged]);
+      }
+    }
     void scan();
     timer = setIntervalFn(() => { void scan(); }, intervalMs);
     timer?.unref?.();
+    heartbeatTimer = setIntervalFn(() => { void publishConnection(true); }, 30_000);
+    heartbeatTimer?.unref?.();
   }
   return { start, stop, scan };
 }

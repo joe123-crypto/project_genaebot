@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
 import { createWhatsAppGroupDiscovery, DISCOVERY_INTERVAL_MS, inventoryPath, pruneGroupFromInventory } from './whatsapp-group-discovery.mjs';
 import { patchWhatsAppGroupDiscovery, patchWhatsAppHealthAudit, patchWhatsAppCacheCleanup } from './whatsapp-lid-loader.mjs';
 
@@ -18,6 +19,8 @@ function fixture(t, extra = {}) {
       warn: value => warnings.push(value),
       setIntervalFn: (callback, ms) => { const timer = { callback, ms }; timers.push(timer); return timer; },
       clearIntervalFn: timer => { timer.stopped = true; }, ...extra, ...options });
+    const start = discovery.start;
+    discovery.start = sock => start({ user: { id: '123@s.whatsapp.net' }, ...sock });
     t.after(() => discovery.stop());
     return discovery;
   };
@@ -56,7 +59,7 @@ test('member totals preserve their observation time when a later scan lacks part
   assert.notEqual(f.read().groups['1@g.us'].memberCountObservedAt, first);
 });
 
-test('hourly refresh updates names, preserves first-seen and missing groups; restart retains history', async t => {
+test('hourly refresh updates names, preserves first-seen and removes absent groups; restart retains same-identity history', async t => {
   const f = fixture(t); let groups = { '1@g.us': { subject: 'Original' }, '2@g.us': {} };
   const sock = { groupFetchAllParticipating: async () => groups };
   const d = f.create(); d.start(sock); await d.scan();
@@ -65,12 +68,12 @@ test('hourly refresh updates names, preserves first-seen and missing groups; res
   f.timers[0].callback(); await d.scan();
   assert.equal(f.read().groups['1@g.us'].name, 'Renamed');
   assert.equal(f.read().groups['1@g.us'].firstSeenAt, first);
-  assert.equal(f.read().groups['2@g.us'].lastSeenAt, first);
+  assert.equal(f.read().groups['2@g.us'], undefined);
   d.stop(); f.tick(); groups = { '1@g.us': { subject: '' } };
   const restarted = f.create(); restarted.start(sock); await restarted.scan();
   assert.equal(f.read().groups['1@g.us'].name, 'Renamed');
   assert.equal(f.read().groups['1@g.us'].firstSeenAt, first);
-  assert.equal(f.read().groups['2@g.us'].name, null);
+  assert.equal(f.read().groups['2@g.us'], undefined);
 });
 
 test('separate accounts may observe the same JID without clobbering each other', async t => {
@@ -101,7 +104,8 @@ test('disconnect stops scans and discards an in-flight result; reconnect scans i
   const pending = d.scan(); await delay(0); d.stop();
   resolve({ '1@g.us': { subject: 'Disconnected' } }); await pending;
   f.timers[0].callback(); await d.scan();
-  assert.equal(fs.existsSync(path.join(f.root, 'runtime/whatsapp-groups')), false);
+  await delay(0);
+  if (fs.existsSync(inventoryPath(f.root, 'ads'))) assert.notEqual(f.read().connection?.connected, true);
   assert.equal(f.timers[0].stopped, true);
   d.start({ groupFetchAllParticipating: async () => ({ '2@g.us': { subject: 'Reconnected' } }) });
   await d.scan(); assert.equal(f.read().groups['2@g.us'].name, 'Reconnected');
@@ -262,4 +266,59 @@ test('a prune refuses anything that is not a group id', async t => {
   await assert.rejects(
     () => pruneGroupFromInventory(inventoryPath(f.root, 'ads'), 'ads', '../../etc@g.us'),
     /Invalid group id/);
+});
+
+
+test('an empty successful scan removes all memberships without a Firestore write', async t => {
+  const f = fixture(t), d = f.create(); let groups = { '1@g.us': { subject: 'Present' } };
+  d.start({ groupFetchAllParticipating: async () => groups }); await d.scan();
+  const session = f.read().connection;
+  assert.ok(session.identity && session.generation);
+  assert.equal(f.read().scanGeneration, session.generation);
+  groups = {}; await d.scan();
+  assert.deepEqual(f.read().groups, {});
+  d.stop(); await delay(20);
+  assert.equal(f.read().connection.connected, false);
+});
+
+test('changing the WhatsApp identity cannot inherit old metadata or scan authority', async t => {
+  const f = fixture(t), d = f.create();
+  d.start({ user: { id: '123:4@s.whatsapp.net' }, groupFetchAllParticipating: async () => ({ '1@g.us': { subject: 'Old name' } }) });
+  await d.scan(); const old = f.read();
+  d.start({ user: { id: '456:9@s.whatsapp.net' }, groupFetchAllParticipating: async () => ({ '1@g.us': {} }) });
+  await d.scan(); const current = f.read();
+  assert.notEqual(current.connection.identity, old.connection.identity);
+  assert.notEqual(current.connection.generation, old.connection.generation);
+  assert.equal(current.groups['1@g.us'].name, null);
+  assert.equal(current.scanGeneration, current.connection.generation);
+});
+
+test('self-removal prunes immediately and debounced membership events reconcile once', async t => {
+  const f = fixture(t), d = f.create(), ev = new EventEmitter(); let calls = 0, groups = { '1@g.us': {}, '2@g.us': {} };
+  d.start({ ev, groupFetchAllParticipating: async () => { calls++; return groups; } }); await d.scan();
+  groups = { '2@g.us': {}, '3@g.us': {} };
+  ev.emit('group-participants.update', { id: '1@g.us', action: 'remove', participants: ['123@s.whatsapp.net'] });
+  await delay(30);
+  assert.equal(f.read().groups['1@g.us'], undefined);
+  ev.emit('groups.upsert', [{ id: '3@g.us' }]);
+  ev.emit('groups.update', [{ id: '2@g.us', subject: 'Changed' }]);
+  await delay(300); await d.scan();
+  assert.deepEqual(Object.keys(f.read().groups), ['2@g.us', '3@g.us']);
+  assert.ok(calls <= 3);
+  d.stop(); assert.equal(ev.listenerCount('groups.upsert'), 0);
+});
+
+
+test('LID self-removal is immediate even when reconciliation fails', async t => {
+  const f = fixture(t), d = f.create(), ev = new EventEmitter(); let fail = false;
+  d.start({ user: { id: '123@s.whatsapp.net', lid: '999@lid' }, ev,
+    groupFetchAllParticipating: async () => { if (fail) throw new Error('offline'); return { '1@g.us': {} }; } });
+  await d.scan();
+  fail = true;
+  ev.emit('group-participants.update', { id: '1@g.us', action: 'remove', participants: [{ id: '999:5@lid' }] });
+  await delay(30);
+  assert.equal(f.read().groups['1@g.us'], undefined);
+  await delay(300); await d.scan();
+  assert.equal(f.read().lastError, 'lookup_failed');
+  assert.equal(f.read().groups['1@g.us'], undefined);
 });

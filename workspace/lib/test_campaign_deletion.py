@@ -71,11 +71,13 @@ class Retirement(unittest.TestCase):
                     "R2_ACCOUNT_ID": "a" * 32,
                     "R2_BUCKET": "pictures", "R2_ACCESS_KEY_ID": "test-access", "R2_SECRET_ACCESS_KEY": "test-secret"}
         # The picture prefix follows the process's own workspace.
-        env_patch = patch.dict(os.environ, {"GENAIE_WORKSPACE_ID": WID})
+        env_patch = patch.dict(os.environ, {"GENAIE_WORKSPACE_ID": WID, "OPENCLAW_STATE_DIR": self.tmp.name})
         env_patch.start()
         self.addCleanup(env_patch.stop)
         self.store = Store()
         self.data = payload()
+        from roster_test_support import memberships
+        memberships(self.tmp.name, config.assemble({name: self.store.list(name) for name in config.COLLECTIONS})[0])
         campaigns.create(self.data, self.store, self.env, verify=lambda *args: None, reconcile=lambda *args: None)
         self.objects = []
         self.gateway = Gateway()
@@ -226,6 +228,8 @@ class Retirement(unittest.TestCase):
             fallback.assert_not_called()
     def test_live_guard_stops_the_second_group_and_fails_closed(self):
         image = Path(self.tmp.name) / "image.png"; image.write_bytes(BODY)
+        from roster_test_support import inventory
+        inventory(self.tmp.name, ['1@g.us', '2@g.us'])
         def run():
             return broadcast.broadcast(text="offer", image=str(image),
                 state_file=str(Path(self.tmp.name) / "state.json"), promo_name="demo-promo", send_delay=0, start_jitter=0,

@@ -270,6 +270,10 @@ def group_rows(day):
                 "status": promo_membership.status_of(entry),
                 "activity": promo_membership.activity_of(m, entry),
                 "account": promo_membership.account_of(entry),
+                "memberAccounts": entry.get("memberAccounts", []),
+                "preferredAccount": entry.get("preferredAccount"),
+                "postingAccount": entry.get("postingAccount"),
+                "canPost": entry.get("canPost", False),
                 "dailyCapOverride": entry.get("daily_cap"),
                 "promos": list(entry.get("promos") or []),
                 # The assignments still stand (``promos``); these are the ones on
@@ -447,9 +451,9 @@ def preview(slug, day):
                 "caption": rendered,
                 "cap": decision.get("cap"),
                 "paused": paused,
-                # The last clause is the group's own two gates: one of today's
-                # posts is this campaign's, and the group has one left to give.
-                "sendsToday": (enabled and not paused
+                # Presence, campaign intent and the remaining shared post budget
+                # must all agree before a preview can promise a post.
+                "sendsToday": (group.get("canPost", False) and enabled and not paused
                                and (not custom or occurrence is not None)
                                and (not weekdays or caption_day.weekday() in weekdays)
                                and (allowed is None
@@ -567,6 +571,7 @@ def write_capabilities():
     return {
         "enabled": bool((os.environ.get("GCP_SERVICE_ACCOUNT_WRITE_B64") or "").strip()),
         "affectsProduction": True,
+        "groupRoster": 1,
         "workspace": workspace,
         "fields": dict((collection, list(names))
                        for collection, names in operator_writer.EDITABLE.items()),
@@ -609,7 +614,7 @@ def action_capabilities():
     return {
         "leaveGroup": bool(present and not switched_off),
         "clearRecords": bool(present and not switched_off),
-        "removeDiscovery": bool(present and not switched_off),
+        "removeDiscovery": False,
     }
 
 
@@ -769,7 +774,7 @@ def main(argv):
                                   if (_GROUP_IDS is None or row["jid"] in _GROUP_IDS)
                                   and (_CAMPAIGN_SCOPE is None or _CAMPAIGN_SCOPE in row["promos"]
                                        or _CAMPAIGN_SCOPE in row["weekly"])],
-                       **(group_discovery.read(membership()) if command in ("groups", "group") else {})}
+                       **{"roster": resolved().get("roster"), "discoveredGroups": []}}
             if command == "group":
                 payload["discoveredGroups"] = [row for row in payload.get("discoveredGroups", []) if row["jid"] == slug]
             group_metrics.attach(payload, membership())

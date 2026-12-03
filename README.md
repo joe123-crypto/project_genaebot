@@ -439,11 +439,12 @@ The job feeds are retired; see *Retired job feeds* above.
 
 ### Group membership
 
-Every group the bot knows about is one `groups/<jid>` document in Firestore:
-its name, `source`, `status`, activity tier, posting account, daily-cap override
-and the campaigns that target it. There is no committed roster and no generated
-per-campaign target file; a run derives its target list from these documents in
-one read (`promo_config.resolve`), and the console is where they are edited.
+Group presence comes from current WhatsApp discovery, through
+`workspace/lib/group_roster.py`. Firestore `groups/<jid>` documents contain only
+optional operator settings and campaign intent. A saved document cannot create a
+roster entry. Every discovered group is immediately configurable; its first
+explicit save creates a sparse audited settings document. No registration step,
+connection event, discovery scan or heartbeat writes Firestore.
 
 `status` does the work the prose exclusion lists used to: only `active` groups
 are posted to, so an `admin-only` (sends return `forbidden`), `not-a-member`
@@ -482,24 +483,29 @@ the connection permits a fresh scan. Old connections cannot overwrite newer
 observations. A damaged or unwritable inventory reports a warning without
 interrupting the account.
 
-The Groups API adds `discoveredGroups` and `groupDiscovery`. The console shows
-an **Unassigned** section with each new group's full JID, name, observed accounts
-and last-seen time. A JID observed by both lines appears once with both accounts.
-Groups already present in the effective advertising configuration are excluded,
-including on-hold, admin-only, not-a-member and deliberately cleared records.
-Configured groups, campaign reach and overview totals keep their existing
-meaning. Observations older than two hours are shown as stale; saved history is
-not proof of current membership. Failed scans and disabled discovery remain
-visible beside the retained observations.
+The main Groups table, campaign pickers, previews, counts and the broadcaster
+share the same roster resolver. Shared JIDs appear once. The saved posting line
+is preferred when healthy; otherwise healthy `default`, then the first healthy
+member line by ID, posts. Caps and receipts stay keyed by group, and routing
+changes recompute the advertised number. A send rechecks local membership and
+connection state after spacing; uncertain sends are never automatically retried.
 
-**Discovery never assigns campaigns and never writes the operator config.** It
-needs no write key. Choose campaigns separately through the operator workflow. `GENAIE_GROUP_DISCOVERY=0` disables scanning while retaining saved data.
-The console can also run against an older bot that omits the new fields.
+Inventories bind observations to the hashed WhatsApp identity and connection
+generation. Each successful complete scan replaces membership, including an empty
+scan. Membership events trigger debounced reconciliation; explicit self-removal
+prunes immediately. A local 30-second heartbeat expires after 90 seconds, and a
+connected inventory expires after two hours without a successful scan. Disconnect
+and unlink remove memberships; reconnect requires a successful scan for the new
+session. Deliberate pauses retain the same identity's last confirmed inventory for
+configuration only. Unlinking or replacing that identity invalidates it.
 
-Operators can remove a group from Unassigned using the
-[console discovery action](deploy/railway/README.md#removing-an-unassigned-group).
-The dismissal persists across bot restarts. A later scan that sees the group
-can bring it back.
+Settings survive absence and are applied only on rediscovery. **Reset settings**
+clears campaign intent and custom settings, keeping an audited copy; discovery
+keeps the row visible. Leaving WhatsApp remains an explicit separate option.
+`GENAIE_GROUP_DISCOVERY=0` disables the roster as well as scanning. Legacy discovery
+dismissals no longer hide rows. The console requires `groupRoster: 1` on live API
+responses, whose `roster` metadata renews freshness independently of Firestore sync.
+Deploy the bot before the paired console; roll back the console first.
 
 The scanner is integrated through the existing version-checked WhatsApp loader.
 The compatibility suite checks its hooks against the actual pinned adapter,
@@ -578,7 +584,7 @@ committing, pushing, merging or deploying.
 
 ### Where the operator config lives
 
-Every group, campaign, line and picture index is a Firestore document, and
+Group settings, campaigns, lines and picture indexes are Firestore documents, and
 `workspace/lib/operator_config.py` is what reads them: `settings/defaults`,
 `lines/<id>`, `campaigns/<slug>` and `groups/<jid>`, assembled into one
 in-memory config. Each document also carries `rank`, because Firestore lists by

@@ -361,7 +361,9 @@ class Entries(unittest.TestCase):
         image.write_bytes(b"picture")
         target = "12000000000@g.us"
         doc = self.store.get("campaigns", self.slug)
-        source = {"mode": "firestore", "enabled": True, "source": "firestore", "membership": {"promos": {self.slug: doc}, "groups": {}},
+        from roster_test_support import inventory
+        inventory(self.temp.name, [target])
+        source = {"mode": "firestore", "enabled": True, "source": "firestore", "membership": {"promos": {self.slug: doc}, "groups": {target: {"promos": [self.slug]}}},
                   "switches": {self.slug: True}, "doc": {"groups": [target]}, "storeSwitches": {self.slug: True}, "note": None}
         def send(entry_id):
             with patch.dict(os.environ, {"GENAIE_SCHEDULE_ENTRY": entry_id, "GENAIE_SCHEDULE_DAY": str(DAY)}):

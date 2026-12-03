@@ -45,7 +45,7 @@ function fixture(options = {}) {
       throw new Error('Unexpected method');
     },
   };
-  const controller = createAccountController(gateway, { ...options, readIdentity: async (_config, id) => ({ linked: states[id]?.linked ?? false, number: null }) });
+  const controller = createAccountController(gateway, { publishRoster: async () => {}, ...options, readIdentity: async (_config, id) => ({ linked: states[id]?.linked ?? false, number: null }) });
   return { controller, calls, states, gateway, pairing, config: () => config };
 }
 
@@ -57,7 +57,7 @@ test('pause stops activity, keeps login and policies, and a new controller can s
   assert.deepEqual(f.states.default, { linked: true, running: true, connected: true });
   assert.equal(f.config().channels.whatsapp.accounts.ads.dmPolicy, 'disabled');
   assert.equal(f.calls.some((c) => c.method === 'channels.logout'), false);
-  const restarted = createAccountController(f.gateway, { readIdentity: async () => ({ linked: true, number: null }) });
+  const restarted = createAccountController(f.gateway, { publishRoster: async () => {}, readIdentity: async () => ({ linked: true, number: null }) });
   await restarted.dispatch({ action: 'start', accountId: 'ads' });
   assert.equal(f.states.ads.connected, true);
   assert.equal(f.calls.some((c) => c.method === 'web.login.start'), false);
@@ -247,4 +247,13 @@ test('a line added after the first answers nobody until it is told to', async ()
     { enabled: false, dmPolicy: 'disabled', groupPolicy: 'disabled' });
   await assert.rejects(f.controller.dispatch({ action: 'link', accountId: 'ads', create: true }),
     (error) => error.status === 409 && /already exists/.test(error.message));
+});
+
+
+test('an already connected start or link keeps its current discovery generation', async () => {
+  const changes = [];
+  const f = fixture({ publishRoster: async (...args) => changes.push(args) });
+  await f.controller.dispatch({ action: 'start', accountId: 'default' });
+  await f.controller.dispatch({ action: 'link', accountId: 'ads' });
+  assert.deepEqual(changes, []);
 });

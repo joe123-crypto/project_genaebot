@@ -20,6 +20,9 @@ class LiveIndexTests(Harness):
     def setUp(self):
         super().setUp()
         self.env["GENAIE_CONFIG_SOURCE"] = "firestore"
+        self.env["OPENCLAW_STATE_DIR"] = self.dir
+        from roster_test_support import inventory
+        inventory(self.dir, [JID_A, JID_B, JID_C])
         self.index = live.Index(self.env, clock=lambda: self.clock[0])
         self.addCleanup(self.index.close)
         self.index.touch = Mock()
@@ -101,6 +104,8 @@ class LiveIndexTests(Harness):
         changes = [("groups", "%s@g.us" % n, config.encode_fields({"name": "Market %s" % n,
                     "status": "active", "account": "default", "promos": ["cv"]})) for n in range(10000, 10025)]
         self.index.publish(changes, "2026-11-10T10:01:00Z", {})
+        from roster_test_support import inventory
+        inventory(self.dir, [JID_A, JID_B, JID_C] + ["%s@g.us" % n for n in range(10000, 10025)])
         with patch.object(config, "fetch", side_effect=AssertionError("Firestore fetch")), \
              patch.object(config, "get_document", side_effect=AssertionError("Firestore point read")), \
              patch.object(config, "list_documents", side_effect=AssertionError("Firestore scan")), \
@@ -299,36 +304,50 @@ class LiveIndexTests(Harness):
             self.assertEqual(len(view.handle("metrics", "ids=" + JID_A)["rows"]), 1)
             self.assertEqual(view.handle("discoveries", "")["rows"], [])
 
-    def test_discovery_revision_total_and_cursor_reflect_removal_across_processes(self):
-        import subprocess
-
-        self.env["OPENCLAW_STATE_DIR"] = self.dir
+    def test_roster_revision_total_and_cursor_reflect_local_membership_changes(self):
+        from roster_test_support import inventory
         view = self.service()
-        stamp = "2026-11-10T10:00:00.000Z"
-        inventory = Path(self.env["OPENCLAW_STATE_DIR"]) / "runtime/whatsapp-groups"
-        inventory.mkdir(parents=True, exist_ok=True)
-        jids = ["%s@g.us" % n for n in range(9000, 9012)]
-        (inventory / "default.json").write_text(json.dumps({
-            "version": 1, "accountId": "default", "lastSuccessAt": stamp,
-            "groups": {jid: {"name": jid, "firstSeenAt": stamp, "lastSeenAt": stamp} for jid in jids},
-        }))
-        before = view.handle("discoveries", "")
+        jids = ["%s@g.us" % n for n in range(70000, 70012)]
+        inventory(self.dir, jids)
+        before = view.handle("groups", "")
         self.assertEqual(before["total"], 12)
-        self.assertEqual(len(before["rows"]), 10)
-        bridge = Path(__file__).resolve().parents[1] / "bin/console-group-action"
-        result = subprocess.run(
-            [sys.executable, "-I", bridge], input=json.dumps({
-                "jid": jids[0], "observedThrough": stamp,
-            }), env={**os.environ, **self.env, "GENAIE_GROUP_ACTIONS": "1"}, capture_output=True,
-            text=True, timeout=5, check=True,
-        )
-        self.assertTrue(json.loads(result.stdout)["ok"])
-        after = view.handle("discoveries", "since=" + before["revision"])
+        inventory(self.dir, jids[1:])
+        after = view.handle("groups", "since=" + before["revision"])
         self.assertEqual(after["total"], 11)
         self.assertNotIn(jids[0], [row["jid"] for row in after["rows"]])
-        self.assertTrue(view.handle("discoveries", "cursor=" + before["nextCursor"])["reset"])
+        self.assertTrue(view.handle("groups", "cursor=" + before["nextCursor"])["reset"])
         restarted = self.service()
-        self.assertEqual(restarted.handle("discoveries", "")["rows"], after["rows"])
+        self.assertEqual(restarted.handle("groups", "")["rows"], after["rows"])
+
+    def test_discovery_assignment_disconnect_and_reconnect_share_one_roster_without_database_reads(self):
+        from roster_test_support import inventory
+        from test_console_campaigns import MemoryStore
+        import operator_writer
+        jid = '989898@g.us'
+        view = self.service()
+        store = MemoryStore()
+        inventory(self.dir, [jid])
+        with patch.object(config, 'fetch', side_effect=AssertionError('Firestore directory fetch')), \
+             patch.object(config, 'list_documents', side_effect=AssertionError('Firestore list')):
+            first = view.handle('groups', '')
+            self.assertEqual(first['total'], 1)
+            self.assertEqual(first['rows'][0]['promos'], [])
+            self.assertIsNone(store.get('groups', jid))
+            operator_writer.write_group_batch([{'id': jid, 'fields': {'promos': ['cv']}, 'expected': {'promos': []}}],
+                                             'Operator', self.env, store=store)
+            self.assertEqual(len(store.commits), 1)
+            self.assertNotIn('name', store.get('groups', jid))
+            self.index.publish([('groups', jid, config.encode_fields(store.get('groups', jid)))],
+                               '2026-11-10T10:02:00Z', {})
+            assigned = view.handle('groups', '')
+            self.assertEqual(assigned['rows'][0]['promos'], ['cv'])
+            self.assertEqual(view.handle('campaigns', 'q=cv')['rows'][0]['targetCount'], 1)
+            inventory(self.dir, [])
+            self.assertEqual(view.handle('groups', '')['total'], 0)
+            self.assertEqual(view.handle('campaigns', 'q=cv')['rows'][0]['targetCount'], 0)
+            inventory(self.dir, [jid])
+            self.assertEqual(view.handle('groups', '')['rows'][0]['promos'], ['cv'])
+            self.assertEqual(len(store.commits), 1)  # Presence changes wrote nothing.
 
     def test_stale_cursor_resets_and_filter_bound_cursor_is_refused(self):
         view = self.service()

@@ -95,6 +95,11 @@ class ScopedReads(Harness):
 class GroupBatch(unittest.TestCase):
     def setUp(self):
         self.store = MemoryStore()
+        import tempfile
+        self.runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(self.runtime.cleanup)
+        from roster_test_support import inventory
+        inventory(self.runtime.name, [JID_A, JID_B, JID_C, "263786627810-1599925488@g.us"])
         self.reads = []
         original = self.store.get
         self.store.get = lambda collection, key: (self.reads.append((collection, key)), original(collection, key))[1]
@@ -103,7 +108,7 @@ class GroupBatch(unittest.TestCase):
         self.store.list = lambda collection: (self.lists.append(collection), listing(collection))[1]
 
     def write(self, changes, **kw):
-        return writer.write_group_batch(changes, "Operator", store=self.store, **kw)
+        return writer.write_group_batch(changes, "Operator", {"OPENCLAW_STATE_DIR": self.runtime.name}, store=self.store, **kw)
 
     def test_batch_reads_only_selected_groups_and_commits_audits_together(self):
         result = self.write([{"id": JID_A, "fields": {"note": "one"}}, {"id": JID_B, "fields": {"note": "two"}}])
@@ -139,7 +144,7 @@ class GroupBatch(unittest.TestCase):
         self.assertEqual(self.write([{"id": legacy, "fields": {"note": "legacy"}}])["changed"], 1)
 
     def test_campaign_creation_reads_only_selected_groups(self):
-        console_campaigns.create(payload(), self.store, ENV, verify=lambda *_: None, reconcile=lambda *_: None)
+        console_campaigns.create(payload(), self.store, {**ENV, "OPENCLAW_STATE_DIR": self.runtime.name}, verify=lambda *_: None, reconcile=lambda *_: None)
         self.assertEqual(self.lists, ["lines", "campaigns"])
         self.assertEqual([key for collection, key in self.reads if collection == "groups"], [JID_A, JID_B])
         self.assertEqual(len(self.store.commits), 1)

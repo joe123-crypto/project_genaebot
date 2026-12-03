@@ -19,6 +19,7 @@ it only as a module the test files import.
 """
 
 import copy
+import tempfile
 import datetime
 import io
 import os
@@ -271,7 +272,14 @@ def config_for(groups, *, promo="alpha", enabled=True, caps_enabled=False,
 def resolver_for(groups, **kw):
     """A ``resolve_config`` callable answering from :func:`config_for`."""
     config = config_for(groups, **kw)
-    return lambda *args, **kwargs: config
+    from roster_test_support import memberships
+    runtime = tempfile.TemporaryDirectory(prefix="engine-roster-")
+    memberships(runtime.name, config["membership"])
+    config["rosterEnv"] = {"OPENCLAW_STATE_DIR": runtime.name}
+    def resolve(*args, **kwargs):
+        _ = runtime  # Own the inventory until the resolved source is no longer used.
+        return config
+    return resolve
 
 
 class Harness(unittest.TestCase):

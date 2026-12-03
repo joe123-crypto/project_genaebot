@@ -212,7 +212,11 @@ class Store:
     Read and commit use a single snapshot. The native transaction prevents lost
     group edits and duplicate campaign/operation creates across API instances.
     """
-    def __init__(self, env=None):
+    def __init__(self, env=None, *, opener=None, signer=None, now=None, sleep=None):
+        self.opener = opener or urllib.request.urlopen
+        self.signer = signer or config.node_signer
+        self.now = now or time.time
+        self.sleep = sleep or time.sleep
         self.env = os.environ if env is None else env
         creds = config.credentials(self.env)
         need(creds is not None, "Firestore write credentials are unavailable")
@@ -221,7 +225,7 @@ class Store:
         self.url = config.API_ROOT + "/" + self.base
         self.database_url = config.API_ROOT + "/" + config.database_documents(self.project)
         self.token = config.access_token(creds, config.token_cache_path(config.state_dir(self.env)),
-                                         opener=urllib.request.urlopen, signer=config.node_signer, now=time.time, sleep=time.sleep)
+                                         opener=self.opener, signer=self.signer, now=self.now, sleep=self.sleep)
         self.transaction = None
 
     def request(self, suffix, body=None, missing=False):
@@ -231,7 +235,7 @@ class Store:
         return config._request(url, data=None if body is None else json.dumps(body).encode(),
                                method="GET" if body is None else "POST", missing_ok=missing,
                                headers=dict(config._auth(self.token), **{"Content-Type": "application/json"}),
-                               opener=urllib.request.urlopen, sleep=time.sleep)
+                               opener=self.opener, sleep=self.sleep)
 
     def begin(self):
         self.transaction = self.request(":beginTransaction", {})["transaction"]
@@ -336,11 +340,15 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
                     "rank": writer.next_rank(writer._decoded(raw, "campaigns"))}
         raw["campaigns"].append((slug, config.encode_fields(campaign)))
         group_docs = dict(writer._decoded(raw, "groups"))
+        import group_roster
+        saved_membership, _, _ = config.assemble(raw)
+        roster, _ = group_roster.resolve(saved_membership, env)
         docs = [("campaigns", slug, campaign, False)]
         for selection in data["groups"]:
             jid = selection["jid"]
-            group = copy.deepcopy(group_docs.get(jid))
-            need(group is not None and promo_membership.is_active(group), "%s is no longer an active configured group" % jid)
+            effective = roster["groups"].get(jid)
+            need(effective is not None and promo_membership.is_active(effective), "%s is no longer an active discovered group" % jid)
+            group = copy.deepcopy(group_docs.get(jid) or {})
             group["promos"] = list(dict.fromkeys(list(group.get("promos") or []) + [slug]))
             if selection.get("paused"):
                 group["paused_promos"] = list(dict.fromkeys(list(group.get("paused_promos") or []) + [slug]))
@@ -351,7 +359,9 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
             if set(restriction) != set(range(7)):
                 group.setdefault("weekly", {})[slug] = [DAYS[day] for day in sorted(restriction)]
             raw["groups"] = [(key, fields) for key, fields in raw["groups"] if key != jid] + [(jid, config.encode_fields(group))]
-            docs.append(("groups", jid, group, True))
+            docs.append(("groups", jid, group, jid in group_docs))
+            group_audit_id, group_audit = writer.audit_document(data.get("actor"), "groups", jid, group_docs.get(jid), group)
+            docs.append(("audit", group_audit_id, group_audit, False))
         membership, _, undecodable = config.assemble(raw)
         _, report = config.quarantine(membership, undecodable)
         need(not any(selection["jid"] in report.get("quarantined", {}) for selection in data["groups"]), "a group assignment failed the bot validator")
@@ -359,6 +369,8 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
         audit["assignments"] = data["groups"]
         docs.extend(("assets", "%s-%d" % (slug, index + 1), image_entry(slug, image, index), False) for index, image in enumerate(data["images"]))
         docs.extend([("audit", audit_id, audit, False), ("campaign_creations", data["requestId"], {"slug": slug, "digest": digest}, False)])
+        latest, _ = group_roster.resolve(saved_membership, env)
+        need(all(selection["jid"] in latest["groups"] for selection in data["groups"]), "a selected group is no longer discovered")
         store.commit(docs)
     finally:
         store.rollback()

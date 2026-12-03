@@ -206,9 +206,9 @@ class SendSpacingTests(unittest.TestCase):
 
     def test_weekly_group_off_its_day_is_not_slept_for(self):
         not_today = (date.today().weekday() + 1) % 7
-        self._run(["1@g.us", "2@g.us"], weekly={"w@g.us": [not_today]})
+        self._run(["1@g.us", "2@g.us"], weekly={"3@g.us": [not_today]})
         self.assertEqual(self.kinds(), ["send", "sleep", "send"])
-        self.assertNotIn(("send", "w@g.us"), self.events)
+        self.assertNotIn(("send", "3@g.us"), self.events)
 
     # ------------------------------------------------------- idempotency ----
     def test_state_is_committed_before_each_gap(self):

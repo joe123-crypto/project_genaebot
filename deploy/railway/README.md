@@ -1667,3 +1667,28 @@ A replacement writes v2 and archives the prior publication under
 recovery. Roll back the console first, then the bot; restore a v1 archive only
 when intentionally reverting to the old knowledge model. No new environment
 variables, database collections or customer ownership links are required.
+
+
+## Discovery-based roster rollout
+
+Deploy the discovery collector, `workspace/lib/group_roster.py`, account-control
+bridge, config resolver, live/read APIs, atomic settings writer, campaign creator
+and broadcaster together through the validated release pipeline. Then deploy the
+paired console. The live API advertises `groupRoster: 1` with a separate `roster`
+revision and validity deadline; unchanged polls renew that deadline. The console
+refuses older bots. Existing Firestore group documents remain dormant settings;
+no migration or automatic writes are required.
+
+Preserve `runtime/whatsapp-groups/` and `runtime/whatsapp-roster-control/` on the
+volume. Inventories are authoritative only with a successful scan for the current
+identity and session. Local heartbeats run every 30 seconds and expire after 90;
+connected scans expire after two hours. Explicit pauses retain configuration-only
+membership for the same linked identity. Reconnects scan before restoring rows.
+Shared memberships select exactly one healthy sender. Verify a never-saved group,
+first assignment, pause/start, unlink/relink, shared-line failover, and disconnect
+during send spacing. Confirm connection/discovery cycles produce no Firestore
+writes. Roll back the console before rolling back the bot.
+
+`actions.removeDiscovery` is now false and the HTTP dismissal route returns 410.
+Use **Reset settings** to clear assignments while retaining a discovered row, or
+explicitly leave the WhatsApp group through its selected member line.
