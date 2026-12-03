@@ -144,8 +144,8 @@ class Retirement(unittest.TestCase):
             with deletion.submission("test", JID_A, self.env) as active: self.assertFalse(active)
             self.assertEqual(read.call_count, 1)
             # Even after explicit ID reuse, a run's stale group snapshot cannot send.
-            for current_group, expected in [(None, False), ({"account": "default"}, False), ({"account": "test"}, True)]:
-                read.side_effect = [{"fields": config.encode_fields({"number": "+263123456789"})}, None if current_group is None else {"fields": config.encode_fields(current_group)}]
+            for current_group, expected in [(None, False), ({"account": "default"}, True), ({"account": "test"}, True)]:
+                read.side_effect = [{"fields": config.encode_fields({"number": "+263123456789"})}, [], None if current_group is None else {"fields": config.encode_fields(current_group)}]
                 with deletion.submission("test", JID_A, self.env) as active: self.assertEqual(active, expected)
             read.side_effect = config.ConfigUnavailable("outage")
             with self.assertRaises(config.ConfigUnavailable):
@@ -157,6 +157,38 @@ class Retirement(unittest.TestCase):
             factory.assert_called_once_with(self.env)
             with self.assertRaises(writer.WriteRefused):
                 deletion.control({"action": "delete", "accountId": "test", "actor": "operator"}, self.gateway, self.env)
+
+    def test_discovery_selected_line_is_retired_without_shared_group_failover(self):
+        from roster_test_support import inventory
+        import group_roster
+        self.put("groups", JID_A, {"promos": ["cv"], "status": "active", "note": "no line preference"})
+        inventory(self.tmp.name, [JID_A], "test")
+        inventory(self.tmp.name, [JID_A], "secondary")
+        # Sorted candidate names choose secondary; make test the explicit preference
+        # in discovery by keeping secondary paused until acceptance is recorded.
+        inventory(self.tmp.name, [JID_A], "secondary", connected=False)
+        self.failure = "delete-unlink"
+        with self.assertRaises(writer.WriteRefused): self.delete()
+        inventory(self.tmp.name, [JID_A], "secondary")
+        raw = {name: self.store.list(name) for name in config.COLLECTIONS}
+        membership = config.assemble(raw)[0]
+        projected, _ = group_roster.resolve(membership, self.env)
+        self.assertNotIn(JID_A, projected["groups"])
+        self.assertIn(JID_A, self.store.get("lines", "test")["retiredGroups"])
+        with self.assertRaises(writer.WriteRefused): writer.prepare(raw, "groups", JID_A, {"promos": ["cv"]})
+        self.failure = None
+        self.assertEqual(self.delete()["removedGroups"], 1)
+        raw = {name: self.store.list(name) for name in config.COLLECTIONS}
+        projected, _ = group_roster.resolve(config.assemble(raw)[0], self.env)
+        self.assertEqual(projected["groups"][JID_A]["account"], "secondary")
+        self.assertEqual(projected["groups"][JID_A]["promos"], [])
+
+    def test_fresh_group_barrier_blocks_an_old_runs_shared_line_failover(self):
+        with patch.object(config, "credentials", return_value={"project_id": "test"}), patch.object(config, "access_token", return_value="fixture"), patch.object(config, "_request") as read:
+            read.side_effect = [{"fields": config.encode_fields({"number": "+123"})}, [{"document": {"name": "retired-line"}}]]
+            with deletion.submission("secondary", JID_A, self.env) as active:
+                self.assertFalse(active)
+            self.assertEqual(read.call_count, 2)
 
     def test_capability_is_off_by_default(self):
         self.assertFalse(deletion.capability({})["delete"])

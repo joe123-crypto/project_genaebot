@@ -1692,3 +1692,17 @@ writes. Roll back the console before rolling back the bot.
 `actions.removeDiscovery` is now false and the HTTP dismissal route returns 410.
 Use **Reset settings** to clear assignments while retaining a discovered row, or
 explicitly leave the WhatsApp group through its selected member line.
+
+### Permanent line deletion
+
+Enable `GENAIE_LINE_DELETION=1` on the bot service when deploying the line deletion
+update. Keep the existing runtime read key and console-only configuration write
+key; the flag must reach both the API and campaign runners. The API advertises
+`writes.lineDeletion.delete`, stops/logs out the selected account, removes its
+configured group assignments and contact reference with audits, then removes the
+gateway account. A durable receipt allows manual retries after an uncertain
+outcome. Retired lines and their pending groups are excluded from discovery;
+shared-group failover cannot retain the deleted line's campaign assignments.
+Historical sends/clicks, campaign definitions and the actual WhatsApp groups stay.
+Deploy this support before the console button. Keep the flag enabled while
+retirement markers exist so old campaign runs continue to check the live barriers.

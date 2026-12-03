@@ -34,8 +34,13 @@ def deleted_ids(raw):
     return {key for key, fields in raw.get("lines", []) if config.decode_fields(fields).get("deleted") is True}
 
 
-def check_group(raw, group):
-    if promo_membership.account_of(group) in deleted_ids(raw):
+def retired_groups(raw):
+    return {jid for _, fields in raw.get("lines", [])
+            for jid in config.decode_fields(fields).get("retiredGroups", [])}
+
+
+def check_group(raw, group, jid=None):
+    if jid in retired_groups(raw) or (group or {}).get("account") in deleted_ids(raw):
         raise writer.WriteRefused("This WhatsApp line is being deleted or has been deleted. Choose another line.", status=409)
 
 
@@ -76,9 +81,19 @@ def submission(account, jid=None, env=None):
                               headers=config._auth(token), opener=urllib.request.urlopen, sleep=time.sleep, missing_ok=True)
         active = not row or config.decode_fields(row.get("fields", {})).get("deleted") is not True
         if active and jid is not None:
+            # A run may have selected a different shared line after discovery
+            # failover. The group's retirement barrier still applies to it.
+            query = {"structuredQuery": {"from": [{"collectionId": "lines"}], "where": {
+                "fieldFilter": {"field": {"fieldPath": "retiredGroups"}, "op": "ARRAY_CONTAINS", "value": config.encode_value(jid)}}}}
+            barriers = config._request(config.API_ROOT + "/" + config.documents_root(creds["project_id"], env) + ":runQuery",
+                data=__import__("json").dumps(query).encode(), method="POST", headers=dict(config._auth(token), **{"Content-Type": "application/json"}),
+                opener=urllib.request.urlopen, sleep=time.sleep)
+            if any("document" in row for row in barriers):
+                yield False
+                return
             group_row = config._request(config.documents_url(creds["project_id"], "groups", jid, env),
                                         headers=config._auth(token), opener=urllib.request.urlopen, sleep=time.sleep, missing_ok=True)
-            active = bool(group_row) and promo_membership.account_of(config.decode_fields(group_row.get("fields", {}))) == account
+            active = bool(group_row)
         yield active
 
 
@@ -121,10 +136,20 @@ def delete(account, actor, store, gateway, env=None):
                         raise writer.WriteRefused("This line does not exist.", status=404)
                     audit_id, audit = writer.audit_document(actor, "lines", account, before, None, reason="Delete WhatsApp line")
                     audit["change"] = "deleted"
-                    operation = {"stage": "accepted", "actor": actor, "removedGroups": 0, "contactCleared": False, "audit": audit_id}
+                    raw = {name: store.list(name) for name in ("settings", "lines", "campaigns", "groups")}
+                    membership = config.assemble(raw)[0]
+                    projected, _ = __import__("group_roster").resolve(membership, env)
+                    saved = {jid: config.decode_fields(fields) for jid, fields in raw["groups"]}
+                    targets = {jid: promo_membership.account_of(group) for jid, group in saved.items()
+                               if promo_membership.account_of(group) == account}
+                    for jid, group in projected["groups"].items():
+                        if group.get("account") == account:
+                            targets[jid] = promo_membership.account_of(saved.get(jid))
+                    operation = {"stage": "accepted", "actor": actor, "removedGroups": 0, "contactCleared": False, "audit": audit_id,
+                                 "groups": targets}
                     # Shared with every writer's transactional line read. This
                     # marker also filters groups/contact while cleanup is pending.
-                    commit(store, [("lines", account, {"deleted": True}, before is not None),
+                    commit(store, [("lines", account, {"deleted": True, "retiredGroups": sorted(targets)}, before is not None),
                                    ("line_deletions", account, operation, False), ("audit", audit_id, audit, False)], env=env)
             finally:
                 store.rollback()
@@ -138,7 +163,8 @@ def delete(account, actor, store, gateway, env=None):
             # Each group and its before-image are removed together. No batch limit,
             # no lost concurrent edits; a failed commit does not advance the count.
             for jid, fields in store.list("groups"):
-                if promo_membership.account_of(config.decode_fields(fields)) != account:
+                previous = operation.get("groups", {}).get(jid)
+                if previous is None and promo_membership.account_of(config.decode_fields(fields)) != account:
                     continue
                 if time.monotonic() >= deadline:
                     raise writer.WriteRefused("Deletion is in progress. The line is blocked from sending. Retry Delete line to finish cleanup.", status=503)
@@ -146,7 +172,8 @@ def delete(account, actor, store, gateway, env=None):
                 try:
                     current = store.get("groups", jid)
                     operation = store.get("line_deletions", account)
-                    if current is None or promo_membership.account_of(current) != account:
+                    current_account = promo_membership.account_of(current)
+                    if current is None or current_account not in {account, previous}:
                         continue
                     audit_id, audit = writer.audit_document(operation["actor"], "groups", jid, current, None, reason="Deleted WhatsApp line " + account)
                     operation["removedGroups"] += 1
@@ -171,7 +198,7 @@ def delete(account, actor, store, gateway, env=None):
         # acknowledgement confirms the authored config is absent and applied.
         gateway({"action": "forget", "accountId": account})
         operation["stage"] = "complete"
-        commit(store, [("line_deletions", account, operation, True)], env=env)
+        commit(store, [("line_deletions", account, operation, True), ("lines", account, {"deleted": True}, True)], env=env)
         return result(account, operation)
 
 

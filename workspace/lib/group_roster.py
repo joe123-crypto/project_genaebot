@@ -31,6 +31,7 @@ def resolve(membership, env=None, now=None):
     account_ids.update(p.stem for p in directory.glob('*.json'))
     if env.get('GENAIE_GROUP_DISCOVERY') == '0':
         account_ids = set()
+    account_ids.difference_update(membership.get('_retiredLines') or [])
     for account in sorted(account_ids):
         if not group_discovery.ACCOUNT.fullmatch(account) or account in {'__proto__', 'constructor', 'prototype'}:
             continue
@@ -71,7 +72,10 @@ def resolve(membership, env=None, now=None):
             continue  # Missing, corrupt, expired and obsolete inventories fail closed.
     groups = {}
     settings = membership.get('groups') or {}
+    retiring = set(membership.get('_retiringGroups') or [])
     for jid, observation in sorted(found.items()):
+        if jid in retiring:
+            continue
         saved = settings.get(jid) or {}
         preferred = saved.get('account') or 'default'
         candidates = observation['posting']

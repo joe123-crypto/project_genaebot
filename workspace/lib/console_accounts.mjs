@@ -302,6 +302,7 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
           // A Firestore-only line need not be invented in gateway config to delete it.
           if (!exists && identity.linked === false) return { unlinked: true };
           requireAccount(snap.config, accountId);
+          await publishRoster(accountId, 'unlinked', await readIdentity(snap.config, accountId));
           await setEnabled(accountId, false);
           const stopped = await gateway.request('channels.stop', params(accountId));
           if (!stopped.stopped) throw new ControlError(502, 'Stopping the line could not be confirmed. Retry Delete line to continue.');

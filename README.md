@@ -2306,7 +2306,11 @@ to resume after an uncertain acknowledgement or process restart. Pending rows
 stay visible in live account status with `deletionPending: true`; other mutations
 are refused. Large cleanups checkpoint and ask for another Delete request.
 Active pairing and shared login directories refuse deletion before acceptance.
-An explicit Add can reuse an ID only after cleanup is complete.
+Deletion snapshots the groups routed through the line by discovery as well as
+saved line preferences. Their pending barrier prevents shared-line failover from
+keeping old campaign assignments. After cleanup, another line may discover the
+WhatsApp group again, with no campaign assignments. An explicit Add can reuse a
+line ID only after cleanup is complete.
 
 Set the flag on the whole bot service, including campaign runners: live line and
 group checks prevent a previously started campaign from sending through a deleted

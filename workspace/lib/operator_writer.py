@@ -347,7 +347,7 @@ def prepare(raw, collection, doc_id, patch):
         current[operator_config.RANK] = next_rank(_decoded(raw, collection))
     fields = apply_fields(collection, current, patch)
     if collection == "groups":
-        line_deletion.check_group(raw, fields)
+        line_deletion.check_group(raw, fields, doc_id)
     problems = reinterpreted(collection, patch, fields)
     if problems:
         raise WriteRefused("this change would be read differently from how it was "

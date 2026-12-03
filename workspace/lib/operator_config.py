@@ -582,6 +582,11 @@ def assemble(raw):
     defaults["accounts"] = dict((line_id, _without(data, RANK))
                                 for line_id, data in decoded["lines"])
     retired_lines = {key for key, data in decoded["lines"] if data.get("deleted") is True}
+    retiring_groups = {jid for _, data in decoded["lines"] for jid in data.get("retiredGroups", [])}
+    if retired_lines:
+        membership["_retiredLines"] = sorted(retired_lines)
+    if retiring_groups:
+        membership["_retiringGroups"] = sorted(retiring_groups)
     defaults["accounts"] = {key: value for key, value in defaults["accounts"].items() if key not in retired_lines}
     if defaults.get("contact_account") in retired_lines:
         defaults["contact_account"] = None
@@ -592,7 +597,7 @@ def assemble(raw):
                                 for jid, data in decoded["groups"])
     import promo_membership
     membership["groups"] = {jid: group for jid, group in membership["groups"].items()
-                            if promo_membership.account_of(group) not in retired_lines}
+                            if group.get("account") not in retired_lines and jid not in retiring_groups}
     enabled = dict((slug, data.get("enabled", True)) for slug, data in decoded["campaigns"])
     # Retain negative switches while removing definitions and stale references.
     import campaign_deletion
