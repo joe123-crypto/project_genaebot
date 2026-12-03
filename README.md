@@ -14,7 +14,7 @@ environment `production`, EU West). `.github/workflows/deploy-main.yml` validate
 PRs and `main`, builds the pinned production runtime for integration tests, and
 releases `main` only after all three checks pass. The release job uploads an
 archive of the exact tested commit, verifies startup provenance, the connected
-main WhatsApp account and the enabled jobs, and restores the previous image on
+required WhatsApp accounts and the enabled jobs, and restores the previous image on
 failure. The advertising account is optional for release readiness: an offline
 ad line is reported as degraded without blocking a healthy main-line deployment.
 
@@ -208,13 +208,22 @@ After the [one-time cutover](deploy/railway/README.md#one-time-wiring), the
 serialized `Deploy verified production commit` job is the production gate even
 when branch protection is unavailable. Superseded commits are skipped. The job
 archives the tested SHA, records the new deployment ID and image digest, and
-checks the baked source marker, selected runtime flags, the main WhatsApp
+checks the baked source marker, selected runtime flags, the required WhatsApp
 connection, and the required campaign jobs, including every live
 `console-entry-<slug>-<id>` run. Confirmed paused or deleted entries require no
 enabled job; a campaign with no runs requires none. A failed release restores the exact
 previous image and owned runtime settings, then checks its startup. Verification
 allows time for the entrypoint's 330-second stale-lease handoff before the gateway
 can begin connecting its accounts.
+
+Release readiness requires `default` unless the service-scoped
+`GENAIE_RELEASE_REQUIRED_ACCOUNTS` explicitly pins a different connected posting
+line (or comma-separated lines). Use that override when `default` is deliberately
+paused; it changes no account switch. The startup reporter and release helper
+require every pinned line to be enabled and connected, and exact-image rollback
+verifies those same lines. Empty or invalid overrides fail before deploying.
+Set it with deployments skipped, then release verified source through this
+pipeline. Other disconnected lines remain visible as degraded readiness.
 
 A release that passes reaches every workspace's bot too: the deploy workflow's
 `promote-workspace-bots` job hands the published image of that commit to the
