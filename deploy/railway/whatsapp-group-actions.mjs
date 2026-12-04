@@ -11,7 +11,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { inventoryPath, pruneGroupFromInventory } from './whatsapp-group-discovery.mjs';
 
 export const POLL_INTERVAL_MS = 1_000;
@@ -24,6 +24,18 @@ const GROUP = /^\d+(?:-\d+)?@g\.us$/;
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 // A reconnect may replace the monitor before an old request finishes.
 const owners = new Map();
+// Shared across monitor generations: an unknown provider outcome must not open
+// the door to a second join while the first socket call is still settling.
+const joins = new Map();
+const CODE = /^[A-Za-z0-9_-]{16,64}$/;
+
+function classifyJoinError(error, submitted) {
+  const status = error?.output?.statusCode ?? error?.data?.statusCode ?? error?.status;
+  if (submitted && status === 202) return { state: 'submitted', jid: null };
+  if (status === 400 || status === 404 || status === 410) return { error: 'invalid_invite' };
+  if (status === 403 || status === 409) return { error: 'join_refused' };
+  return submitted ? { state: 'unconfirmed', jid: null } : { error: 'join_failed' };
+}
 
 /** Where an account's request queue lives. The console API writes here. */
 export function actionsDirectory(root, accountId) {
@@ -67,6 +79,7 @@ export function createWhatsAppGroupActions({ accountId,
   environment = process.env, now = () => new Date(), warn = console.warn,
   intervalMs = POLL_INTERVAL_MS, timeoutMs = LEAVE_TIMEOUT_MS, resultTtlMs = RESULT_TTL_MS,
   setIntervalFn = setInterval, clearIntervalFn = clearInterval,
+  canJoin = () => false,
 } = {}) {
   const enabled = environment.GENAIE_GROUP_ACTIONS !== '0' && ACCOUNT.test(accountId ?? '') &&
     !['__proto__', 'constructor', 'prototype'].includes(accountId);
@@ -105,6 +118,63 @@ export function createWhatsAppGroupActions({ accountId,
     }
   }
 
+  function active(sock, current) {
+    try { return current() && canJoin() === true && sock.ws?.isOpen === true; }
+    catch { return false; }
+  }
+
+  async function join(sock, request, current) {
+    const code = request.code;
+    if (typeof code !== 'string' || !CODE.test(code) ||
+        request.inviteHash !== createHash('sha256').update(code).digest('hex') ||
+        !Number.isFinite(request.expiresAt) || request.expiresAt > now().getTime() + 20_000) return { error: 'invalid_request' };
+    if (request.expiresAt <= now().getTime()) return { error: 'expired' };
+    if (!active(sock, current)) return { error: 'line_unavailable' };
+    if (typeof sock.groupGetInviteInfo !== 'function' || typeof sock.groupAcceptInvite !== 'function') return { error: 'unsupported' };
+    const key = `${directory}/${request.inviteHash}`;
+    const previous = joins.get(key);
+    if (previous && (!previous.finishedAt || now().getTime() - previous.finishedAt < resultTtlMs)) return previous.promise;
+    const attempt = { promise: null, finishedAt: null };
+    attempt.promise = (async () => {
+      let submitted = false;
+      try {
+        const info = await sock.groupGetInviteInfo(code);
+        if (!GROUP.test(info?.id ?? '')) return { error: 'invalid_invite' };
+        if (!active(sock, current)) return { error: 'line_unavailable' };
+        if (request.expiresAt <= now().getTime()) return { error: 'expired' };
+        const normalize = jid => typeof jid === 'string' ? jid.replace(/:\d+@/, '@') : null;
+        const identities = new Set([normalize(sock.user?.id), normalize(sock.user?.lid)].filter(Boolean));
+        if (info.participants?.some(person => [person.id, person.lid, person.phoneNumber].some(jid => identities.has(normalize(jid))))) {
+          return { state: 'already_member', jid: info.id };
+        }
+        submitted = true;
+        const jid = await sock.groupAcceptInvite(code);
+        // Even a returned JID can represent an approval request. Discovery, not
+        // this result, establishes when membership becomes visible.
+        return { state: GROUP.test(jid ?? '') ? 'submitted' : 'unconfirmed', jid: GROUP.test(jid ?? '') ? jid : null };
+      } catch (error) { return classifyJoinError(error, submitted); }
+    })().then(outcome => {
+      if (outcome.error && joins.get(key) === attempt) joins.delete(key);
+      return outcome;
+    }).finally(() => { attempt.finishedAt = now().getTime(); });
+    joins.set(key, attempt);
+    return attempt.promise;
+  }
+
+  async function handleJoin(sock, request, filename, current) {
+    let deadline;
+    const outcome = await Promise.race([
+      join(sock, request, current),
+      new Promise(resolve => { deadline = setTimeout(() => resolve({ state: 'unconfirmed', jid: null }), timeoutMs); }),
+    ]).finally(() => clearTimeout(deadline));
+    await atomicWrite(path.join(results, `${request.id}.json`), {
+      id: request.id, account: accountId, inviteHash: typeof request.inviteHash === 'string' ? request.inviteHash : null,
+      state: outcome.state ?? null, jid: outcome.jid ?? null, error: outcome.error ?? null,
+      finishedAt: now().toISOString(),
+    });
+    await fs.rm(filename, { force: true });
+  }
+
   /** One request: leave, prune, answer. A request that cannot be understood
    *  still gets an answer, so the bridge never waits out its whole budget on a
    *  file it was never going to be told about. */
@@ -122,6 +192,17 @@ export function createWhatsAppGroupActions({ accountId,
     // it cannot be retried forever.
     if (!id) {
       await fs.rm(filename, { force: true });
+      return;
+    }
+
+    if (request?.operation === 'join') {
+      // A completed receipt is retained for retries; never run that ID again.
+      try {
+        await fs.access(path.join(results, `${id}.json`));
+        await fs.rm(filename, { force: true });
+        return;
+      } catch { /* No receipt yet. */ }
+      await handleJoin(sock, request, filename, current);
       return;
     }
 
@@ -144,6 +225,9 @@ export function createWhatsAppGroupActions({ accountId,
 
   async function sweep() {
     const cutoff = now().getTime() - resultTtlMs;
+    for (const [key, attempt] of joins) {
+      if (attempt.finishedAt && attempt.finishedAt < cutoff) joins.delete(key);
+    }
     let entries;
     try { entries = await fs.readdir(results); } catch { return; }
     for (const entry of entries) {
