@@ -28,6 +28,10 @@ test('the pinned adapter still hands out a socket that can leave a group', { ski
     const declaration = fs.readFileSync(path.join(types, 'lib/Socket/groups.d.ts'), 'utf8');
     assert.match(declaration, /groupLeave:\s*\(id: string\) => Promise<void>/,
       `baileys ${baileys} changed the groupLeave contract`);
+    assert.match(declaration, /groupGetInviteInfo:\s*\(code: string\)/,
+      `baileys ${baileys} changed invite lookup`);
+    assert.match(declaration, /groupAcceptInvite:\s*\(code: string\)/,
+      `baileys ${baileys} changed invite acceptance`);
   }
 });
 

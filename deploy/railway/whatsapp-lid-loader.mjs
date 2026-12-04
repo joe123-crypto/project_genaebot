@@ -64,7 +64,7 @@ export function patchWhatsAppGroupActions(source) {
   if (source.includes(marker)) return source;
   const changes = [
     ['\tconst controller = new WhatsAppConnectionController({',
-      '\tconst genaieGroupActions = genaieCreateWhatsAppGroupActions({ accountId: account.accountId });\n', false],
+      '\tconst genaieGroupActions = genaieCreateWhatsAppGroupActions({ accountId: account.accountId, canJoin: () => { const channel = loadCurrentMonitorConfig()?.channels?.whatsapp; const accounts = channel?.accounts ?? {}; const configured = Object.hasOwn(accounts, account.accountId) || account.accountId === "default" && (Object.keys(accounts).length === 0 || Boolean(channel?.authDir)); return Boolean(channel) && configured && channel.enabled !== false && accounts[account.accountId]?.enabled !== false; } });\n', false],
     ['\t\t\tstatusController.noteConnected();',
       '\n\t\t\tgenaieGroupActions.start(controller.getCurrentSock());', true],
     ['\t\t\tconst reason = await controller.waitForClose().finally(() => {',

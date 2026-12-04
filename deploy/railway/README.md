@@ -1718,3 +1718,25 @@ must exactly match that snapshot. Runtime flags, source provenance, campaign job
 and exact rollback image checks remain required. A rollback to an older image
 that cannot report paused readiness may restore the image but remain unverified;
 the release reports that failure rather than treating an unhealthy report as success.
+
+### Group invitation joins
+
+Deploy the `console-group-join` bridge, API route and updated live-socket worker
+before enabling the console's Join group control. `actions.joinGroup` advertises
+support; the existing `GENAIE_GROUP_ACTIONS=0` switch disables it. No new secrets,
+Firestore write key or environment variables are needed. The API checks fresh
+line status, and the worker rechecks enabled configuration and its current socket.
+
+Keep `runtime/whatsapp-group-actions/` on the volume. Unstarted join requests
+expire after 20 seconds; receipts and request-ID locks prevent replay. The audit
+at `logs/group-joins.jsonl` records the actor, line and outcome without invite
+codes. Membership requests never write group rows or campaign assignments.
+Admin approval and normal discovery determine when a group appears. Rollback to
+an older bot removes the capability and disables the console control.
+
+Validate with `deploy/test_console_group_join.py`, the existing group-action/API
+and read-bridge Python suites, and the Node group-join, group-action and discovery
+suites. Installed-runtime CI now downloads the Baileys version declared by the
+pinned WhatsApp adapter and checks its invite APIs alongside monitor injection;
+the runtime compatibility run remains offline. Use an authorized test group for
+any live smoke test, and verify pending approval does not create a roster row.

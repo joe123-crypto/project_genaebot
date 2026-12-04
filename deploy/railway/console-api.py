@@ -696,8 +696,52 @@ class Handler(BaseHTTPRequestHandler):
         self.server.console["bridge"].invalidate(config=False)
         self.send_any(status, body, with_body)
 
+    def group_join_request(self, query):
+        if query:
+            self.send_any(400, b'{"error":"Group join takes no query parameters."}', True)
+            return
+        if (os.environ.get(GROUP_ACTIONS_VAR) or "").strip() == "0":
+            self.send_any(503, b'{"error":"Group actions are switched off on this gateway."}', True)
+            return
+        try:
+            size = int(self.headers.get("Content-Length") or "0")
+            if self.headers.get("Transfer-Encoding") or not 0 < size <= 2048:
+                raise ValueError()
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip() != "application/json":
+                raise ValueError()
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict) or set(payload) != {"account", "inviteLink", "requestId", "actor"}:
+                raise ValueError()
+            if not all(isinstance(value, str) for value in payload.values()):
+                raise ValueError()
+        except (ValueError, TypeError, UnicodeError):
+            self.send_any(400, b'{"error":"Invalid group join request."}', True)
+            return
+        # A fresh gateway read, not the display roster or the read cache.
+        status, body = self.server.console["accounts"].run({"action": "list"})
+        if status != 200:
+            self.send_any(status, body, True)
+            return
+        try:
+            line = next((line for line in json.loads(body)["accounts"] if line.get("id") == payload["account"]), None)
+            active = line and all(line.get(key) is True for key in ("enabled", "linked", "running", "connected"))
+        except (ValueError, KeyError, TypeError):
+            active = False
+        if not active:
+            self.send_any(409, b'{"error":"This line is no longer active and connected."}', True)
+            return
+        status, body = self.server.console["joins"].run(payload)
+        self.send_any(status, body, True)
+
     def do_POST(self):
         split = urlsplit(self.path)
+        if split.path == PREFIX + "groups/join":
+            if not authorized(self.headers.get("Authorization"), self.server.console["token"]):
+                self.send_any(401, b'{"error":"unauthorized"}', True)
+                return
+            # Membership requests do not write configuration or fence the index.
+            self.group_join_request(split.query)
+            return
         if split.path.startswith(PREFIX + "groups/") and split.path.endswith("/remove-discovery"):
             if not authorized(self.headers.get("Authorization"), self.server.console["token"]):
                 self.send_any(401, b'{"error":"unauthorized"}', True)
@@ -990,6 +1034,8 @@ def build_server(bind, port, token, bridge_path, write_path=None,
     server.console = {"live": None, "liveLock": threading.Lock(), "token": token,
                       "gateToken": gate_token or "", "bridge": Bridge(bridge_path, **kwargs),
                       "accounts": AccountControls(),
+                      "joins": WriteBridge(_volume_bin("console-group-join"),
+                                           label=lambda request: "group join/%s" % request.get("account")),
                       "campaignClicks": campaign_clicks.ClickStore(),
                       "writes": WriteBridge(write_path or default_write_bridge()),
                       "schedules": WriteBridge(_volume_bin("console-schedule"), timeout=30),

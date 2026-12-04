@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Request group membership on one existing socket; never write group records."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from urllib.parse import urlsplit
+
+ACCOUNT = re.compile(r"(?!__proto__$|constructor$|prototype$)[a-z0-9][a-z0-9_-]{0,63}\Z")
+ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
+ERRORS = {
+    "invalid_request": (400, "Invalid group join request."),
+    "invalid_invite": (400, "This group invitation is invalid or has been revoked."),
+    "join_refused": (409, "WhatsApp refused this invitation. The group may be full or joining may be restricted."),
+    "line_unavailable": (409, "This line is no longer active and connected."),
+    "expired": (409, "The queued join request expired before it started. Nothing was submitted."),
+    "unsupported": (503, "Deploy the companion bot update to join WhatsApp groups."),
+    "join_failed": (503, "WhatsApp could not process this invitation. Check the line and invitation before trying again."),
+}
+
+
+class Refused(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def parse_request(raw):
+    try:
+        request = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise Refused("Invalid group join request.")
+    if not isinstance(request, dict) or set(request) != {"account", "inviteLink", "requestId", "actor"}:
+        raise Refused("Invalid group join request.")
+    if not isinstance(request["account"], str) or not ACCOUNT.fullmatch(request["account"]):
+        raise Refused("Select a valid WhatsApp line.")
+    if not isinstance(request["requestId"], str) or not ID.fullmatch(request["requestId"]):
+        raise Refused("Invalid join request ID.")
+    if not isinstance(request["actor"], str) or not 0 < len(request["actor"]) <= 256:
+        raise Refused("Invalid join request actor.")
+    link = request["inviteLink"]
+    try:
+        if not isinstance(link, str) or len(link) > 1024 or re.search(r"[\x00-\x20\x7f\\]", link.strip()):
+            raise ValueError()
+        url = urlsplit(link.strip())
+        match = re.fullmatch(r"/([A-Za-z0-9_-]{16,64})/?", url.path)
+        if url.scheme != "https" or url.hostname != "chat.whatsapp.com" or url.port is not None or url.username is not None or url.password is not None or url.fragment or not match:
+            raise ValueError()
+    except ValueError:
+        raise Refused("Enter a https://chat.whatsapp.com/ group invite link.")
+    return {**request, "code": match[1]}
+
+
+def atomic_write(filename, value):
+    temporary = filename.with_suffix(".tmp")
+    descriptor = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump(value, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, filename)
+
+
+def request_join(request, root=None, wait=22, poll=0.1, clock=time.monotonic, sleep=time.sleep):
+    root = Path(root or os.environ.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw")
+    account, identifier = request["account"], request["requestId"]
+    directory = root / "runtime/whatsapp-group-actions" / account
+    for child in ("requests", "results", "locks"):
+        (directory / child).mkdir(parents=True, exist_ok=True, mode=0o700)
+    digest = hashlib.sha256(request["code"].encode()).hexdigest()
+    target = directory / "requests" / (identifier + ".json")
+    answer = directory / "results" / (identifier + ".json")
+    lock = directory / "locks" / (identifier + ".lock")
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
+        # A duplicate must not wait behind an entire second provider attempt.
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"account": account, "requestId": identifier, "state": "unconfirmed", "jid": None}
+        previous = handle.read()
+        if previous and previous != digest:
+            raise Refused("This request ID was already used for a different invitation.", 409)
+        if not previous:
+            handle.write(digest)
+            handle.flush()
+        elif not answer.exists() and not target.exists():
+            # The receipt may have aged out or a process stopped before enqueue.
+            # Reusing its ID must never perform another provider operation.
+            return {"account": account, "requestId": identifier, "state": "unconfirmed", "jid": None}
+        if not answer.exists() and not target.exists():
+            now = time.time()
+            atomic_write(target, {"id": identifier, "operation": "join", "code": request["code"],
+                                  "inviteHash": digest, "expiresAt": now * 1000 + 20_000})
+        deadline = clock() + wait
+        while True:
+            try:
+                value = json.loads(answer.read_text())
+            except (OSError, ValueError):
+                value = None
+            if isinstance(value, dict):
+                if value.get("id") != identifier or value.get("inviteHash") != digest:
+                    raise Refused("The join result could not be verified.", 503)
+                if value.get("error"):
+                    status, message = ERRORS.get(value["error"], ERRORS["join_failed"])
+                    raise Refused(message, status)
+                if value.get("state") not in ("submitted", "already_member", "unconfirmed"):
+                    raise Refused("The join result could not be verified.", 503)
+                return {"account": account, "requestId": identifier, "state": value["state"], "jid": value.get("jid")}
+            if clock() >= deadline:
+                return {"account": account, "requestId": identifier, "state": "unconfirmed", "jid": None}
+            sleep(poll)
+
+
+def main(stdin=None, stdout=None):
+    stdin, stdout = stdin or sys.stdin.buffer, stdout or sys.stdout
+    request = None
+    try:
+        raw = stdin.read(2049)
+        if len(raw) > 2048:
+            raise Refused("Group join request is too large.")
+        request = parse_request(raw)
+        if os.environ.get("GENAIE_GROUP_ACTIONS", "").strip() == "0":
+            raise Refused("Group actions are switched off on this bot.", 503)
+        result = {"ok": True, "status": 200, **request_join(request)}
+    except Refused as error:
+        result = {"ok": False, "status": error.status, "error": str(error)}
+    except OSError:
+        result = {"ok": False, "status": 503, "error": "The group join queue is unavailable. The outcome may be unconfirmed."}
+    if request:
+        # No invitation codes, URLs, phone numbers or provider errors in audit.
+        root = Path(os.environ.get("OPENCLAW_STATE_DIR") or Path.home() / ".openclaw")
+        try:
+            (root / "logs").mkdir(parents=True, exist_ok=True, mode=0o700)
+            descriptor = os.open(root / "logs/group-joins.jsonl", os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "a") as log:
+                log.write(json.dumps({"account": request["account"], "requestId": request["requestId"],
+                                      "actor": request["actor"], "state": result.get("state", "failed"),
+                                      "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+        except OSError:
+            print("Group join audit is unavailable.", file=sys.stderr)
+    json.dump(result, stdout)
+    stdout.write("\n")
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

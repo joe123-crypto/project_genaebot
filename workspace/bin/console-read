@@ -616,6 +616,8 @@ def action_capabilities():
         "leaveGroup": bool(present and not switched_off),
         "clearRecords": bool(present and not switched_off),
         "removeDiscovery": False,
+        "joinGroup": bool(present and not switched_off and
+                          os.path.isfile(str(Path(__file__).resolve().parent / "console-group-join"))),
     }
 
 
