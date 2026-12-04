@@ -2322,3 +2322,18 @@ Validate with `workspace/lib/test_line_deletion.py`, the account-controller Node
 suite, deployment account/API/write suites, operator config/writer suites,
 `deploy/test_promo_account_connectivity.py` and the live-index suite
 (with `deploy/railway/requirements-console.txt` installed).
+
+### Joining WhatsApp groups
+
+`POST /internal/console/groups/join` accepts `{account, inviteLink, requestId, actor}`
+behind the existing console bearer token. It requests membership through an active,
+connected line using a `https://chat.whatsapp.com/` invitation. The bot advertises
+`actions.joinGroup`; `GENAIE_GROUP_ACTIONS=0` disables joining. A Firestore write
+key is not required. JIDs alone cannot authorize membership.
+
+The response distinguishes submitted, already-member and unconfirmed requests.
+Only normal discovery adds a group to the roster after membership is granted;
+joining never creates group configuration or campaign assignments. Queued joins
+expire before execution, repeated request IDs reuse receipts, and uncertain
+provider outcomes are not retried automatically. Deploy this support before the
+console's Join group control; see the Railway deployment notes for validation.
