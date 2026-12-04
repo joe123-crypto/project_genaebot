@@ -2113,6 +2113,10 @@ timezone, `paused` switch and `skipDates` list. The bot advertises
 present, which is what makes the console draw its repeat, pause, skip and delete
 controls; without it the console offers start times only.
 
+The release and quiet-window checks read these entry times directly, even when
+the campaign has no legacy posting time. An enabled campaign with no runs holds
+no restart window; a live entry still protects its full sending window.
+
 A schedule request carrying an `operationId` is an entry request. Its changes are
 `{slug, entryId, expectedRevision, create, time, paused, skipped, deleted}` rows,
 applied atomically with their audit records. The `operationId` is a durable

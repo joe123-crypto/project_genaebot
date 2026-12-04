@@ -48,15 +48,14 @@ def daily_starts(rows):
     """[(name, tz, hour, minute, run_minutes)]: every time an enabled campaign fires."""
     starts = []
     for row in gateway_campaigns.enabled(rows):
-        hour, minute = int(row["hour"]), int(row["minute"])
-        if not (0 <= minute < 60 and 0 <= hour < 24):
-            raise ValueError("%s: bad schedule time %02d:%02d" % (row["slug"], hour, minute))
         try:
             ZoneInfo(row["timezone"])
         except Exception as ex:
             raise ValueError("%s: unusable timezone %r (%s)" % (row["slug"], row["timezone"], ex))
         run_minutes = run_budget_minutes(row)
         for name, zone, hour, minute in gateway_campaigns.starts(row):
+            if not (0 <= minute < 60 and 0 <= hour < 24):
+                raise ValueError("%s: bad schedule time %02d:%02d" % (row["slug"], hour, minute))
             starts.append((name, zone, hour, minute, run_minutes))
     return starts
 

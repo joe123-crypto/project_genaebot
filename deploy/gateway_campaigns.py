@@ -189,7 +189,10 @@ def parse(text, allow_empty=False):
     for row in rows:
         if not isinstance(row, dict):
             raise Unavailable("a campaign row is not an object")
-        names = REQUIRED if unscheduled(row) else REQUIRED + SCHEDULED_REQUIRED
+        # Explicit entries carry their own times. Campaigns created without a
+        # legacy schedule can later have live entries while hour/minute remain
+        # absent; requiring those fields blocks both release gates needlessly.
+        names = REQUIRED if isinstance(row.get("scheduleEntries"), list) else REQUIRED + SCHEDULED_REQUIRED
         missing = [name for name in names if row.get(name) is None]
         if missing:
             raise Unavailable("campaign %r is missing %s"

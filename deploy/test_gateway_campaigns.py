@@ -83,6 +83,14 @@ class ParseTest(unittest.TestCase):
         and dropping it would stop the overlap lint checking it."""
         self.assertEqual(len(gc.starts(row("weekly", scheduleEntries=[]))), 1)
 
+    def test_live_entries_need_no_legacy_campaign_time(self):
+        rows = gc.parse(reply([row("genaie-houses", hour=None, minute=None, scheduleEntries=[
+            {"entryId": "entry-only", "minutes": 1023, "paused": False,
+             "confirmed": {"minutes": 1023, "paused": False}},
+        ])]))
+        self.assertEqual(gc.job_names(rows), {"console-entry-genaie-houses-entry-only"})
+        self.assertEqual([(hour, minute) for _, _, hour, minute in gc.starts(rows[0])], [(17, 3)])
+
     def test_release_does_not_require_a_job_for_a_campaign_with_no_live_runs(self):
         """Taking a campaign off the timeline, or never putting it on, leaves no
         primary job. Requiring one failed the next deploy with "required

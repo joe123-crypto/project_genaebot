@@ -66,6 +66,30 @@ class GateTest(unittest.TestCase):
                                  json.dumps({"campaigns": rows})))
         return code, slept, out.getvalue() + err.getvalue()
 
+    def test_entry_only_campaign_still_blocks_a_release_during_its_run(self):
+        campaign = dict(row("genaie-houses", None, None),
+                        scheduleEntries=[entry("entry-only", "17:03")])
+        code, slept, out = self.run_gate([campaign], "2026-12-04T17:05:00+02:00", "--check-only")
+        self.assertEqual(code, 1)
+        self.assertEqual(slept, [])
+        self.assertIn("genaie-houses (entry-only)", out)
+        self.assertIn("Next quiet window", out)
+
+    def test_entry_only_campaign_allows_a_release_outside_its_window(self):
+        campaign = dict(row("genaie-houses", None, None),
+                        scheduleEntries=[entry("entry-only", "17:03")])
+        code, slept, out = self.run_gate([campaign], "2026-12-04T21:00:00+02:00", "--check-only")
+        self.assertEqual(code, 0)
+        self.assertEqual(slept, [])
+        self.assertIn("quiet", out)
+
+    def test_enabled_campaign_with_no_runs_holds_no_window(self):
+        campaign = dict(row("unscheduled", None, None), scheduleEntries=[])
+        code, slept, out = self.run_gate([campaign], "2026-12-04T17:05:00+02:00", "--check-only")
+        self.assertEqual(code, 0)
+        self.assertEqual(slept, [])
+        self.assertIn("quiet", out)
+
     # ---------------------------------------------------------- the incident --
     def test_the_2026_11_09_fruit_trees_release_would_have_waited(self):
         # #184's release restarted the gateway at 08:42 Harare, two minutes into

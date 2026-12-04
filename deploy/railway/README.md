@@ -480,6 +480,10 @@ The release artifact also retains the `GENAIE_RELEASE_READY` record emitted once
 at startup; it contains no credentials, phone numbers or raw account bindings.
 The startup check requires each live entry job for every enabled campaign,
 including `console-entry-<slug>-<id>` jobs for campaigns created without a schedule.
+Campaigns with explicit timeline entries need no legacy campaign-level hour or
+minute. Both release gates use the entry times, including confirmed times while
+an edit is pending; campaigns with no runs hold no restart window. Legacy rows
+without entry data still require their campaign-level posting time.
 The startup reporter includes those names alongside the legacy `-promo` and
 `-feed` names, so a missing or disabled independent run fails verification.
 Confirmed paused or deleted entries are excluded, and a campaign with no runs
