@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { createWhatsAppRecovery, readWhatsAppRecovery, publicWhatsAppRecovery, requestWhatsAppRecovery,
   noteWhatsAppLogin, RECOVERY_WINDOW_MS } from '../../workspace/lib/whatsapp_recovery.mjs';
-import { patchWhatsAppConnectionRecovery } from './whatsapp-lid-loader.mjs';
+import { patchWhatsAppConnectionRecovery, patchWhatsAppRecoveryHints } from './whatsapp-lid-loader.mjs';
 
 const fixtureSource = fs.readFileSync(new URL('./fixtures/whatsapp-controller-2026.9.9.js', import.meta.url), 'utf8');
 function setup(t) {
@@ -216,4 +216,28 @@ test('an external campaign restriction closes the affected transport on its next
   assert.equal(closes[0].status, 463);
   assert.throws(() => policy.assertCanSend(), /restricted/);
   assert.equal(readWhatsAppRecovery('default', f.root).state, 'healthy');
+});
+
+
+test('unknown setup errors still spend the durable automatic recovery budget', async t => {
+  const f = setup(t), { controller } = native(f);
+  await connected(f, controller.genaieRecovery);
+  for (const delay of [2000, 5000, 15000, 30000, 60000, RECOVERY_WINDOW_MS]) {
+    const decision = controller.resolveSetupErrorDecision(new Error('private provider detail'));
+    assert.equal(decision.delayMs, delay);
+    assert.equal(decision.normalized.statusLabel, 'unknown');
+    assert.doesNotMatch(JSON.stringify(decision), /private provider detail/);
+    await controller.genaieRecovery.beforeOpen({ sleep: f.sleep });
+  }
+});
+
+test('installed operational hints retain credentials for compatibility and conflict failures', { skip: !process.env.GENAIE_WHATSAPP_ROOT }, () => {
+  const directory = path.join(process.env.GENAIE_WHATSAPP_ROOT, 'dist/.setup');
+  const source = fs.readdirSync(directory).filter(n => /^monitor-.*\.mjs$/.test(n)).map(n => fs.readFileSync(path.join(directory, n), 'utf8'))
+    .find(s => s.includes('async function monitorWebChannel('));
+  assert.ok(source);
+  const patched = patchWhatsAppRecoveryHints(source);
+  assert.equal(patchWhatsAppRecoveryHints(patched), patched);
+  assert.doesNotMatch(patched, /To force a fresh QR|Relink with/);
+  assert.match(patched, /resolve competing owners/);
 });

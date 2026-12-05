@@ -134,8 +134,10 @@ export function createWhatsAppRecovery({ accountId, authDir, root = defaultRoot(
     let state = read();
     const incident = load(filename(root, accountId, '.restriction'));
     if (incident && (incident.version !== 1 || typeof incident.id !== 'string')) throw new WhatsAppRecoveryBlocked();
-    if (incident?.id && incident.id !== state.restrictionId) state = save({ ...state,
-      state: 'restricted', reason: 'account_restricted', nextRetryAt: null, restrictionId: incident.id });
+    if (incident?.id && incident.id !== state.restrictionId) {
+      state = save({ ...state, state: 'restricted', reason: 'account_restricted', nextRetryAt: null, restrictionId: incident.id });
+      audit({ event: 'recovery', reason: 'restricted', statusCode: 463 });
+    }
     return state;
   };
   const decision = (state, delayMs = 0) => ({ action: TERMINAL.has(state.state) ? 'stop' : 'retry', delayMs,
@@ -200,9 +202,9 @@ export function createWhatsAppRecovery({ accountId, authDir, root = defaultRoot(
       if (error?.genaieRecoveryBlocked) return { ...decision(current()), action: 'stop', normalized: {
         statusCode: error.output.statusCode, statusLabel: error.output.statusCode, errorText: error.message } };
       const statusCode = getStatusCode(error);
-      if (typeof statusCode !== 'number') return null;
       return { ...policy.failure({ statusCode, phase: 'setup' }), normalized: {
-        statusCode, statusLabel: statusCode, isLoggedOut: statusCode === 401, errorText: 'WhatsApp connection setup failed' } };
+        statusCode: typeof statusCode === 'number' ? statusCode : null, statusLabel: typeof statusCode === 'number' ? statusCode : 'unknown',
+        isLoggedOut: statusCode === 401, errorText: 'WhatsApp connection setup failed' } };
     },
     assertCanSend() {
       const state = current();

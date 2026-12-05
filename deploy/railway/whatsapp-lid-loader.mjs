@@ -136,6 +136,29 @@ export function patchWhatsAppHealthAudit(source) {
   return `${marker}\nimport { createWhatsAppHealthAudit as genaieCreateWhatsAppHealthAudit } from ${JSON.stringify(HEALTH_HELPER)};\n` + source;
 }
 
+// Keep operational hints aligned with credential-preserving terminal policy.
+export function patchWhatsAppRecoveryHints(source) {
+  const marker = '// GENAIE_WHATSAPP_RECOVERY_HINTS_V1';
+  if (source.includes(marker)) return source;
+  const replacements = [
+    ['else if (setupDecision.healthState === "conflict") runtime.error(',
+      'else if (setupDecision.healthState === "conflict") runtime.error("WhatsApp session conflict. Preserve credentials, resolve competing owners, then explicitly retry this account.");'],
+    ['else runtime.error(`WhatsApp Web connection closed during setup',
+      'else runtime.error("WhatsApp recovery stopped during setup. Review this account’s compatibility, restriction or storage status before retrying. Saved credentials retained.");'],
+    ['runtime.error(`WhatsApp Web connection closed (status ${decision.normalized.statusLabel}: session conflict)',
+      'runtime.error("WhatsApp session conflict. Preserve credentials, resolve competing owners, then explicitly retry this account.");'],
+  ];
+  for (const [anchor, replacement] of replacements) {
+    const lines = source.split('\n');
+    const matches = lines.map((line, index) => line.includes(anchor) ? index : -1).filter(index => index >= 0);
+    if (matches.length !== 1) throw new Error('WhatsApp recovery hint contract changed; review adapter before upgrading');
+    const index = matches[0], indentation = /^\s*/.exec(lines[index])[0];
+    lines[index] = indentation + replacement;
+    source = lines.join('\n');
+  }
+  return marker + '\n' + source;
+}
+
 export function patchWhatsAppCacheCleanup(source) {
   if (source.includes(CACHE_MARKER)) return source;
   for (const contract of [
@@ -272,7 +295,7 @@ registerHooks({
     if (!patch) return result;
     let patched = patch(source);
     if (socketModule && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0') patched = patchWhatsAppWebVersion(patched);
-    if (patch === patchWhatsAppMonitor) patched = patchWhatsAppHealthAudit(patched);
+    if (patch === patchWhatsAppMonitor) patched = patchWhatsAppRecoveryHints(patchWhatsAppHealthAudit(patched));
     if (patch === patchWhatsAppMonitor && process.env.GENAIE_GROUP_ACTIVITY !== '0') {
       try { patched = patchWhatsAppGroupActivity(patched); }
       catch { console.warn('[whatsapp-activity] collection integration unavailable; review adapter compatibility'); }
