@@ -64,7 +64,7 @@ export function createWhatsAppTransportResolver({ root = TRANSPORT_ROOT, verifie
       profile = inspectWhatsAppTransport(root);
       require = createRequire(path.join(root, 'package.json'));
       verified(profile);
-      console.info(`[whatsapp-transport] verified baileys=${profile.versions.baileys} libsignal=${profile.versions.libsignal}`);
+      process.stderr.write(`[whatsapp-transport] verified baileys=${profile.versions.baileys} libsignal=${profile.versions.libsignal}\n`);
     }
     const resolved = require.resolve(specifier);
     const expected = path.join(fs.realpathSync(root), 'node_modules/baileys') + path.sep;

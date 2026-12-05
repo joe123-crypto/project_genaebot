@@ -102,8 +102,12 @@ for(const mode of ['monitor','reconnect','pairing','directory']) {
     const result = spawnSync(process.execPath, [runner],
       { encoding: 'utf8', env: { ...process.env, GENAIE_WHATSAPP_WEB_VERSION: '0' }, timeout: 30_000 });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /verified baileys=7.0.2 libsignal=6.0.1/);
-    assert.match(result.stdout, /patched-transport-v2 active/);
+    assert.match(result.stderr, /verified baileys=7.0.2 libsignal=6.0.1/);
+    assert.match(result.stderr, /patched-transport-v2 active/);
+    fs.writeFileSync(runner, `import ${JSON.stringify(module)};console.log(JSON.stringify({ok:true}));`);
+    const status = spawnSync(process.execPath, [runner], { encoding: 'utf8', env: { ...process.env, GENAIE_WHATSAPP_WEB_VERSION: '0' }, timeout: 30_000 });
+    assert.equal(status.status, 0, status.stderr);
+    assert.deepEqual(JSON.parse(status.stdout), { ok: true }, 'version diagnostics must not corrupt CLI JSON');
   }
 });
 

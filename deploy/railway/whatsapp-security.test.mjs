@@ -57,7 +57,7 @@ console.log('protected');`);
       { encoding: 'utf8', env: { ...process.env, GENAIE_WHATSAPP_WEB_VERSION: '0' } });
     const result = run();
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /retry-mitigation-v1 active/);
+    assert.match(result.stderr, /retry-mitigation-v1 active/);
     assert.match(result.stdout, /protected/);
     fs.writeFileSync(path.join(directory, 'socket-close-test.mjs'), factoryFixture.replace('makeWASocket({', 'changedSocket({'));
     assert.notEqual(run().status, 0, 'unknown socket code must not load unprotected');

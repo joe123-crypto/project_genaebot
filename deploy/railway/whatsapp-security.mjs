@@ -18,7 +18,7 @@ export function secureWhatsAppSocketOptions(options) {
   if (!options || typeof options !== 'object') throw new Error('WhatsApp security configuration unavailable');
   if (!announced) {
     announced = true;
-    console.info(`[whatsapp-security] ${patchedTransport ? 'patched-transport-v2' : WHATSAPP_SECURITY_PROFILE} active; unverified retry lookup disabled.`);
+    process.stderr.write(`[whatsapp-security] ${patchedTransport ? 'patched-transport-v2' : WHATSAPP_SECURITY_PROFILE} active; unverified retry lookup disabled.\n`);
   }
   return { ...options, enableRecentMessageCache: patchedTransport, getMessage: async () => undefined };
 }

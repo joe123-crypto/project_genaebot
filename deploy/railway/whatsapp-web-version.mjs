@@ -56,7 +56,7 @@ export function noteWhatsAppWebVersionConnected({ authDir, root = stateRoot() } 
 }
 
 export function createWhatsAppWebVersionResolver({ fetchImpl = fetch, now = Date.now, ttlMs = TTL_MS,
-  retryMs = RETRY_MS, timeoutMs = TIMEOUT_MS, warn = console.warn, info = console.info, root = stateRoot() } = {}) {
+  retryMs = RETRY_MS, timeoutMs = TIMEOUT_MS, warn = console.warn, info = message => process.stderr.write(message + '\n'), root = stateRoot() } = {}) {
   let cached = null;
   let announced = null;
   let generation = refreshGeneration;
