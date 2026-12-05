@@ -74,6 +74,11 @@ RUN npm install -g openclaw@2026.9.9 \
  && npm cache clean --force \
  && rm -rf /home/joseph/.npm
 
+COPY deploy/railway/whatsapp-transport/package.json deploy/railway/whatsapp-transport/package-lock.json /usr/local/lib/genaie/whatsapp-transport/
+COPY deploy/railway/whatsapp-transport.mjs /usr/local/lib/genaie/
+RUN npm ci --prefix /usr/local/lib/genaie/whatsapp-transport --omit=dev --ignore-scripts --no-audit --no-fund \
+ && node /usr/local/lib/genaie/whatsapp-transport.mjs /usr/local/lib/genaie/whatsapp-transport --seal
+
 # Reuse the upstream pool's native-safe retirement rather than retaining its
 # stateless model-discovery worker for the gateway's entire lifetime.
 COPY deploy/railway/patch-worker-idle.py /usr/local/bin/patch-worker-idle.py
@@ -95,6 +100,7 @@ ENV GENAIE_WHATSAPP_HEALTH_AUDIT=1
 # onto the state volume on every boot (source of truth for workspace/ and the
 # agent-workspace-*/*.md context files).
 COPY --from=stage /opt/live-source /opt/live-source
+COPY --from=stage /opt/live-source/workspace/lib/whatsapp_recovery.mjs /usr/local/lib/genaie/whatsapp-recovery.mjs
 
 COPY deploy/railway/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY deploy/railway/sync-public-prompt.py /usr/local/bin/sync-public-prompt.py

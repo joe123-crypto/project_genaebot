@@ -115,10 +115,6 @@ jobs:
               set -euo pipefail
               npm pack @openclaw/whatsapp@2026.9.9 --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 --pack-destination /adapter
               tar -xzf /adapter/openclaw-whatsapp-2026.9.9.tgz -C /adapter
-              baileys_version="$(node -p "require(\"/adapter/package/package.json\").dependencies.baileys")"
-              mkdir -p /adapter/baileys
-              npm pack "baileys@$baileys_version" --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 --pack-destination /adapter/baileys
-              tar -xzf /adapter/baileys/baileys-*.tgz -C /adapter/baileys
             '
       - name: Exercise the installed SDK, real catalog workers and SQLite
         shell: bash
@@ -127,19 +123,22 @@ jobs:
           docker run --rm --network none --entrypoint /bin/bash \
             -v "$PWD:/repo:ro" -w /repo \
             -v "$RUNNER_TEMP/whatsapp-adapter/package:/whatsapp-adapter:ro" \
-            -v "$RUNNER_TEMP/whatsapp-adapter/baileys/package:/baileys:ro" \
             -e GENAIE_REQUIRE_INTEGRATION=1 \
             -e GENAIE_OPENCLAW_ROOT=/usr/local/lib/node_modules/openclaw \
             -e GENAIE_WHATSAPP_ROOT=/whatsapp-adapter \
-            -e GENAIE_BAILEYS_ROOT=/baileys \
+            -e GENAIE_BAILEYS_ROOT=/usr/local/lib/genaie/whatsapp-transport/node_modules/baileys \
+            -e GENAIE_WHATSAPP_TRANSPORT_ROOT=/usr/local/lib/genaie/whatsapp-transport \
             genaebot:ci -lc '
               set -euo pipefail
               node -e '\''if(process.versions.node !== "26.12.1") process.exit(1); const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(":memory:");d.prepare("select 1").get();d.close();'\''
               python3 /usr/local/bin/patch-worker-idle.py /usr/local/lib/node_modules/openclaw --check
               python3 /usr/local/bin/patch-history-idle.py /usr/local/lib/node_modules/openclaw --check
               python3 deploy/test_gateway_standby_runtime.py
-              node --test --test-reporter=tap deploy/railway/whatsapp-lid-recovery.test.mjs \
+              node --test --test-concurrency=2 --test-reporter=tap deploy/railway/whatsapp-lid-recovery.test.mjs \
                 deploy/railway/whatsapp-security.test.mjs \
+                deploy/railway/whatsapp-transport.test.mjs \
+                deploy/railway/whatsapp-recovery.test.mjs \
+                deploy/railway/whatsapp-web-version.test.mjs \
                 deploy/railway/whatsapp-health-audit.test.mjs \
                 deploy/railway/whatsapp-group-discovery.test.mjs \
                 deploy/railway/whatsapp-group-activity.test.mjs \

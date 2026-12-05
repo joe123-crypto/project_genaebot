@@ -106,6 +106,34 @@ class AccountLimitTests(unittest.TestCase):
         self.assertEqual(self._run(["1@g.us", "2@g.us"], state), 0)
         self.assertEqual(self.sent, ["1@g.us", "2@g.us"])
 
+    def test_restriction_survives_new_campaign_and_prevents_shared_group_failover(self):
+        import whatsapp_recovery
+        resolve = promo_fixture.resolver_for(["1@g.us", "2@g.us"])
+        source = resolve()
+        recovery_env = source["rosterEnv"]
+        from roster_test_support import inventory
+        # The second account actually has a live socket in both groups. The
+        # send engine must hold these groups rather than select that fallback.
+        inventory(recovery_env["OPENCLAW_STATE_DIR"], ["1@g.us", "2@g.us"], "ads")
+        whatsapp_recovery.record_restriction("default", recovery_env)
+        state = self.tmp / "another-campaign.json"
+        self.assertEqual(self._run(["1@g.us", "2@g.us"], state, resolve_config=resolve), 0)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(json_store.load_json(str(state), {}).get("sent", {}), {})
+        self.assertTrue(whatsapp_recovery.restriction_blocks_group(["default", "ads"], recovery_env))
+        self.assertEqual(whatsapp_recovery.state("ads", recovery_env), "healthy")
+        self.assertEqual(whatsapp_recovery.state("default", recovery_env), "restricted")
+
+    def test_corrupt_recovery_state_defers_advertising(self):
+        resolve = promo_fixture.resolver_for(["1@g.us"])
+        root = Path(resolve()["rosterEnv"]["OPENCLAW_STATE_DIR"])
+        file = root / "runtime/whatsapp-recovery/default.json"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("{private credential fixture")
+        self.assertEqual(self._run(["1@g.us"], self.tmp / "corrupt.json", resolve_config=resolve), 0)
+        self.assertEqual(self.sent, [])
+        self.assertNotIn("private credential fixture", self.stderr)
+
     def test_classifiers(self):
         self.assertTrue(pb.is_permission_error("forbidden: only admins can send"))
         self.assertTrue(pb.is_permission_error("group is restricted to admins"))

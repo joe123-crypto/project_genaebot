@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { createWhatsAppWebVersionResolver } from './whatsapp-web-version.mjs';
+import { createWhatsAppWebVersionResolver, noteWhatsAppWebVersionConnected, requestWhatsAppWebVersionRefresh } from './whatsapp-web-version.mjs';
 import { patchWhatsAppWebVersion } from './whatsapp-lid-loader.mjs';
 
 const upstream = fs.readFileSync(new URL('./fixtures/whatsapp-socket-version-2026.9.9.js', import.meta.url), 'utf8');
@@ -79,7 +81,7 @@ test('the patch replaces the stale lookup upstream still ships', () => {
   assert.match(upstream, /const \{ version \} = await fetchLatestBaileysVersion\(\);/);
   const patched = patchWhatsAppWebVersion(upstream);
   assert.doesNotMatch(patched, /const \{ version \} = await fetchLatestBaileysVersion\(\);/);
-  assert.match(patched, /await genaieResolveWhatsAppWebVersion\(fetchLatestBaileysVersion\)/);
+  assert.match(patched, /await genaieResolveWhatsAppWebVersion\(fetchLatestBaileysVersion, \{ authDir \}\)/);
   assert.match(patched, /version,/, 'the resolved version must still reach makeWASocket');
   assert.equal(patchWhatsAppWebVersion(patched), patched);
 });
@@ -93,4 +95,37 @@ test('the image ships the helper the patched adapter imports', () => {
 test('an upstream rewrite is refused rather than silently skipped', () => {
   assert.throws(() => patchWhatsAppWebVersion(upstream.replace('await fetchLatestBaileysVersion();', 'await somethingElse();')),
     /WhatsApp web version contract changed/);
+});
+
+test('only successful connections become last-known-good across process instances', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'web-version-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const authDir = path.join(root, 'credentials/private-fixture');
+  const first = resolver([sw(1056685290)], { root });
+  await first.resolve(fallback, { authDir });
+  const file = path.join(root, 'runtime/whatsapp-recovery/web-version.json');
+  assert.equal(fs.existsSync(file), false, 'lookup alone is not proof of compatibility');
+  noteWhatsAppWebVersionConnected({ authDir, root });
+  const next = resolver([new Error('offline')], { root });
+  assert.deepEqual(await next.resolve(fallback, { authDir }), { version: [2, 3000, 1056685290] });
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /credentials|private-fixture/);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
+test('setup rejection forces a fresh lookup and never reuses the rejected revision for that account', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'web-rejected-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const authDir = path.join(root, 'credentials/ads');
+  const f = resolver([sw(1056685290), sw(1056685291)], { root });
+  await f.resolve(fallback, { authDir });
+  requestWhatsAppWebVersionRefresh({ authDir, root });
+  assert.deepEqual(await f.resolve(fallback, { authDir }), { version: [2, 3000, 1056685291] });
+  assert.equal(f.calls.length, 2);
+  const restarted = resolver([sw(1056685290)], { root });
+  assert.deepEqual(await restarted.resolve(fallback, { authDir }), { version: BUNDLED });
+  requestWhatsAppWebVersionRefresh({ authDir, root });
+  const blocked = resolver([sw(1056685290)], { root });
+  await assert.rejects(blocked.resolve(fallback, { authDir }), /revision was rejected/);
+  const other = resolver([sw(1056685290)], { root });
+  assert.deepEqual(await other.resolve(fallback, { authDir: path.join(root, 'credentials/default') }), { version: [2, 3000, 1056685290] });
 });

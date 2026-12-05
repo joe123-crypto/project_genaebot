@@ -432,6 +432,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif (len(parts) == 3 and parts[0] == "accounts" and parts[2] == "delete"
                       and set(payload) == {"actor"} and isinstance(payload["actor"], str) and len(payload["actor"]) <= 500):
                     request = {"action": "delete", "accountId": parts[1], "actor": payload["actor"]}
+                elif (len(parts) == 3 and parts[0] == "accounts" and parts[2] == "recover"
+                      and set(payload) == {"reviewed"} and isinstance(payload["reviewed"], bool)):
+                    request = {"action": "recover", "accountId": parts[1], "reviewed": payload["reviewed"]}
                 elif (len(parts) == 3 and parts[0] == "accounts"
                       and parts[2] in {"link", "unlink", "pause", "start"} and not payload):
                     request = {"action": parts[2], "accountId": parts[1]}
