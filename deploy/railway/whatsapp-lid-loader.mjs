@@ -159,6 +159,19 @@ export function patchWhatsAppRecoveryHints(source) {
   return marker + '\n' + source;
 }
 
+export function patchWhatsAppLoginHints(source) {
+  const marker = '// GENAIE_WHATSAPP_LOGIN_HINTS_V1';
+  if (source.includes(marker)) return source;
+  const anchor = 'throw new Error("Session logged out; cache cleared. Re-run login.", { cause: result.error });';
+  const lines = source.split('\n');
+  const notices = lines.map((line, index) => line.includes('WhatsApp reported the session is logged out. Cleared cached web session;') ? index : -1).filter(index => index >= 0);
+  if (notices.length !== 1 || source.split(anchor).length !== 2) throw new Error('WhatsApp login diagnostic contract changed');
+  const index = notices[0];
+  lines[index] = /^\s*/.exec(lines[index])[0] + 'runtime.error(danger("WhatsApp authentication requires operator-assisted linking. Saved credentials are preserved; use the affected account’s explicit relink control."));';
+  return marker + '\n' + lines.join('\n').replace(anchor,
+    'throw new Error("Session logged out; saved credentials preserved. Operator-assisted linking required.", { cause: result.error });');
+}
+
 export function patchWhatsAppCacheCleanup(source) {
   if (source.includes(CACHE_MARKER)) return source;
   for (const contract of [
@@ -291,7 +304,7 @@ registerHooks({
     const source = typeof result.source === 'string' ? result.source : new TextDecoder().decode(result.source);
     const socketModule = /\/socket-close-[^/]+\.mjs$/.test(url);
     if (/\bmakeWASocket\s*\(/.test(source) && !socketModule) throw new Error('WhatsApp security configuration error: unexpected socket factory; refusing an unprotected socket');
-    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : socketModule ? patchWhatsAppSocketSecurity : source.includes('var WhatsAppConnectionController = class {') ? patchWhatsAppConnectionRecovery : null;
+    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : socketModule ? patchWhatsAppSocketSecurity : source.includes('var WhatsAppConnectionController = class {') ? patchWhatsAppConnectionRecovery : /\/login-[^/]+\.mjs$/.test(url) && source.includes('Session logged out; cache cleared. Re-run login.') ? patchWhatsAppLoginHints : null;
     if (!patch) return result;
     let patched = patch(source);
     if (socketModule && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0') patched = patchWhatsAppWebVersion(patched);

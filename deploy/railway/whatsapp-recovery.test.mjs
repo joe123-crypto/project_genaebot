@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { createWhatsAppRecovery, readWhatsAppRecovery, publicWhatsAppRecovery, requestWhatsAppRecovery,
   noteWhatsAppLogin, RECOVERY_WINDOW_MS } from '../../workspace/lib/whatsapp_recovery.mjs';
-import { patchWhatsAppConnectionRecovery, patchWhatsAppRecoveryHints } from './whatsapp-lid-loader.mjs';
+import { patchWhatsAppConnectionRecovery, patchWhatsAppRecoveryHints, patchWhatsAppLoginHints } from './whatsapp-lid-loader.mjs';
 
 const fixtureSource = fs.readFileSync(new URL('./fixtures/whatsapp-controller-2026.9.9.js', import.meta.url), 'utf8');
 function setup(t) {
@@ -240,4 +240,16 @@ test('installed operational hints retain credentials for compatibility and confl
   assert.equal(patchWhatsAppRecoveryHints(patched), patched);
   assert.doesNotMatch(patched, /To force a fresh QR|Relink with/);
   assert.match(patched, /resolve competing owners/);
+});
+
+
+test('the installed CLI no longer claims preserved credentials were cleared', { skip: !process.env.GENAIE_WHATSAPP_ROOT }, () => {
+  const directory = path.join(process.env.GENAIE_WHATSAPP_ROOT, 'dist/.setup');
+  const source = fs.readdirSync(directory).filter(n => /^login-.*\.mjs$/.test(n)).map(n => fs.readFileSync(path.join(directory, n), 'utf8'))
+    .find(s => s.includes('Session logged out; cache cleared. Re-run login.'));
+  assert.ok(source);
+  const patched = patchWhatsAppLoginHints(source);
+  assert.equal(patchWhatsAppLoginHints(patched), patched);
+  assert.doesNotMatch(patched, /Cleared cached web session|cache cleared/);
+  assert.match(patched, /saved credentials preserved/);
 });
