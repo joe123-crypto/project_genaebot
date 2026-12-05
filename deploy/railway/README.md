@@ -8,7 +8,8 @@ so the adapter's unverified fallback cache cannot be used by retry requests.
 Authentication and group metadata caches are preserved. The loader covers
 monitoring, reconnects, pairing, directory lookups and integrity-checked captures;
 a changed contract refuses socket creation. Optional Web-version settings cannot
-disable this protection.
+disable this protection. The image preloads the loader for operator CLI commands
+and SDK workers as well as gateway children; repeated imports register it once.
 
 Release 1 (`36cb9710cd786cd674670e76cc24f2e4d59bcc35`, deployment
 `ba68cf80-36b2-4b05-beae-c67071f49e31`) forces `enableRecentMessageCache=false`.

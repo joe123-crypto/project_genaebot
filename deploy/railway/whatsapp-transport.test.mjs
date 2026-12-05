@@ -75,6 +75,8 @@ test('the isolated transport keeps working image processing for advertisements',
 
 test('registered image loader activates protected outbound caching for every socket mode and capture',
   { skip: root !== '/usr/local/lib/genaie/whatsapp-transport' }, t => {
+  assert.match(process.env.NODE_OPTIONS ?? '', /--import=\/usr\/local\/lib\/genaie\/whatsapp-lid-loader\.mjs/,
+    'operator CLI processes must inherit the mandatory image security loader');
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'transport-loader-'));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   for (const prefix of ['installed', 'tmp/plugin-captures/captures/plugin']) {
@@ -97,7 +99,7 @@ for(const mode of ['monitor','reconnect','pairing','directory']) {
  const options=createWaSocketInternal({ getMessage:async()=>({conversation:'received'}) });
  if(options.enableRecentMessageCache!==true || await options.getMessage({fromMe:true})!==undefined) throw new Error('security settings missing');
 }`);
-    const result = spawnSync(process.execPath, ['--import', new URL('./whatsapp-lid-loader.mjs', import.meta.url).pathname, runner],
+    const result = spawnSync(process.execPath, [runner],
       { encoding: 'utf8', env: { ...process.env, GENAIE_WHATSAPP_WEB_VERSION: '0' }, timeout: 30_000 });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /verified baileys=7.0.2 libsignal=6.0.1/);

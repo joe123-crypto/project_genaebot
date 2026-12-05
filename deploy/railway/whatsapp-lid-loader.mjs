@@ -289,6 +289,10 @@ export function patchWhatsAppConnectionRecovery(source) {
   return `${marker}\nimport { createWhatsAppRecovery as genaieCreateWhatsAppRecovery, noteWhatsAppLogin as genaieNoteWhatsAppLogin } from ${JSON.stringify(RECOVERY_HELPER)};\nimport { requestWhatsAppWebVersionRefresh as genaieRefreshWhatsAppWebVersion, noteWhatsAppWebVersionConnected as genaieNoteWhatsAppWebVersionConnected } from ${JSON.stringify(WEB_VERSION_HELPER)};\nimport { createWhatsAppHealthAudit as genaieCreateRecoveryAudit } from ${JSON.stringify(HEALTH_HELPER)};\nimport { whatsAppSecurityStatus as genaieWhatsAppSecurityStatus } from ${JSON.stringify(SECURITY_HELPER)};\n` + source;
 }
 
+const LOADER_KEY = Symbol.for('genaie.whatsapp.compatibility-loader');
+const LOADER_PROFILE = `${SUPPORTED_WHATSAPP_VERSION}:patched-transport-v2`;
+if (globalThis[LOADER_KEY] && globalThis[LOADER_KEY] !== LOADER_PROFILE) throw new Error('Conflicting WhatsApp security loaders');
+if (!globalThis[LOADER_KEY]) {
 registerHooks({
   resolve: createWhatsAppTransportResolver({ verified: noteVerifiedWhatsAppTransport }),
   load(url, context, nextLoad) {
@@ -329,3 +333,5 @@ registerHooks({
     return { ...result, source: patched };
   },
 });
+globalThis[LOADER_KEY] = LOADER_PROFILE;
+}

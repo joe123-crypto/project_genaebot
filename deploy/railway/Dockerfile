@@ -126,6 +126,8 @@ COPY deploy/railway/whatsapp-lid-loader.mjs deploy/railway/whatsapp-lid-recovery
 COPY deploy/railway/whatsapp-group-discovery.mjs deploy/railway/whatsapp-group-activity.mjs deploy/railway/whatsapp-group-actions.mjs /usr/local/lib/genaie/
 COPY deploy/railway/whatsapp-human-takeover.mjs deploy/railway/whatsapp-web-version.mjs /usr/local/lib/genaie/
 COPY deploy/railway/whatsapp-security.mjs /usr/local/lib/genaie/
+# Protect operator CLI processes and SDK workers as well as entrypoint children.
+ENV NODE_OPTIONS="--import=/usr/local/lib/genaie/whatsapp-lid-loader.mjs"
 RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/sync-public-prompt.py \
     /usr/local/bin/sync-reply-gates.py /usr/local/bin/sync-runtime-plugins.py \
     /usr/local/bin/wait-gateway-lease.py
