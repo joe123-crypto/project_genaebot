@@ -86,6 +86,32 @@ The OpenClaw gateway (agent + internal cron + WhatsApp session) runs on **Railwa
 This directory holds the build that Railway ships. **This repo is the single source of
 truth** — there is no hand-maintained `live-source/` copy anymore.
 
+## Spread delivery trial
+
+Deploy backend support before the console. The capabilities response must expose
+`spreadDelivery: {version: 1, edit: true}` and the editable campaign field
+`deliveryMode`; deployments leave all campaigns in standard mode unless an
+operator opts them in. A mode change saves its timeout in the same audit commit
+and waits for scheduler acknowledgement. Already persisted occurrence plans keep
+their original order and deadline.
+
+Spread plans and attempt telemetry live in workspace-scoped SQLite under the
+Firestore runtime directory. Shared line locks include standard campaigns using
+a trial line. Live eligibility, caps, roster and connectivity checks precede
+dispatch. Expired targets are deferred; interrupted uncertain submissions are
+not automatically repeated. Conversational replies keep their existing behavior.
+
+Collect one recurrence cycle before enabling selected campaigns and another
+afterwards. `python3 workspace/bin/campaign-delivery-report --from <ISO-with-zone>
+--to <ISO-with-zone>` reads timing, outcome and deferral aggregates without
+publishing group identifiers. Compare per-occurrence delivery spread and total
+line activity, including standard sends sharing a trial line.
+
+`python3 deploy/test_campaign_delivery.py` exercises persisted plans, contention,
+expiry, live pauses, interrupted sends and a synthetic seven-day comparison.
+The installed discovery test awaits the serialized inventory write path for LID
+self-removal rather than relying on a 30 ms filesystem delay under CI load.
+
 ## How a deploy happens (the pipeline)
 
 ```text

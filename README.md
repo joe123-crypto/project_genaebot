@@ -5,6 +5,13 @@ the single source of truth for the live gateway: custom plugins, command
 wrappers, skills metadata, agent context, cron jobs, deployment helpers, and the
 sanitized config template.
 
+Campaigns can opt into window-based posting with `deliveryMode: "spread"`.
+Durable shuffled plans, shared per-line pacing and breaks spread delivery over
+a workload-based window; expiry defers remaining targets without accelerating.
+Missing settings retain standard delivery. The console enables its control only
+after the bot advertises versioned support. See [spread delivery operations](deploy/railway/README.md#spread-delivery-trial)
+for deployment checks and baseline/trial timing reports.
+
 WhatsApp's pinned adapter now requires the GHSA-mchp-4q3r-rw7m retry mitigation
 on every socket: received messages cannot be supplied by either retry cache.
 Authentication and group metadata are preserved. The image owns locked official
