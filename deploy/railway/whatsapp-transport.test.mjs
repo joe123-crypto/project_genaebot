@@ -62,6 +62,17 @@ test('every published adapter Baileys import is exported by the resolved transpo
   assert.ok(checked >= 20, 'review the compiled adapter import layout');
 });
 
+test('the isolated transport keeps working image processing for advertisements', { skip: !root }, async () => {
+  const require = createRequire(path.join(root, 'package.json'));
+  const { default: sharp } = await import(pathToFileURL(require.resolve('sharp')));
+  const transport = await import(pathToFileURL(require.resolve('baileys')));
+  const image = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#ffffff' } }).png().toBuffer();
+  const thumbnail = await transport.extractImageThumb(image, 32);
+  assert.ok(thumbnail.buffer.length > 0);
+  assert.equal(thumbnail.original.width, 2);
+  assert.equal(thumbnail.original.height, 2);
+});
+
 test('registered image loader activates protected outbound caching for every socket mode and capture',
   { skip: root !== '/usr/local/lib/genaie/whatsapp-transport' }, t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'transport-loader-'));
