@@ -3,21 +3,79 @@
 ## Required WhatsApp retry security mitigation
 
 Every socket created by the pinned WhatsApp 2026.9.9 adapter is wrapped by the
-mandatory loader security contract. `enableRecentMessageCache` is forced off
-and `getMessage` returns no message. This mitigates GHSA-mchp-4q3r-rw7m, including
-the adapter's separate unverified message lookup. Authentication and group
-metadata caches remain enabled. The temporary cost is reduced retransmission
-support; a missing acknowledgement must never trigger an application resend.
+mandatory loader security contract. `getMessage` always returns no message,
+so the adapter's unverified fallback cache cannot be used by retry requests.
+Authentication and group metadata caches are preserved. The loader covers
+monitoring, reconnects, pairing, directory lookups and integrity-checked captures;
+a changed contract refuses socket creation. Optional Web-version settings cannot
+disable this protection. The image preloads the loader for operator CLI commands
+and SDK workers as well as gateway children; repeated imports register it once.
 
-The same loader covers installed and integrity-checked captured plugin code,
-pairing, directory lookups and reconnects. Disabling optional Web-version lookup
-does not disable security. A changed socket contract refuses to load rather
-than falling back to an unprotected socket. Runtime startup prints
-`[whatsapp-security] retry-mitigation-v1 active` when it constructs a protected
-socket. Verify this record after release, before proceeding to a transport
-upgrade. The installed-runtime CI executes the actual socket options and
-Baileys resend routine with simulated DM and group receipts, without WhatsApp
-credentials or network traffic.
+Release 1 (`36cb9710cd786cd674670e76cc24f2e4d59bcc35`, deployment
+`ba68cf80-36b2-4b05-beae-c67071f49e31`) forces `enableRecentMessageCache=false`.
+Its running adapter reported `[whatsapp-security] retry-mitigation-v1 active` on
+2026-12-05. Keep this mitigated image as the Release 2 rollback target.
+
+Release 2 installs official `baileys@7.0.2` and `libsignal@6.0.1` with `npm ci`
+from a committed lock into `/usr/local/lib/genaie/whatsapp-transport`. No packages
+are replaced on a running volume. The module resolver sends adapter imports,
+including plugin captures, to this image-owned installation. It verifies exact
+versions, official tarball integrity, critical file hashes and libsignal's actual
+resolution before enabling the patched outbound retry cache. Unverified Baileys
+loads are refused. Expect `[whatsapp-transport] verified baileys=7.0.2 libsignal=6.0.1`
+and `[whatsapp-security] patched-transport-v2 active`. Startup readiness also
+verifies integrity and reports versions. The adapter fallback stays disabled,
+including after the bounded outbound cache expires.
+
+Installed-runtime tests execute published receive/retry/status handling with
+recording IO and no credentials/network, plus the installed adapter's socket
+options and recovery contract. Status stanzas are acknowledged by the patched
+transport; this is not evidence that every historic status-500 disconnect had
+the same cause.
+
+## Bounded account recovery
+
+The existing native account connection controller remains the only recovery
+owner. Its private, atomic state is in `runtime/whatsapp-recovery/<account>.json`.
+Transport failures schedule 2, 5, 15, 30 and 60 seconds with ±20% jitter. Five
+failed automatic attempts within 15 minutes start a 15-minute cooldown; one
+probe is permitted afterward, and a failed probe restarts cooldown. Brief
+connections retain failure history. Process restarts retain deadlines and
+terminal reasons. Corrupt/unwritable policy state blocks sending and recovery.
+
+401 requires operator-assisted linking without automatically deleting credentials.
+440 stops until a competing owner is resolved and an explicit retry is requested.
+Setup 403/405 invalidates the live Web-version cache once and retries once;
+further rejection needs review. Only successful connections save last-known-good
+versions; rejected revisions are retained per account and not retried repeatedly.
+Pairing permits one expected 515 restart after credential persistence completes.
+Planned stops, graceful deployment and standby do not spend the retry budget.
+Application silence never independently reconnects a transport with healthy frames.
+
+A restriction or account-level sending refusal holds the affected account. Shared
+group advertising is fenced even if another number could post there. The incident
+snapshots hashed group keys, so this fence survives the restricted socket leaving
+the live roster and process restarts. Unknown membership conservatively holds
+marketing until review; independently known unaffected groups may continue. Reviewed clearance must name the current incident.
+A later restriction invalidates an earlier pending review. Recovery requests on
+paused lines preserve their stopped state. Restriction markers and operator
+requests are separate signals; only the native owner applies recovery state.
+
+The account API adds optional `recovery` fields: state, sanitized reason,
+attempt count, deadline and operator action. `POST /accounts/<id>/recover` accepts
+exactly `{"reviewed": false}` (or true after restriction review), restarts only that
+active account and preserves credentials. It never restarts the gateway. Existing
+clients may omit/ignore the new fields. The console offers retry/review actions;
+ordinary transport faults do not recommend relinking. Existing deduplication and
+unknown-submission handling remain unchanged: no automatic replay or backlog flush.
+
+Roll out backend before console, through the normal release-window and graceful
+drain checks, preserving enabled/paused state. After offline fault injection,
+verify a controlled operator conversation and observe the private lifecycle
+journal for at least 24 hours before declaring Release 2 validated. No test
+advertisements or automatic catch-up are sent. If validation fails, roll back to
+the verified Release 1 image above. Never bypass a failed security check or restore
+an unmitigated image. Official API migration and advertising policy remain separate.
 
 The OpenClaw gateway (agent + internal cron + WhatsApp session) runs on **Railway**
 (project `openclaw-gateway` / service `gateway` / environment `production`, EU West).
@@ -380,7 +438,7 @@ that build is retired -- `Web connection closed during setup (status 403/405)`, 
 QR for a new link. `whatsapp-web-version.mjs` reads the live `client_revision` from
 `web.whatsapp.com/sw.js` at connect time, caches it for six hours, holds a failed
 lookup for a minute so a reconnect storm makes one request, and falls back to the
-upstream constant. `GENAIE_WHATSAPP_WEB_VERSION=0` restores upstream behaviour. The
+last successfully connected version, then the upstream constant. A rejected revision is excluded per account. `GENAIE_WHATSAPP_WEB_VERSION=0` restores upstream behaviour. The
 patch anchor is checked like the others, so an upstream rewrite fails visibly instead
 of silently leaving the stale version in place. The resolver logs
 `[whatsapp-version] opening WhatsApp Web sockets with revision <n>` once per
@@ -445,7 +503,7 @@ No new reconnect controller, timer, polling worker or watchdog setting is added.
 Audit files live on the persistent volume at
 `/home/joseph/.openclaw/runtime/whatsapp-health/events-YYYY-MM-DD.jsonl`. They contain
 UTC timestamp, accountId, deploymentId, runId, connectionId, event, reason,
-statusCode and planned. The journal is private (0600), retains 14 UTC days and is
+statusCode, planned, recovery deadlines, effective transport versions and the security profile. The journal is private (0600), retains 14 UTC days and is
 capped at 1 MiB per day; failure or a full journal never stops the gateway.
 `GENAIE_WHATSAPP_HEALTH_AUDIT=0` disables both adapter and supervisor audit writes.
 Authentication failures and session conflicts are not phone restriction notices.

@@ -63,6 +63,17 @@ def main():
     environment = dict(os.environ)
     environment.pop("OPENCLAW_HOME", None)
     environment["OPENCLAW_GATEWAY_TOKEN"] = environment.get("GATEWAY_AUTH_TOKEN", "")
+    try:
+        verified = subprocess.run(["node", "/usr/local/lib/genaie/whatsapp-transport.mjs"],
+                                  capture_output=True, text=True, check=True, timeout=15)
+        transport = json.loads(verified.stdout)
+        if transport.get("versions") != {"baileys": "7.0.2", "libsignal": "6.0.1"}:
+            raise ValueError("unexpected WhatsApp transport")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print(PREFIX + json.dumps({"ready": False,
+              "deploymentId": environment.get("RAILWAY_DEPLOYMENT_ID"),
+              "reason": "WhatsApp security verification failed"}), flush=True)
+        return
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         try:
@@ -70,6 +81,8 @@ def main():
                                     env=environment, capture_output=True, text=True,
                                     check=True, timeout=min(15, max(1, deadline - time.monotonic())))
             report = inspect(state, marker, json.loads(result.stdout), environment)
+            report["whatsappTransport"] = transport["versions"]
+            report["whatsappSecurityProfile"] = "patched-transport-v2"
             print(PREFIX + json.dumps(report), flush=True)
             if environment.get("GENAIE_OVERNIGHT_STANDBY") == "1":
                 # Unique private directory per container; never reuse an old boot's readiness.

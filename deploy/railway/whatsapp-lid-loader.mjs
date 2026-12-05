@@ -2,6 +2,8 @@
 // integrity-checked plugin captures without changing vendor files on disk.
 import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { createWhatsAppTransportResolver, rejectUnverifiedBaileysLoad } from './whatsapp-transport.mjs';
+import { noteVerifiedWhatsAppTransport } from './whatsapp-security.mjs';
 
 export const SUPPORTED_WHATSAPP_VERSION = '2026.9.9';
 const checkedPackages = new Set();
@@ -14,6 +16,7 @@ const ACTIONS_HELPER = new URL('./whatsapp-group-actions.mjs', import.meta.url).
 const TAKEOVER_HELPER = new URL('./whatsapp-human-takeover.mjs', import.meta.url).href;
 const WEB_VERSION_HELPER = new URL('./whatsapp-web-version.mjs', import.meta.url).href;
 const SECURITY_HELPER = new URL('./whatsapp-security.mjs', import.meta.url).href;
+const RECOVERY_HELPER = new URL('./whatsapp-recovery.mjs', import.meta.url).href;
 const CACHE_MARKER = '// GENAIE_WHATSAPP_EXPIRED_CACHE_CLEANUP_V1';
 const CACHE_START = '\t\tif (started || closed) return;\n\t\tstarted = true;\n\t\tconst listen = (event, listener) => {';
 const FROM = 'const from = group ? remoteJid : await socketSession.resolveInboundJid(remoteJid);';
@@ -133,6 +136,42 @@ export function patchWhatsAppHealthAudit(source) {
   return `${marker}\nimport { createWhatsAppHealthAudit as genaieCreateWhatsAppHealthAudit } from ${JSON.stringify(HEALTH_HELPER)};\n` + source;
 }
 
+// Keep operational hints aligned with credential-preserving terminal policy.
+export function patchWhatsAppRecoveryHints(source) {
+  const marker = '// GENAIE_WHATSAPP_RECOVERY_HINTS_V1';
+  if (source.includes(marker)) return source;
+  const replacements = [
+    ['else if (setupDecision.healthState === "conflict") runtime.error(',
+      'else if (setupDecision.healthState === "conflict") runtime.error("WhatsApp session conflict. Preserve credentials, resolve competing owners, then explicitly retry this account.");'],
+    ['else runtime.error(`WhatsApp Web connection closed during setup',
+      'else runtime.error("WhatsApp recovery stopped during setup. Review this account’s compatibility, restriction or storage status before retrying. Saved credentials retained.");'],
+    ['runtime.error(`WhatsApp Web connection closed (status ${decision.normalized.statusLabel}: session conflict)',
+      'runtime.error("WhatsApp session conflict. Preserve credentials, resolve competing owners, then explicitly retry this account.");'],
+  ];
+  for (const [anchor, replacement] of replacements) {
+    const lines = source.split('\n');
+    const matches = lines.map((line, index) => line.includes(anchor) ? index : -1).filter(index => index >= 0);
+    if (matches.length !== 1) throw new Error('WhatsApp recovery hint contract changed; review adapter before upgrading');
+    const index = matches[0], indentation = /^\s*/.exec(lines[index])[0];
+    lines[index] = indentation + replacement;
+    source = lines.join('\n');
+  }
+  return marker + '\n' + source;
+}
+
+export function patchWhatsAppLoginHints(source) {
+  const marker = '// GENAIE_WHATSAPP_LOGIN_HINTS_V1';
+  if (source.includes(marker)) return source;
+  const anchor = 'throw new Error("Session logged out; cache cleared. Re-run login.", { cause: result.error });';
+  const lines = source.split('\n');
+  const notices = lines.map((line, index) => line.includes('WhatsApp reported the session is logged out. Cleared cached web session;') ? index : -1).filter(index => index >= 0);
+  if (notices.length !== 1 || source.split(anchor).length !== 2) throw new Error('WhatsApp login diagnostic contract changed');
+  const index = notices[0];
+  lines[index] = /^\s*/.exec(lines[index])[0] + 'runtime.error(danger("WhatsApp authentication requires operator-assisted linking. Saved credentials are preserved; use the affected account’s explicit relink control."));';
+  return marker + '\n' + lines.join('\n').replace(anchor,
+    'throw new Error("Session logged out; saved credentials preserved. Operator-assisted linking required.", { cause: result.error });');
+}
+
 export function patchWhatsAppCacheCleanup(source) {
   if (source.includes(CACHE_MARKER)) return source;
   for (const contract of [
@@ -189,7 +228,7 @@ export function patchWhatsAppWebVersion(source) {
   const anchor = 'const { version } = await fetchLatestBaileysVersion();';
   if (source.split(anchor).length !== 2) throw new Error('WhatsApp web version contract changed; review adapter before upgrading');
   return `${marker}\nimport { createWhatsAppWebVersionResolver as genaieCreateWhatsAppWebVersionResolver } from ${JSON.stringify(WEB_VERSION_HELPER)};\nconst genaieResolveWhatsAppWebVersion = genaieCreateWhatsAppWebVersionResolver();\n` + source
-    .replace(anchor, 'const { version } = await genaieResolveWhatsAppWebVersion(fetchLatestBaileysVersion);');
+    .replace(anchor, 'const { version } = await genaieResolveWhatsAppWebVersion(fetchLatestBaileysVersion, { authDir });');
 }
 
 export function patchWhatsAppSocketSecurity(source) {
@@ -205,8 +244,59 @@ export function patchWhatsAppSocketSecurity(source) {
     .replace(end, end.replace('\n\t});', '\n\t}));'));
 }
 
+export function patchWhatsAppConnectionRecovery(source) {
+  const marker = '// GENAIE_WHATSAPP_CONNECTION_RECOVERY_V1';
+  if (source.includes(marker)) return source;
+  const replace = (anchor, replacement) => {
+    if (source.split(anchor).length !== 2) throw new Error('WhatsApp recovery contract changed; review adapter before upgrading');
+    source = source.replace(anchor, () => replacement);
+  };
+  const method = (start, end, replacement) => {
+    const first = source.indexOf(start), last = source.indexOf(end, first + start.length);
+    if (first < 0 || last < 0 || source.indexOf(start, first + 1) >= 0) throw new Error('WhatsApp recovery method contract changed');
+    source = source.slice(0, first) + replacement + source.slice(last);
+  };
+  replace('\t\tthis.authDir = params.authDir;', '\t\tthis.authDir = params.authDir;\n\t\tthis.genaieRecovery = genaieCreateWhatsAppRecovery({ accountId: this.accountId, authDir: this.authDir, refreshVersion: genaieRefreshWhatsAppWebVersion, audit: genaieCreateRecoveryAudit({ accountId: this.accountId }) });');
+  replace('\tasync openConnectionOwned(params) {\n\t\tawait this.ensureConnectionOwnership();', '\tasync openConnectionOwned(params) {\n\t\tawait this.ensureConnectionOwnership();\n\t\tawait this.genaieRecovery.beforeOpen({ sleep: this.sleep, signal: this.abortSignal });');
+  replace('\t\t\t\tauthDir: this.authDir,', '\t\t\t\tauthDir: this.authDir,\n\t\t\t\tgenaieAccountId: this.accountId,');
+  replace('\t\t\tconnection.unregisterTransportActivity = this.attachTransportActivityListener(sock);', '\t\t\tconnection.unregisterTransportActivity = this.attachTransportActivityListener(sock);\n\t\t\tthis.genaieRecovery.connected(genaieWhatsAppSecurityStatus());\n\t\t\tgenaieNoteWhatsAppWebVersionConnected({ authDir: this.authDir });\n\t\t\tconst genaieDetachTransport = connection.unregisterTransportActivity;\n\t\t\tconst genaieDetachRecovery = this.genaieRecovery.observeSocket(sock, reason => this.forceClose(reason));\n\t\t\tconnection.unregisterTransportActivity = () => { genaieDetachRecovery(); genaieDetachTransport?.(); };');
+  method('\tresolveCloseDecision(reason) {', '\n\tresolveSetupErrorDecision(error) {', `\tresolveCloseDecision(reason) {
+\t\tif (reason === "aborted" || this.isStopRequested()) return "aborted";
+\t\tconst normalized = this.normalizeCloseReason(reason);
+\t\tconst decision = this.genaieRecovery.failure({ statusCode: normalized.statusCode, isLoggedOut: normalized.isLoggedOut });
+\t\tthis.reconnectAttempts = decision.reconnectAttempts;
+\t\treturn { ...decision, normalized };
+\t}`);
+  method('\tresolveSetupErrorDecision(error) {', '\n\tconsumeReconnectAttempt() {', `\tresolveSetupErrorDecision(error) {
+\t\tif (this.isStopRequested()) return "aborted";
+\t\tconst decision = this.genaieRecovery.setupDecision(error, getStatusCode);
+\t\tif (decision) this.reconnectAttempts = decision.reconnectAttempts;
+\t\treturn decision;
+\t}`);
+  method('\tconsumeReconnectAttempt() {', '\n\tforceClose(reason) {', `\tconsumeReconnectAttempt() {
+\t\tconst decision = this.genaieRecovery.failure({ phase: "setup" });
+\t\tthis.reconnectAttempts = decision.reconnectAttempts;
+\t\treturn decision;
+\t}`);
+  replace('\t\t\tif (transportStaleForMs <= this.transportTimeoutMs && appSilentForMs <= appSilenceTimeoutMs) return;', '\t\t\tif (transportStaleForMs <= this.transportTimeoutMs) return;');
+  method('\t\tif (statusCode === LOGGED_OUT_STATUS) {', '\n\t\treturn {\n\t\t\toutcome: "failed",\n\t\t\tmessage: formatError(err),', `\t\tif (statusCode === LOGGED_OUT_STATUS) {
+\t\t\tcloseWaSocket(currentSock);
+\t\t\tgenaieNoteWhatsAppLogin(params.authDir, { statusCode: 401 });
+\t\t\treturn { outcome: "logged-out", statusCode: 401, message: "WhatsApp authentication requires operator-assisted linking; saved credentials preserved.", error: err };
+\t\t}`);
+  replace('\t\t\tif (restartKind === "post-pairing") postPairingRestarted = true;', '\t\t\tif (restartKind === "post-pairing") {\n\t\t\t\tawait params.waitForCredentialPersistence?.();\n\t\t\t\tthrowIfCredentialPersistenceFailed(params.getCredentialPersistenceFailure);\n\t\t\t\tif (await waitForCredsSaveQueueWithTimeout(params.authDir) === "timed_out") throw new WhatsAppAuthUnstableError("WhatsApp credentials are still saving; retry linking later.");\n\t\t\t\tpostPairingRestarted = true;\n\t\t\t}');
+  replace('\t\treturn {\n\t\t\toutcome: "connected",', '\t\tgenaieNoteWhatsAppLogin(params.authDir);\n\t\treturn {\n\t\t\toutcome: "connected",');
+  return `${marker}\nimport { createWhatsAppRecovery as genaieCreateWhatsAppRecovery, noteWhatsAppLogin as genaieNoteWhatsAppLogin } from ${JSON.stringify(RECOVERY_HELPER)};\nimport { requestWhatsAppWebVersionRefresh as genaieRefreshWhatsAppWebVersion, noteWhatsAppWebVersionConnected as genaieNoteWhatsAppWebVersionConnected } from ${JSON.stringify(WEB_VERSION_HELPER)};\nimport { createWhatsAppHealthAudit as genaieCreateRecoveryAudit } from ${JSON.stringify(HEALTH_HELPER)};\nimport { whatsAppSecurityStatus as genaieWhatsAppSecurityStatus } from ${JSON.stringify(SECURITY_HELPER)};\n` + source;
+}
+
+const LOADER_KEY = Symbol.for('genaie.whatsapp.compatibility-loader');
+const LOADER_PROFILE = `${SUPPORTED_WHATSAPP_VERSION}:patched-transport-v2`;
+if (globalThis[LOADER_KEY] && globalThis[LOADER_KEY] !== LOADER_PROFILE) throw new Error('Conflicting WhatsApp security loaders');
+if (!globalThis[LOADER_KEY]) {
 registerHooks({
+  resolve: createWhatsAppTransportResolver({ verified: noteVerifiedWhatsAppTransport }),
   load(url, context, nextLoad) {
+    rejectUnverifiedBaileysLoad(url);
     const result = nextLoad(url, context);
     if (result.format !== 'module' || !url.includes('/@openclaw/whatsapp/')) return result;
     const packageUrl = url.slice(0, url.indexOf('/@openclaw/whatsapp/') + '/@openclaw/whatsapp/'.length);
@@ -218,11 +308,11 @@ registerHooks({
     const source = typeof result.source === 'string' ? result.source : new TextDecoder().decode(result.source);
     const socketModule = /\/socket-close-[^/]+\.mjs$/.test(url);
     if (/\bmakeWASocket\s*\(/.test(source) && !socketModule) throw new Error('WhatsApp security configuration error: unexpected socket factory; refusing an unprotected socket');
-    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : socketModule ? patchWhatsAppSocketSecurity : null;
+    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : socketModule ? patchWhatsAppSocketSecurity : source.includes('var WhatsAppConnectionController = class {') ? patchWhatsAppConnectionRecovery : /\/login-[^/]+\.mjs$/.test(url) && source.includes('Session logged out; cache cleared. Re-run login.') ? patchWhatsAppLoginHints : null;
     if (!patch) return result;
     let patched = patch(source);
     if (socketModule && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0') patched = patchWhatsAppWebVersion(patched);
-    if (patch === patchWhatsAppMonitor) patched = patchWhatsAppHealthAudit(patched);
+    if (patch === patchWhatsAppMonitor) patched = patchWhatsAppRecoveryHints(patchWhatsAppHealthAudit(patched));
     if (patch === patchWhatsAppMonitor && process.env.GENAIE_GROUP_ACTIVITY !== '0') {
       try { patched = patchWhatsAppGroupActivity(patched); }
       catch { console.warn('[whatsapp-activity] collection integration unavailable; review adapter compatibility'); }
@@ -243,3 +333,5 @@ registerHooks({
     return { ...result, source: patched };
   },
 });
+globalThis[LOADER_KEY] = LOADER_PROFILE;
+}

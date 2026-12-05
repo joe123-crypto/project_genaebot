@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const EVENTS = new Set(['connect_attempt', 'connected', 'setup_failure', 'disconnected', 'watchdog', 'stopped']);
+const EVENTS = new Set(['connect_attempt', 'connected', 'setup_failure', 'disconnected', 'watchdog', 'stopped', 'recovery']);
 const REASONS = new Set(['transport-inactive', 'app-silent', 'logged-out', 'conflict', 'reconnecting',
-  'connected', 'stopped', 'unknown', 'authentication', 'transport', 'shutdown']);
+  'connected', 'stopped', 'unknown', 'authentication', 'transport', 'shutdown', 'restricted', 'cooldown',
+  'auth_required', 'conflict', 'compatibility_error', 'retrying', 'unavailable']);
 const RETENTION_MS = 14 * 86400_000;
 const MAX_DAY_BYTES = 1024 * 1024;
 const identifier = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value) ? value : null;
+const version = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
 
 export function createWhatsAppHealthAudit({ accountId, runId,
   root = process.env.OPENCLAW_STATE_DIR || path.join(os.homedir(), '.openclaw'),
@@ -37,7 +39,11 @@ export function createWhatsAppHealthAudit({ accountId, runId,
       const record = { timestamp: date.toISOString(), accountId: identifier(accountId),
         deploymentId: identifier(environment.RAILWAY_DEPLOYMENT_ID), runId: identifier(runId),
         connectionId: identifier(input.connectionId), event: input.event, reason, statusCode,
-        planned: input.planned === true };
+        planned: input.planned === true,
+        nextRetryAt: Number.isFinite(input.nextRetryAt) && input.nextRetryAt >= 0 && input.nextRetryAt <= 8_640_000_000_000_000
+          ? new Date(input.nextRetryAt).toISOString() : null,
+        baileysVersion: version(input.baileysVersion), libsignalVersion: version(input.libsignalVersion),
+        securityProfile: ['patched-transport-v2', 'retry-mitigation-v1'].includes(input.securityProfile) ? input.securityProfile : null };
       const file = path.join(directory, `events-${day}.jsonl`);
       const line = JSON.stringify(record) + '\n';
       const fd = fs.openSync(file, 'a', 0o600);

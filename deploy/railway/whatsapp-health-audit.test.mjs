@@ -36,6 +36,18 @@ test('journal records account lifecycle and excludes untrusted payloads', (t) =>
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
 
+test('recovery decisions include sanitized transport versions and retry deadlines', t => {
+  const f = journal(t);
+  f.write({ event: 'recovery', reason: 'cooldown', statusCode: 500, nextRetryAt: Date.parse('2026-11-04T09:15:00Z'),
+    baileysVersion: '7.0.2', libsignalVersion: '6.0.1', securityProfile: 'patched-transport-v2', error: 'private detail' });
+  const [record] = f.records();
+  assert.equal(record.nextRetryAt, '2026-11-04T09:15:00.000Z');
+  assert.equal(record.baileysVersion, '7.0.2');
+  assert.equal(record.libsignalVersion, '6.0.1');
+  assert.equal(record.securityProfile, 'patched-transport-v2');
+  assert.doesNotMatch(JSON.stringify(record), /private detail/);
+});
+
 test('retention prunes only dated audit files and limits daily storage', (t) => {
   const f = journal(t, { maxDayBytes: 500 });
   fs.mkdirSync(f.directory, { recursive: true });

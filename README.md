@@ -7,8 +7,11 @@ sanitized config template.
 
 WhatsApp's pinned adapter now requires the GHSA-mchp-4q3r-rw7m retry mitigation
 on every socket: received messages cannot be supplied by either retry cache.
-Authentication and group metadata are preserved; retransmission support is
-temporarily reduced. See [security verification and rollout](deploy/railway/README.md#required-whatsapp-retry-security-mitigation).
+Authentication and group metadata are preserved. The image owns locked official
+Baileys 7.0.2 / libsignal 6.0.1 dependencies, restores their outbound-only retry
+cache after integrity verification, and keeps the adapter fallback disabled.
+The native account controller owns durable bounded recovery and restriction
+fences; quiet accounts with healthy transport remain connected. See [security verification and rollout](deploy/railway/README.md#required-whatsapp-retry-security-mitigation).
 
 OpenClaw upgrades replace package-managed files. The image applies one guarded,
 version-specific catalog-worker patch; it is disabled by default and requires

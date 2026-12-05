@@ -1388,6 +1388,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     click_store = campaign_clicks.ClickStore() if click_base else None
     group_config = source["membership"].get("groups") or {}
     import group_roster
+    import whatsapp_recovery
+    recovery_env = source.get("rosterEnv")
     def runtime_group(jid):
         live_membership, _ = group_roster.resolve(source.get("savedMembership", source["membership"]), source.get("rosterEnv"))
         return live_membership["groups"].get(jid)
@@ -1407,8 +1409,12 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         # Resolve only local runtime state after sleeping. The operator config
         # stays fixed for this run, but group presence and routing never do.
         live_group = runtime_group(jid)
+        members = (live_group or {}).get("memberAccounts") or (live_group or {}).get("postingAccounts") or []
+        if whatsapp_recovery.restriction_blocks_group(members, recovery_env, jid=jid):
+            deferred += 1
+            continue
         candidates = [] if live_group is None else [a for a in live_group.get("postingAccounts", [])
-                                                    if a not in unavailable]
+                                                    if a not in unavailable and whatsapp_recovery.state(a, recovery_env) == "healthy"]
         live_status = check_accounts(set(candidates)) if candidates else {}
         candidates = [a for a in candidates if live_status.get(a) is True]
         # Local lease decides whether a deliberately paused member can send.
@@ -1464,6 +1470,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                               account=account)
         attempted += 1
         if not ok and is_account_limited(out):
+            whatsapp_recovery.record_restriction(account, recovery_env, jid=jid)
             # WhatsApp is limiting this line (see ACCOUNT_LIMIT_MARKERS): stop
             # sending from it now. This group and the account's remaining ones are
             # not marked sent; other accounts keep their turn.

@@ -329,3 +329,37 @@ test('lost logout acknowledgement cannot proceed to forgetting an account', asyn
   assert.equal(f.config().channels.whatsapp.accounts.ads.enabled, false);
   assert.ok(f.config().channels.whatsapp.accounts.ads);
 });
+
+test('recovery restarts only the affected enabled account without touching credentials or configuration', async () => {
+  const requests = [];
+  const f = fixture({ recoveryStatus: () => ({ state: 'cooldown' }), retryRecovery: (...args) => requests.push(args) });
+  await f.controller.dispatch({ action: 'recover', accountId: 'ads' });
+  assert.deepEqual(requests, [['ads', { reviewed: false }]]);
+  assert.deepEqual(f.calls.filter(c => ['channels.stop', 'channels.start'].includes(c.method)).map(c => [c.method, c.params.accountId]),
+    [['channels.stop', 'ads'], ['channels.start', 'ads']]);
+  assert.equal(f.calls.some(c => ['config.set', 'channels.logout', 'web.login.start'].includes(c.method)), false);
+  assert.equal(f.states.default.connected, true);
+});
+
+test('reviewing recovery on a paused account preserves its deliberate stopped state', async () => {
+  const requests = [];
+  const f = fixture({ accounts: { ads: { enabled: false } }, states: { ads: { linked: true, running: false, connected: false } },
+    recoveryStatus: () => ({ state: 'restricted' }), retryRecovery: (...args) => requests.push(args) });
+  await assert.rejects(f.controller.dispatch({ action: 'recover', accountId: 'ads' }), /Review the WhatsApp restriction/);
+  await f.controller.dispatch({ action: 'recover', accountId: 'ads', reviewed: true });
+  assert.deepEqual(requests, [['ads', { reviewed: true }]]);
+  assert.equal(f.config().channels.whatsapp.accounts.ads.enabled, false);
+  assert.equal(f.calls.some(c => ['channels.start', 'channels.stop', 'config.set', 'channels.logout'].includes(c.method)), false);
+});
+
+test('authentication, kill switch and surviving native pairing block recovery', async () => {
+  for (const options of [{ recoveryStatus: () => ({ state: 'auth_required' }) }, { killSwitch: true }]) {
+    const f = fixture({ ...options, retryRecovery: () => assert.fail('must not request recovery') });
+    await assert.rejects(f.controller.dispatch({ action: 'recover', accountId: 'default' }));
+    assert.equal(f.calls.some(c => c.method === 'channels.stop'), false);
+  }
+  const f = fixture({ nativePairing: true, recoveryStatus: () => ({ state: 'retrying' }), retryRecovery: () => assert.fail('must not interrupt pairing') });
+  f.pairing.add('ads');
+  await assert.rejects(f.controller.dispatch({ action: 'recover', accountId: 'ads' }), /pairing is still active/);
+  assert.equal(f.calls.some(c => c.method === 'channels.stop'), false);
+});

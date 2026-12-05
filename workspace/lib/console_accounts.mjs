@@ -8,6 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCampaignGatewayClient } from './gateway_campaign.mjs';
+import { publicWhatsAppRecovery, requestWhatsAppRecovery } from './whatsapp_recovery.mjs';
 
 export const ACCOUNT_ID = /^(?!__proto__$|constructor$|prototype$)[a-z0-9][a-z0-9_-]{0,63}$/;
 const METHODS = new Set(['config.get', 'config.set', 'channels.status', 'channels.start',
@@ -117,7 +118,8 @@ export async function publishRosterControl(accountId, state, identity) {
   await rename(temporary, filename);
 }
 
-export function createAccountController(gateway, { now = Date.now, killSwitch = false, readIdentity = readAccountIdentity, publishRoster = publishRosterControl } = {}) {
+export function createAccountController(gateway, { now = Date.now, killSwitch = false, readIdentity = readAccountIdentity,
+  publishRoster = publishRosterControl, recoveryStatus = publicWhatsAppRecovery, retryRecovery = requestWhatsAppRecovery } = {}) {
   const sessions = new Map();
   const params = (accountId) => ({ channel: 'whatsapp', accountId });
   async function snapshot() {
@@ -208,6 +210,7 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         startBlockedReason: id === 'default' && killSwitch ? 'REPLIES_DISABLED prevents starting this account.' :
           snap.config.channels?.whatsapp?.enabled === false ? 'WhatsApp is disabled in gateway configuration.' : null,
         hasError: Boolean(row?.lastError), pairingSessionId: activeSession(id)?.id ?? null,
+        recovery: recoveryStatus(id),
       };
     })) };
   }
@@ -336,7 +339,7 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         }
         throw new ControlError(409, 'Line removal is saved; gateway configuration is still being applied. Retry Delete line shortly.');
       }
-      if (!['link', 'unlink', 'pause', 'start'].includes(action)) throw new ControlError(400, 'Unsupported account action.');
+      if (!['link', 'unlink', 'pause', 'start', 'recover'].includes(action)) throw new ControlError(400, 'Unsupported account action.');
       const pending = activeSession(accountId);
       if (pending) {
         if (action === 'link') return publicSession(pending);
@@ -361,16 +364,38 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         } catch (error) { session.state = 'failed'; throw error; }
       }
       requireAccount(snap.config, accountId);
-      if (action === 'start') checkStart(snap.config, accountId);
-      // The gateway owns QR sockets, so they can survive this API process.
-      // Probe its existing login before changing state; never initiate a new one.
+      if (action === 'start' || action === 'recover') checkStart(snap.config, accountId);
+      // Native QR sessions can outlive this API process. Never interrupt them.
       const login = await gateway.request('web.login.wait', { ...params(accountId), timeoutMs: 1000 });
       if (!login.connected && !/no active .*login|expired|failed|ended without|logged out/i.test(login.message ?? '')) {
         throw new ControlError(409, 'WhatsApp pairing is still active. Continue linking or wait up to three minutes for it to expire.');
       }
+      if (action === 'recover') {
+        checkStart(snap.config, accountId);
+        const paused = snap.config.channels.whatsapp.accounts?.[accountId]?.enabled === false;
+        if (input.reviewed !== undefined && typeof input.reviewed !== 'boolean') throw new ControlError(400, 'Invalid recovery request.');
+        const recovery = recoveryStatus(accountId);
+        if (recovery.state === 'auth_required') throw new ControlError(409, 'WhatsApp authentication requires Link; recovery preserves the saved login.');
+        if (recovery.state === 'restricted' && input.reviewed !== true) throw new ControlError(409, 'Review the WhatsApp restriction before resuming this account.');
+        if (recovery.state === 'healthy' && (await status()).accounts.find(a => a.id === accountId)?.connected) return status();
+        try { retryRecovery(accountId, { reviewed: input.reviewed === true }); }
+        catch { throw new ControlError(409, 'Recovery is blocked. Review this account’s recovery status before retrying.'); }
+        if (paused) return status();
+        const stopped = await gateway.request('channels.stop', params(accountId));
+        if (!stopped.stopped) throw new ControlError(502, 'Recovery stop could not be confirmed. Refresh status before retrying.');
+        const started = await gateway.request('channels.start', params(accountId));
+        if (!started.started) throw new ControlError(502, 'Recovery start could not be confirmed. Refresh status before retrying.');
+        return status();
+      }
       if (action === 'start') {
         const current = (await status()).accounts.find((a) => a.id === accountId);
         if (current?.linked !== true) throw new ControlError(409, 'This account needs a WhatsApp login. Use Link.');
+        const recovery = recoveryStatus(accountId);
+        if (['auth_required', 'unavailable'].includes(recovery.state) || recovery.state === 'restricted' && recovery.operatorAction !== 'start') throw new ControlError(409, 'Starting is blocked. Review this account’s recovery status first.');
+        if (recovery.state !== 'healthy' && recovery.operatorAction !== 'start') {
+          try { retryRecovery(accountId); }
+          catch { throw new ControlError(409, 'Recovery state is unavailable. Refresh status before retrying.'); }
+        }
         // An idempotent Start may keep the existing socket. Do not invalidate
         // that generation and then wait for a reconnect that will never occur.
         if (current?.connected !== true) await publishRoster(accountId, 'starting', await readIdentity(snap.config, accountId));
