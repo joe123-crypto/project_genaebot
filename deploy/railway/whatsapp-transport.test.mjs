@@ -11,6 +11,7 @@ import { createWhatsAppTransportResolver, inspectWhatsAppTransport } from './wha
 import { noteVerifiedWhatsAppTransport, secureWhatsAppSocketOptions } from './whatsapp-security.mjs';
 
 const root = process.env.GENAIE_WHATSAPP_TRANSPORT_ROOT;
+const adapterRoot = process.env.GENAIE_WHATSAPP_ROOT;
 if (process.env.GENAIE_REQUIRE_INTEGRATION === '1' && !root) throw new Error('Verified transport is required for installed-runtime security tests');
 
 test('transport verification detects changed package bytes', { skip: !root }, t => {
@@ -42,6 +43,23 @@ test('live and captured adapter imports resolve to the same pinned image depende
   const options = secureWhatsAppSocketOptions({ getMessage: async () => ({ conversation: 'unverified' }) });
   assert.equal(options.enableRecentMessageCache, true, 'only a verified patched transport may use its outbound cache');
   assert.equal(await options.getMessage({ fromMe: true }), undefined);
+});
+
+test('every published adapter Baileys import is exported by the resolved transport', { skip: !root || !adapterRoot }, async () => {
+  const resolve = createWhatsAppTransportResolver({ root });
+  let checked = 0;
+  for (const relative of fs.readdirSync(path.join(adapterRoot, 'dist'), { recursive: true })) {
+    if (!relative.endsWith('.mjs')) continue;
+    const source = fs.readFileSync(path.join(adapterRoot, 'dist', relative), 'utf8');
+    for (const [, bindings, specifier] of source.matchAll(/^import (.+) from ["'](baileys(?:\/[^"']*)?)["'];/gm)) {
+      const { url } = resolve(specifier, { parentURL: `file:///installed/node_modules/@openclaw/whatsapp/dist/${relative}` },
+        () => { throw new Error('unverified resolution'); });
+      const imported = await import(url);
+      const names = bindings.startsWith('{') ? bindings.slice(1, -1).split(',').map(x => x.trim().split(/\s+as\s+/)[0]) : ['default'];
+      for (const name of names) { assert.ok(name in imported, `${relative}: ${specifier} has no ${name}`); checked++; }
+    }
+  }
+  assert.ok(checked >= 20, 'review the compiled adapter import layout');
 });
 
 test('registered image loader activates protected outbound caching for every socket mode and capture',
