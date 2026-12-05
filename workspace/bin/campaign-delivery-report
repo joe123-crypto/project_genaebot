@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Read-only baseline/trial timing report; ISO timestamps must include a zone."""
+import argparse
+import datetime
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import campaign_delivery
+
+
+def timestamp(value):
+    try:
+        at = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            raise ValueError()
+        return at.timestamp()
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use an ISO timestamp with an explicit timezone.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--from", dest="since", type=timestamp, required=True)
+    parser.add_argument("--to", dest="until", type=timestamp, required=True)
+    args = parser.parse_args()
+    if args.until <= args.since:
+        parser.error("--to must be later than --from")
+    print(json.dumps(campaign_delivery.Store().comparison(args.since, args.until), indent=2))

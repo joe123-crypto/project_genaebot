@@ -77,6 +77,11 @@ def validate_definition(slug, data, env=None):
     need(isinstance(data.get("name"), str) and 0 < len(data["name"].strip()) <= 120, "enter a campaign name (at most 120 characters)")
     need(type(data.get("enabled")) is bool, "enabled must be boolean")
     need(type(data.get("trackClicks", True)) is bool, "trackClicks must be boolean")
+    import campaign_delivery
+    try:
+        campaign_delivery.mode(data)
+    except ValueError as ex:
+        raise writer.WriteRefused(str(ex))
     captions = data.get("captions")
     need(isinstance(captions, list) and captions and all(isinstance(text, str) and text.strip() for text in captions), "keep at least one nonblank caption")
     # A campaign may be created with no schedule at all: it exists, it has copy,
@@ -140,7 +145,7 @@ def validate_tracking(tracking):
 def validate(data, env=None):
     need(isinstance(data, dict), "campaign must be an object")
     allowed = {"requestId", "slug", "name", "enabled", "captions", "images", "schedule", "groups",
-               "tracking", "trackClicks", "comment", "weeklyComment", "timeoutSeconds", "failureAlertTo", "actor"}
+               "tracking", "trackClicks", "deliveryMode", "comment", "weeklyComment", "timeoutSeconds", "failureAlertTo", "actor"}
     need(not set(data) - allowed, "campaign has unexpected fields")
     need(len(json.dumps(data).encode()) <= MAX_REQUEST, "campaign configuration exceeds 60 KiB")
     need(isinstance(data.get("requestId"), str) and re.fullmatch(r"[a-f0-9-]{36}", data["requestId"]), "invalid request ID")
@@ -330,7 +335,7 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
         # job for an empty map -- exactly what an unscheduled campaign wants.
         timing = {"schedule": data["schedule"]} if data.get("schedule") is not None else {"scheduleEntries": {}}
         campaign = {"kind": "console", "name": data["name"].strip(), "enabled": data["enabled"],
-                    "captions": data["captions"], **timing, "tracking": data.get("tracking", {}), "trackClicks": data.get("trackClicks", True),
+                    "captions": data["captions"], **timing, "tracking": data.get("tracking", {}), "deliveryMode": data.get("deliveryMode", "standard"), "trackClicks": data.get("trackClicks", True),
                     "comment": data.get("comment", ""), "weekly_comment": data.get("weeklyComment", ""),
                     # Derived from the groups, never the form: an older console
                     # still sends its own figure, and it is not what the run needs.
@@ -363,9 +368,12 @@ def create(data, store, env=None, verify=verify_image, reconcile=None):
             docs.append(("groups", jid, group, jid in group_docs))
             group_audit_id, group_audit = writer.audit_document(data.get("actor"), "groups", jid, group_docs.get(jid), group)
             docs.append(("audit", group_audit_id, group_audit, False))
-        membership, _, undecodable = config.assemble(raw)
+        membership, enabled, undecodable = config.assemble(raw)
         _, report = config.quarantine(membership, undecodable)
         need(not any(selection["jid"] in report.get("quarantined", {}) for selection in data["groups"]), "a group assignment failed the bot validator")
+        if campaign.get("deliveryMode") == "spread":
+            import campaign_delivery
+            campaign["timeoutSeconds"] = campaign_delivery.timeout_seconds(slug, membership, enabled)
         audit_id, audit = writer.audit_document(data.get("actor"), "campaigns", slug, None, campaign)
         audit["assignments"] = data["groups"]
         docs.extend(("assets", "%s-%d" % (slug, index + 1), image_entry(slug, image, index), False) for index, image in enumerate(data["images"]))
@@ -558,7 +566,7 @@ def sync_run_timeouts(store):
     Lowering is as safe as raising: the gateway reads a job's timeout when a run
     starts, so an edit never shortens a run already in progress."""
     raw = {collection: store.list(collection) for collection in config.COLLECTIONS}
-    membership, _, undecodable = config.assemble(raw)
+    membership, enabled, undecodable = config.assemble(raw)
     clean, _ = config.quarantine(membership, undecodable)
     changed = []
     for slug, fields in raw["campaigns"]:
@@ -568,6 +576,9 @@ def sync_run_timeouts(store):
         daily, weekly = promo_membership.groups_for_promo(clean, slug)
         count = len(daily) + len(weekly)
         wanted = run_timeout(count)
+        if doc.get("deliveryMode") == "spread":
+            import campaign_delivery
+            wanted = campaign_delivery.timeout_seconds(slug, clean, enabled)
         if doc.get("timeoutSeconds") == wanted:
             continue
         set_run_timeout(slug, store, wanted)
@@ -742,6 +753,7 @@ def records(membership, day, switches=None, only_slug=None):
                        "cron": cron_expression(timing) if timing else "", "hour": hour, "minute": minute,
                        "scheduleMinutes": schedule_minutes(campaign, day), "timezone": (timing or {}).get("timezone", "Africa/Harare"),
                        "failureAlertTo": campaign.get("failureAlertTo", ""),
+                       "deliveryMode": campaign.get("deliveryMode", "standard"),
                        "timeoutSeconds": campaign["timeoutSeconds"], "captions": campaign["captions"], "tracking": campaign.get("tracking", {}), "trackClicks": campaign.get("trackClicks", True),
                        "images": [image["filename"] for image in campaign["images"]],
                        "targetCount": len(daily) + len(weekly), "weeklyCount": len(weekly), "accounts": accounts,
@@ -765,6 +777,7 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
         return 0
     now = now or dt.datetime.now(dt.timezone.utc)
     entry_id = os.environ.get("GENAIE_SCHEDULE_ENTRY", "primary")
+    need(SLUG.fullmatch(entry_id) is not None, "invalid schedule entry ID")
     entry = campaign.get("scheduleEntries", {}).get(entry_id)
     # A campaign with no schedule and no named entry was never asked to post
     # anything: there is no day to check it against. Reachable from a stale
@@ -778,9 +791,17 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
     # baked files to fall back to, and a missing asset must never change rotation.
     paths = [(ensure or ad_assets.ensure)(image_entry(slug, image, index))
              for index, image in enumerate(campaign["images"])]
+    delivery_source = None
+    if any(doc.get("deliveryMode") == "spread" for doc in source["membership"].get("promos", {}).values()):
+        delivery_source = (resolve or promo_config.resolve)(None)
     state = state_directory(slug, campaign)
     state.mkdir(parents=True, exist_ok=True)
-    with (state / "run.lock").open("a") as lock:
+    # Spread windows may overlap other entries (or the next day's occurrence).
+    # The durable plan owns per-target idempotency; ordinary runs keep their
+    # original campaign-wide exclusion lock.
+    occurrence_date = os.environ.get("GENAIE_SCHEDULE_DAY") or str(now.astimezone(ZoneInfo("Africa/Harare")).date())
+    lock_name = "run-%s-%s.lock" % (entry_id, occurrence_date) if campaign.get("deliveryMode") == "spread" else "run.lock"
+    with (state / lock_name).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -788,4 +809,5 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
         return (broadcast or promo_broadcast.broadcast)(text=campaign["captions"], image=paths, text_only=not campaign["images"],
                     state_file=str(state / "state.json"),
                     tracking=campaign.get("tracking") or None, track_clicks=campaign.get("trackClicks", True), promo_name=slug + "-promo", argv=argv or [],
-                    cron_timeout=campaign["timeoutSeconds"], run_day=day, cap_day=now.astimezone(ZoneInfo("Africa/Harare")).date(), resolve_config=lambda *args, **kwargs: source)
+                    cron_timeout=campaign["timeoutSeconds"], run_day=day, cap_day=now.astimezone(ZoneInfo("Africa/Harare")).date(), resolve_config=lambda *args, **kwargs: source,
+                    delivery_source=delivery_source)

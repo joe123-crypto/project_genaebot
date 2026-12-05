@@ -53,7 +53,7 @@ PREVIEW_KEYS = {
 }
 CAMPAIGN_KEYS = {
     "slug", "name", "cron", "hour", "minute", "timezone",
-    "failureAlertTo", "timeoutSeconds", "captions", "tracking", "trackClicks",
+    "failureAlertTo", "timeoutSeconds", "captions", "tracking", "trackClicks", "deliveryMode",
     "images", "assets", "targetCount", "weeklyCount", "accounts", "source",
     "error", "enabled", "storeEnabled", "cronEnabled", "scheduleMinutes", "scheduleEdit",
     "jobName", "scheduleStatus", "scheduleEntries",

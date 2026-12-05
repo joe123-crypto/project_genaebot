@@ -353,7 +353,7 @@ def asset_entries(slug):
             for entry in asset_catalogue()["campaigns"].get(slug, [])]
 
 
-def campaign_records(day, only_slug=None, include_assets=True):
+def campaign_records(day, only_slug=None, include_assets=True, delivery_env=None):
     """Every campaign, from the store. There is no second kind any more: the ten
     that kept their copy in a post script and their schedule in a committed
     manifest are data-defined like the rest, so a record is built once, from one
@@ -369,6 +369,20 @@ def campaign_records(day, only_slug=None, include_assets=True):
         doc = {**(m.get("promos") or {}).get(row["slug"], {}), "enabled": row["storeEnabled"]}
         row["assets"] = asset_entries(row["slug"]) if include_assets else []
         row.update(console_schedule.read_fields(doc, day, row["slug"]))
+        import campaign_delivery
+        workload = resolved()
+        if _CAMPAIGN_SCOPE and doc.get("deliveryMode") == "spread":
+            workload = promo_config.resolve(None)
+        for entry in row.get("scheduleEntries", []):
+            if entry.get("occursOnDate", True):
+                entry.update(campaign_delivery.read_fields(row["slug"], entry["entryId"], day,
+                             workload["membership"], workload["switches"], delivery_env))
+        shown = next((entry for entry in row.get("scheduleEntries", []) if entry.get("delivery")), None)
+        if shown:
+            row["delivery"] = shown["delivery"]
+        elif row.get("scheduleMinutes") is not None:
+            row.update(campaign_delivery.read_fields(row["slug"], "primary", day,
+                       workload["membership"], workload["switches"], delivery_env))
     records.sort(key=lambda row: (row["hour"] if row["hour"] is not None else 99, row["minute"] or 0))
     return records
 
@@ -576,6 +590,7 @@ def write_capabilities():
         "fields": dict((collection, list(names))
                        for collection, names in operator_writer.EDITABLE.items()),
         "delete": list(operator_writer.DELETABLE),
+        "spreadDelivery": {"version": 1, "edit": True},
         "campaignDeletion": __import__("campaign_deletion").capability(),
         "scheduleEditing": {"edit": os.path.isfile(str(Path(__file__).with_name("console-schedule"))),
                             "entries": os.path.isfile(str(Path(__file__).with_name("run-schedule-entry"))),

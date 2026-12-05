@@ -38,6 +38,27 @@ class LiveIndexTests(Harness):
         self.addCleanup(view.close)
         return view
 
+    def test_spread_schedule_has_per_entry_windows_without_firestore_reads(self):
+        import campaign_delivery
+        self.seed()
+        doc = config.decode_fields(self.firestore.store["campaigns"]["cv"])
+        doc.update(deliveryMode="spread", enabled=True, scheduleStatus="ready")
+        doc["scheduleEntries"] = {
+            key: {"cron": cron, "timezone": "Africa/Harare", "paused": False, "deleted": False, "skipDates": []}
+            for key, cron in (("primary", "5 9 * * *"), ("late", "55 23 * * *"))}
+        self.index.publish([("campaigns", "cv", config.encode_fields(doc))], "2026-11-10T10:01:00Z", {})
+        view = api.LiveViews(Path(__file__).resolve().parents[1] / "bin/console-read", self.env, index=self.index)
+        self.addCleanup(view.close)
+        with patch.object(config, "fetch", side_effect=AssertionError("Firestore fetch")), \
+             patch.object(config, "get_document", side_effect=AssertionError("Firestore point read")):
+            response = view.handle("schedule", "")
+        slots = [row for row in response["slots"] if row["slug"] == "cv"]
+        self.assertEqual(len(slots), 2)
+        self.assertNotEqual(slots[0]["delivery"]["occurrence"], slots[1]["delivery"]["occurrence"])
+        self.assertTrue(all(row["delivery"]["windowSeconds"] >= 3600 for row in slots))
+        self.assertEqual(response["writes"]["spreadDelivery"]["version"], 1)
+        self.assertFalse(campaign_delivery.Store(self.env).path.exists())
+
     def test_bootstrap_is_unavailable_until_atomic_publish_and_survives_restart(self):
         with self.assertRaises(live.NotReady):
             self.index.snapshot()

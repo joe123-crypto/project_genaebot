@@ -100,7 +100,7 @@ class LiveViews:
             None, env=self.env, config_loader=lambda *args, **kwargs: config,
             roster_resolver=lambda *args, **kwargs: (projected, roster), err=io.StringIO())
         groups = bridge.group_rows(day)
-        campaigns = bridge.campaign_records(day, include_assets=False)
+        campaigns = bridge.campaign_records(day, include_assets=False, delivery_env=self.env)
         # Summaries use only streamed asset metadata, never a catalogue query.
         # List copy stays a count, not downloaded captions.
         for row in campaigns:
@@ -210,6 +210,8 @@ class LiveViews:
                 slots = [{"slug": row["slug"], "name": row["name"],
                           "minutes": row.get("scheduleMinutes", (row["hour"] or 0) * 60 + (row["minute"] or 0)),
                           "targetCount": row["targetCount"], "accounts": row["accounts"],
+                          "deliveryMode": row.get("deliveryMode", "standard"),
+                          **({"delivery": row["delivery"]} if row.get("delivery") else {}),
                           **({"scheduleEdit": row["scheduleEdit"]} if row.get("scheduleEdit") else {})}
                          for row in model["campaigns"] if row["enabled"] and row["hour"] is not None and row.get("scheduleMinutes", 0) is not None]
                 for slot in slots:
@@ -218,7 +220,7 @@ class LiveViews:
                 for row in model["campaigns"]:
                     if "scheduleEntries" in row:
                         for entry in row["scheduleEntries"]:
-                            independent.append({**entry, "slug": row["slug"], "name": row["name"], "targetCount": row["targetCount"], "accounts": row["accounts"]})
+                            independent.append({**entry, "slug": row["slug"], "name": row["name"], "targetCount": row["targetCount"], "accounts": row["accounts"], "deliveryMode": row.get("deliveryMode", "standard")})
                     else:
                         independent.extend(slot for slot in slots if slot["slug"] == row["slug"])
                 slots = independent

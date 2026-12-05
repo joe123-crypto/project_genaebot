@@ -55,6 +55,7 @@ The ad images come from Cloudflare R2, fetched and verified before the first
 send; the caller hands this module local paths (see :mod:`ad_assets`).
 """
 
+import datetime as dt
 import os
 import sys
 import json
@@ -68,6 +69,7 @@ import subprocess
 import urllib.parse
 from datetime import date
 from functools import partial
+from zoneinfo import ZoneInfo
 
 import json_store
 from gateway_campaign import active_client, campaign_transport
@@ -1118,7 +1120,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
               send_delay_min=None, send_delay_max=None, rng=None, sleep=None,
               cron_timeout=None, start_jitter=None,
               caps=_PROBE_CAPS, account_status=None,
-              resolve_config=None, run_day=None, cap_day=None, text_only=False):
+              resolve_config=None, run_day=None, cap_day=None, text_only=False,
+              delivery_store=None, delivery_source=None, delivery_eligible=None):
     """Resolve targets, skip groups already sent today (and weekly-limited groups
     off their configured weekday), then send the advert to each pending group,
     committing state per group so a crash or retry never double-posts. Returns a
@@ -1279,7 +1282,6 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         import console_schedule_entries
         import campaign_deletion
         import datetime as scheduled_datetime
-        from zoneinfo import ZoneInfo
         occurrence_day = scheduled_datetime.date.fromisoformat(os.environ["GENAIE_SCHEDULE_DAY"]) if os.environ.get("GENAIE_SCHEDULE_DAY") else scheduled_datetime.datetime.now(ZoneInfo("Africa/Harare")).date()
         if not dry and not console_schedule_entries.allowed(campaign_deletion.live_campaign(promo_config.promo_key(promo_name)), entry_id, occurrence_day):
             return 0
@@ -1335,9 +1337,46 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         print("NO_REPLY")  # every group already got today's ad
         return 0
 
+    import campaign_delivery
+    spread = campaign_delivery.mode(campaign_doc) == "spread"
+    delivery = delivery_store or campaign_delivery.Store({**os.environ, **(source.get("rosterEnv") or {})}, sleep=sleep)
+    occurrence_day = dt.date.fromisoformat(today)
+    if "scheduleEntries" not in campaign_doc and campaign_doc.get("schedule"):
+        timing = campaign_doc["schedule"]
+        hour, minute = map(int, timing["time"].split(":"))
+        occurrence_day = dt.datetime.combine(day, dt.time(hour, minute), ZoneInfo(timing["timezone"])).astimezone(ZoneInfo("Africa/Harare")).date()
+    delivery_plan = {"mode": "standard", "campaign": promo_key(promo_name), "entryId": entry_id,
+                     "day": str(occurrence_day), "occurrence": campaign_delivery.occurrence_id(promo_key(promo_name), entry_id, occurrence_day)}
+    # Campaign-scoped targeting omits competing groups. Read the complete
+    # workload once for planning whenever this fleet contains a trial campaign.
+    workload = delivery_source or source
+    if delivery_source is None and resolve_config is None and any(
+            doc.get("deliveryMode") == "spread" for doc in source["membership"].get("promos", {}).values()):
+        workload = promo_config.resolve(None)
+    paced_lines = campaign_delivery.trial_lines(workload["membership"], workload["switches"])
+    saved_plan = delivery.saved(delivery_plan["occurrence"])
+    spread = spread or saved_plan is not None
+    delivery_deadline = None
+    planned_items = {}
+    if spread:
+        proposal = saved_plan or campaign_delivery.make_plan(promo_key(promo_name), entry_id, occurrence_day,
+                                               workload["membership"], workload["switches"],
+                                               {jid: account_for(jid) for jid in eligible})
+        delivery_plan = delivery.plan(proposal)
+        delivery_deadline = dt.datetime.fromisoformat(delivery_plan["endAt"].replace("Z", "+00:00")).timestamp()
+        for jid in eligible:
+            if sent_map.get(jid) == today:
+                delivery.finish_target(delivery_plan["occurrence"], jid, "confirmed")
+        planned_items = {item["jid"]: item for item in delivery.pending(delivery_plan)}
+        pending = [item["jid"] for item in delivery.pending(delivery_plan) if item["jid"] in pending]
+        if delivery.now() >= delivery_deadline:
+            delivery.finish_pending(delivery_plan["occurrence"])
+            print("Delivery window expired; remaining targets deferred. No automatic catch-up.")
+            return 0
+
     rng = rng or random
     sleep = sleep or time.sleep
-    jitter_bound = start_jitter_bound(start_jitter)
+    jitter_bound = 0 if spread else start_jitter_bound(start_jitter)
 
     gap_min, gap_max = send_gap_bounds(send_delay, send_delay_min, send_delay_max)
     if cron_timeout and jitter_bound > 0:
@@ -1355,14 +1394,16 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     # with what is left -- otherwise the head start silently eats the margin
     # fit_gap_bounds exists to protect.
     budget = max(0.0, cron_timeout - jitter) if cron_timeout else cron_timeout
-    gap_min, gap_max = fit_gap_bounds(gap_min, gap_max, len(pending), budget)
+    if not spread:
+        gap_min, gap_max = fit_gap_bounds(gap_min, gap_max, len(pending), budget)
 
     if jitter > 0:
         print("Waiting %.0f s before the first send (start jitter)." % jitter)
         sleep(jitter)
     # When cron will kill this job: a reconnect wait mid-run must leave room for
     # the groups still to come (see reconnect_grace below).
-    run_deadline = time.monotonic() + budget if budget else None
+    run_deadline = (time.monotonic() + max(0, delivery_deadline - delivery.now()) if spread
+                    else time.monotonic() + budget if budget else None)
 
     # Take one fresh snapshot after jitter, immediately before submission. A
     # known-offline target never enters the gateway queue and gets no receipt.
@@ -1390,18 +1431,56 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
     import group_roster
     import whatsapp_recovery
     recovery_env = source.get("rosterEnv")
-    def runtime_group(jid):
-        live_membership, _ = group_roster.resolve(source.get("savedMembership", source["membership"]), source.get("rosterEnv"))
+    def runtime_group(jid, membership=None):
+        live_membership, _ = group_roster.resolve(membership if membership is not None else source.get("savedMembership", source["membership"]), source.get("rosterEnv"))
         return live_membership["groups"].get(jid)
 
-    for position, jid in enumerate(pending):
+    def eligible_before_dispatch(jid, account):
+        nonlocal ledger_day
+        if spread:
+            ledger_day = dt.datetime.fromtimestamp(delivery.now(), ZoneInfo("Africa/Harare")).date()
+        if delivery_eligible is not None:
+            return delivery_eligible(jid, account)
+        if not spread and account not in paced_lines:
+            return True
+        # Fail closed on a live read failure. Use one group, never the full
+        # directory, and never a fallback snapshot for dispatch authorization.
+        fresh = operator_config.load(group_ids=[jid], allow_snapshot=False)
+        import console_schedule_entries
+        doc = {**fresh["membership"].get("promos", {}).get(campaign_slug, {}),
+               "enabled": fresh["enabled"].get(campaign_slug, False)}
+        if not console_schedule_entries.allowed(doc, entry_id, occurrence_day):
+            return False
+        if spread and campaign_delivery.start_at(doc, entry_id, occurrence_day) != dt.datetime.fromisoformat(delivery_plan["startAt"].replace("Z", "+00:00")).timestamp():
+            return False
+        if jid not in campaign_delivery.targets_for(fresh["membership"], campaign_slug, day):
+            return False
+        permitted, decisions = apply_caps(promo_name, [jid], ledger_day, caps=caps, record=False,
+                                          membership=fresh["membership"], switches=source["switches"], entry=entry_id)
+        cap_decisions.update(decisions)
+        live = runtime_group(jid, fresh["membership"])
+        return (jid in permitted and live and live.get("canPost") and account in live.get("postingAccounts", []) and live.get("postingAccount") == account
+                and whatsapp_recovery.state(account, recovery_env) == "healthy"
+                and check_accounts({account}).get(account) is True)
+
+    scheduled_start = campaign_delivery.start_at(campaign_doc, entry_id, occurrence_day) if campaign_doc.get("kind") == "console" else None
+    remaining_targets = list(pending)
+    for position in range(len(pending)):
+        ready_times = delivery.ready_times() if spread else {}
+        jid = (min(remaining_targets, key=lambda target: max(planned_items[target]["planned"], ready_times.get(account_for(target), 0)))
+               if spread else pending[position])
+        remaining_targets.remove(jid)
+        item = planned_items.get(jid, {})
         # A skipped membership must never reserve a post in the shared ledger.
         reserved = False
         available_group = runtime_group(jid)
         if not available_group or not any(account not in unavailable for account in available_group.get("postingAccounts", [])):
             deferred += 1
             continue
-        if attempted > 0:
+        if spread and not delivery.wait_until(item["planned"], delivery_deadline):
+            deferred += len(pending) - position
+            break
+        if attempted > 0 and not spread:
             # Random (not fixed) gap between send attempts: a metronome-regular
             # cadence is what WhatsApp spam detection reportedly flags. State is
             # committed per group before this sleep, so a kill mid-gap is safe.
@@ -1436,38 +1515,61 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                 "SEND FAILED for %s: no advertised number for account %r "
                 "(check membership.json defaults.accounts)\n" % (jid, account))
             continue
-        with __import__("line_deletion").submission(account, jid) as line_active, campaign_deletion.submission(campaign_slug) as active:
-            if not line_active:
-                # A group barrier/config removal does not make the selected
-                # secondary account unavailable to unrelated groups.
+        with delivery.turn(account, enforce=spread or account in paced_lines,
+                           deadline=delivery_deadline, planned=item.get("planned", 0)) as paced:
+            if paced is None:
                 deferred += 1
                 continue
-            if not active:
-                print("Campaign deleted; stopping remaining sends.")
-                break
-            wrap_link = None
-            if click_store is not None:
-                name = (group_config.get(jid) or {}).get("name")
-                wrap_link = partial(_tracked_link, click_base, click_store, campaign_slug, jid, name)
-            idx, caption, _ = caption_for(jid, variants, day=day, allowed=weekly.get(jid),
-                                          tracking=tracking, bot_number=number, wrap_link=wrap_link)
-            # Claim one of this group's posts for today. Last word on the cap:
-            # the rotation above planned the day, this is the ledger every run
-            # shares, so a re-run, an overlapping cron or an entry added at noon
-            # cannot push the group past its number. Taken before the send, not
-            # after it succeeds -- a slot lost to a crash costs the group one ad,
-            # a count lost to one would cost it the cap.
-            cap = (cap_decisions.get(jid) or {}).get("cap")
-            if cap is not None:
-                if not promo_posts.reserve(ledger_day, jid, cap, slot_token):
-                    capped += 1
-                    sys.stderr.write(
-                        "CAPS: %s has had its %d posts today; %s skips it.\n"
-                        % (jid, cap, slot_token))
+            try:
+                authorized = eligible_before_dispatch(jid, account)
+            except (operator_config.ConfigUnavailable, operator_config.ConfigInvalid):
+                authorized = False
+            if not authorized or (delivery_deadline is not None and delivery.now() >= delivery_deadline):
+                deferred += 1
+                continue
+            with __import__("line_deletion").submission(account, jid) as line_active, campaign_deletion.submission(campaign_slug) as active:
+                if not line_active:
+                    # A group barrier/config removal does not make the selected
+                    # secondary account unavailable to unrelated groups.
+                    deferred += 1
                     continue
-                reserved = True
-            ok, out = send_ad(jid, caption, variant_images.get(idx, image_path),
-                              account=account)
+                if not active:
+                    print("Campaign deleted; stopping remaining sends.")
+                    break
+                wrap_link = None
+                if click_store is not None:
+                    name = (group_config.get(jid) or {}).get("name")
+                    wrap_link = partial(_tracked_link, click_base, click_store, campaign_slug, jid, name)
+                idx, caption, _ = caption_for(jid, variants, day=day, allowed=weekly.get(jid),
+                                              tracking=tracking, bot_number=number, wrap_link=wrap_link)
+                # Claim one of this group's posts for today. Last word on the cap:
+                # the rotation above planned the day, this is the ledger every run
+                # shares, so a re-run, an overlapping cron or an entry added at noon
+                # cannot push the group past its number. Taken before the send, not
+                # after it succeeds -- a slot lost to a crash costs the group one ad,
+                # a count lost to one would cost it the cap.
+                cap = (cap_decisions.get(jid) or {}).get("cap")
+                if cap is not None:
+                    if not promo_posts.reserve(ledger_day, jid, cap, slot_token):
+                        capped += 1
+                        sys.stderr.write(
+                            "CAPS: %s has had its %d posts today; %s skips it.\n"
+                            % (jid, cap, slot_token))
+                        continue
+                    reserved = True
+                if delivery_deadline is not None and delivery.now() >= delivery_deadline:
+                    if reserved:
+                        promo_posts.release(ledger_day, jid, slot_token)
+                    deferred += 1
+                    continue
+                attempt_id = delivery.begin_attempt(delivery_plan, jid, account, paced=paced,
+                                                    planned=item.get("planned", scheduled_start), gap=item.get("gap"), pause=item.get("pause"))
+                if attempt_id is None:
+                    continue
+                ok, out = send_ad(jid, caption, variant_images.get(idx, image_path), account=account)
+                outcome = ("confirmed" if ok else "queued" if is_not_dispatched_error(out) and not is_permission_error(out)
+                           else "skipped" if is_permission_error(out) else "failed")
+                delivery.complete_attempt(attempt_id, outcome)
         attempted += 1
         if not ok and is_account_limited(out):
             whatsapp_recovery.record_restriction(account, recovery_env, jid=jid)
@@ -1500,7 +1602,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             # 2026-11-05 a send that landed in that window deferred the remaining
             # 15 default-line groups of the borehole run for the whole day.
             grace = reconnect_grace(run_deadline, [
-                j for j in pending[position + 1:] if account_for(j) not in unavailable],
+                j for j in remaining_targets if account_for(j) not in unavailable],
                 gap_max)
             if not wait_for_account(check_accounts, account, sleep, grace=grace):
                 unavailable.add(account)
@@ -1525,9 +1627,14 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             failures += 1
             sys.stderr.write("SEND FAILED for %s:\n%s\n" % (jid, out))
 
+    if spread:
+        delivery.finish_pending(delivery_plan["occurrence"])
     save_state(state_file, st)  # persist any newly-cached invite resolutions
 
-    if deferred:
+    if deferred and spread:
+        sys.stderr.write("DEFERRED %d targets: delivery window or current eligibility/availability; "
+                         "not submitted or marked sent. No automatic catch-up.\n" % deferred)
+    elif deferred:
         sys.stderr.write("DEFERRED %d targets: WhatsApp accounts unavailable (%s); "
                          "not submitted or marked sent. No automatic catch-up.\n"
                          % (deferred, ", ".join(sorted(unavailable))))

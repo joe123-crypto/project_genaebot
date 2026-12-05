@@ -70,7 +70,7 @@ EDITABLE = {
     "groups": ("name", "source", "status", "activity", "account", "daily_cap",
                "promos", "paused_promos", "weekly", "note"),
     "lines": ("number",),
-    "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks"),
+    "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks", "deliveryMode"),
     "settings": ("activity", "caps_enabled", "rotation_enabled", "contact_account",
                  "bands"),
 }
@@ -230,6 +230,12 @@ def reinterpreted(collection, patch, fields):
         if not isinstance(patch["enabled"], bool):
             problems.append("enabled must be true or false, got %r" % (patch["enabled"],))
     if collection == "campaigns":
+        if "deliveryMode" in patch:
+            import campaign_delivery
+            try:
+                campaign_delivery.mode(patch)
+            except ValueError as ex:
+                problems.append(str(ex))
         if "trackClicks" in patch and type(patch["trackClicks"]) is not bool:
             problems.append("trackClicks must be true or false")
         if "tracking" in patch:
@@ -378,6 +384,13 @@ def prepare(raw, collection, doc_id, patch):
             "this change would stop %d other group(s) being advertised to"
             % len(others), problems=["%s: %s" % (jid, "; ".join(quarantined[jid]))
                                      for jid in others])
+    if (collection == "campaigns" and "deliveryMode" in patch
+            and fields.get("deliveryMode", "standard") != (before or {}).get("deliveryMode", "standard")):
+        import campaign_delivery
+        # The same audited commit carries the timeout the new mode needs.
+        # Runs wait for the existing scheduler reconciliation acknowledgement.
+        fields["timeoutSeconds"] = campaign_delivery.timeout_seconds(doc_id, membership, enabled)
+        fields["scheduleStatus"] = "pending"
     return fields, before, membership, report
 
 
