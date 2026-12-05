@@ -52,8 +52,10 @@ Planned stops, graceful deployment and standby do not spend the retry budget.
 Application silence never independently reconnects a transport with healthy frames.
 
 A restriction or account-level sending refusal holds the affected account. Shared
-group advertising is fenced even if another number could post there; independent
-unaffected groups may continue. Reviewed clearance must name the current incident.
+group advertising is fenced even if another number could post there. The incident
+snapshots hashed group keys, so this fence survives the restricted socket leaving
+the live roster and process restarts. Unknown membership conservatively holds
+marketing until review; independently known unaffected groups may continue. Reviewed clearance must name the current incident.
 A later restriction invalidates an earlier pending review. Recovery requests on
 paused lines preserve their stopped state. Restriction markers and operator
 requests are separate signals; only the native owner applies recovery state.

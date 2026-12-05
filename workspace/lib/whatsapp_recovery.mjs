@@ -1,9 +1,10 @@
 // Account-local policy used by the native connection owner. No second reconnect
-// worker, credentials, message bodies or recipient identifiers are stored here.
+// worker, credentials or message bodies. Restriction signals contain only
+// hashed group-fence keys, never raw recipient identifiers.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export const RECOVERY_WINDOW_MS = 15 * 60_000;
 export const RECOVERY_DELAYS_MS = [2000, 5000, 15_000, 30_000, 60_000];
@@ -103,7 +104,16 @@ export function requestWhatsAppRecovery(accountId, { reviewed = false, root = de
     restrictionId: incident?.id ?? state.restrictionId ?? null });
 }
 export function recordWhatsAppRestriction(accountId, root = defaultRoot()) {
-  write(filename(root, accountId, '.restriction'), { version: 1, id: randomUUID() });
+  const file = filename(root, accountId, '.restriction');
+  let groups = null;
+  try {
+    const inventory = load(path.join(root, 'runtime', 'whatsapp-groups', `${accountId}.json`));
+    const ids = inventory?.groups && typeof inventory.groups === 'object' && !Array.isArray(inventory.groups) ? Object.keys(inventory.groups) : null;
+    if (ids && ids.length <= 4096 && ids.every(id => /^\d{1,32}@g\.us$/.test(id))) {
+      groups = ids.map(id => createHash('sha256').update(id).digest('hex'));
+    }
+  } catch { /* Unknown membership holds marketing until this incident is reviewed. */ }
+  write(file, { version: 1, id: randomUUID(), groups });
 }
 export function noteWhatsAppLogin(authDir, { root = defaultRoot(), statusCode = null } = {}) {
   const accountId = resolveWhatsAppRecoveryAccount(authDir, root);
@@ -174,6 +184,9 @@ export function createWhatsAppRecovery({ accountId, authDir, root = defaultRoot(
     failure({ statusCode = null, isLoggedOut = false, phase = 'connected', blocked = null } = {}) {
       let state = current();
       if (state.owner && state.owner !== owner) return { ...decision(state), action: 'stop' };
+      if ([463, 475].includes(statusCode) && state.state !== 'restricted') {
+        recordWhatsAppRestriction(accountId, root); state = current();
+      }
       if (blocked || TERMINAL.has(state.state)) return decision(state);
       if (state.state === 'healthy' && state.lastConnectedAt !== null && now() - state.lastConnectedAt >= 10 * 60_000) {
         state = { ...state, cooldownProbe: false, compatibilityRetryUsed: false, automaticAttempt: false };

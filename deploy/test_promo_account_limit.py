@@ -116,6 +116,7 @@ class AccountLimitTests(unittest.TestCase):
         # send engine must hold these groups rather than select that fallback.
         inventory(recovery_env["OPENCLAW_STATE_DIR"], ["1@g.us", "2@g.us"], "ads")
         whatsapp_recovery.record_restriction("default", recovery_env)
+        inventory(recovery_env["OPENCLAW_STATE_DIR"], ["1@g.us", "2@g.us"], "default", connected=False)
         state = self.tmp / "another-campaign.json"
         self.assertEqual(self._run(["1@g.us", "2@g.us"], state, resolve_config=resolve), 0)
         self.assertEqual(self.sent, [])
@@ -123,6 +124,12 @@ class AccountLimitTests(unittest.TestCase):
         self.assertTrue(whatsapp_recovery.restriction_blocks_group(["default", "ads"], recovery_env))
         self.assertEqual(whatsapp_recovery.state("ads", recovery_env), "healthy")
         self.assertEqual(whatsapp_recovery.state("default", recovery_env), "restricted")
+        # The historical account is now absent from memberAccounts. Even a
+        # later job/process cannot continue these adverts through ads.
+        self.assertTrue(whatsapp_recovery.restriction_blocks_group(["ads"], recovery_env, jid="1@g.us"))
+        self.assertFalse(whatsapp_recovery.restriction_blocks_group(["ads"], recovery_env, jid="3@g.us"))
+        marker = (Path(recovery_env["OPENCLAW_STATE_DIR"]) / "runtime/whatsapp-recovery/default.restriction.json").read_text()
+        self.assertNotIn("1@g.us", marker)
 
     def test_corrupt_recovery_state_defers_advertising(self):
         resolve = promo_fixture.resolver_for(["1@g.us"])

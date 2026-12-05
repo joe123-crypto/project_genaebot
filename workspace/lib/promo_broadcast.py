@@ -1410,7 +1410,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         # stays fixed for this run, but group presence and routing never do.
         live_group = runtime_group(jid)
         members = (live_group or {}).get("memberAccounts") or (live_group or {}).get("postingAccounts") or []
-        if whatsapp_recovery.restriction_blocks_group(members, recovery_env):
+        if whatsapp_recovery.restriction_blocks_group(members, recovery_env, jid=jid):
             deferred += 1
             continue
         candidates = [] if live_group is None else [a for a in live_group.get("postingAccounts", [])
@@ -1470,7 +1470,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                               account=account)
         attempted += 1
         if not ok and is_account_limited(out):
-            whatsapp_recovery.record_restriction(account, recovery_env)
+            whatsapp_recovery.record_restriction(account, recovery_env, jid=jid)
             # WhatsApp is limiting this line (see ACCOUNT_LIMIT_MARKERS): stop
             # sending from it now. This group and the account's remaining ones are
             # not marked sent; other accounts keep their turn.

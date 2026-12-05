@@ -5,7 +5,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { createWhatsAppRecovery, readWhatsAppRecovery, publicWhatsAppRecovery, requestWhatsAppRecovery,
-  noteWhatsAppLogin, RECOVERY_WINDOW_MS } from '../../workspace/lib/whatsapp_recovery.mjs';
+  noteWhatsAppLogin, recordWhatsAppRestriction, RECOVERY_WINDOW_MS } from '../../workspace/lib/whatsapp_recovery.mjs';
 import { patchWhatsAppConnectionRecovery, patchWhatsAppRecoveryHints, patchWhatsAppLoginHints } from './whatsapp-lid-loader.mjs';
 
 const fixtureSource = fs.readFileSync(new URL('./fixtures/whatsapp-controller-2026.9.9.js', import.meta.url), 'utf8');
@@ -252,4 +252,21 @@ test('the installed CLI no longer claims preserved credentials were cleared', { 
   assert.equal(patchWhatsAppLoginHints(patched), patched);
   assert.doesNotMatch(patched, /Cleared cached web session|cache cleared/);
   assert.match(patched, /saved credentials preserved/);
+});
+
+
+test('native restrictions persist hashed group fences outside the live roster', async t => {
+  const f = setup(t);
+  const directory = path.join(f.root, 'runtime/whatsapp-groups'); fs.mkdirSync(directory, { recursive: true });
+  const inventory = path.join(directory, 'ads.json');
+  fs.writeFileSync(inventory, JSON.stringify({ groups: { '1@g.us': {}, '2@g.us': {} } }));
+  recordWhatsAppRestriction('ads', f.root);
+  const file = path.join(f.root, 'runtime/whatsapp-recovery/ads.restriction.json');
+  const marker = JSON.parse(fs.readFileSync(file));
+  assert.equal(marker.groups.length, 2);
+  assert.ok(marker.groups.every(key => /^[0-9a-f]{64}$/.test(key)));
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /1@g\.us|2@g\.us/);
+  fs.unlinkSync(inventory);
+  await assert.rejects(f.make().beforeOpen({ sleep: f.sleep }), /restricted/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).groups, marker.groups);
 });
