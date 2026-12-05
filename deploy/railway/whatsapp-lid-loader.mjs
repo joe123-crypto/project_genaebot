@@ -13,6 +13,7 @@ const ACTIVITY_HELPER = new URL('./whatsapp-group-activity.mjs', import.meta.url
 const ACTIONS_HELPER = new URL('./whatsapp-group-actions.mjs', import.meta.url).href;
 const TAKEOVER_HELPER = new URL('./whatsapp-human-takeover.mjs', import.meta.url).href;
 const WEB_VERSION_HELPER = new URL('./whatsapp-web-version.mjs', import.meta.url).href;
+const SECURITY_HELPER = new URL('./whatsapp-security.mjs', import.meta.url).href;
 const CACHE_MARKER = '// GENAIE_WHATSAPP_EXPIRED_CACHE_CLEANUP_V1';
 const CACHE_START = '\t\tif (started || closed) return;\n\t\tstarted = true;\n\t\tconst listen = (event, listener) => {';
 const FROM = 'const from = group ? remoteJid : await socketSession.resolveInboundJid(remoteJid);';
@@ -191,6 +192,19 @@ export function patchWhatsAppWebVersion(source) {
     .replace(anchor, 'const { version } = await genaieResolveWhatsAppWebVersion(fetchLatestBaileysVersion);');
 }
 
+export function patchWhatsAppSocketSecurity(source) {
+  const marker = '// GENAIE_WHATSAPP_SOCKET_SECURITY_V1';
+  if (source.includes(marker)) return source;
+  const start = 'const sock = makeWASocket({';
+  const end = '\t\t...opts.cachedGroupMetadata ? { cachedGroupMetadata: opts.cachedGroupMetadata } : {}\n\t});';
+  if (!source.includes('function createWaSocketInternal(') || source.split(start).length !== 2 || source.split(end).length !== 2) {
+    throw new Error('WhatsApp security configuration error: socket contract changed; refusing an unprotected socket');
+  }
+  return `${marker}\nimport { secureWhatsAppSocketOptions as genaieSecureWhatsAppSocketOptions } from ${JSON.stringify(SECURITY_HELPER)};\n` + source
+    .replace(start, 'const sock = makeWASocket(genaieSecureWhatsAppSocketOptions({')
+    .replace(end, end.replace('\n\t});', '\n\t}));'));
+}
+
 registerHooks({
   load(url, context, nextLoad) {
     const result = nextLoad(url, context);
@@ -201,10 +215,13 @@ registerHooks({
       if (version !== SUPPORTED_WHATSAPP_VERSION) throw new Error(`WhatsApp compatibility code requires adapter ${SUPPORTED_WHATSAPP_VERSION}; review the patch before upgrading`);
       checkedPackages.add(packageUrl);
     }
-    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : /\/socket-close-[^/]+\.mjs$/.test(url) && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0' ? patchWhatsAppWebVersion : null;
-    if (!patch) return result;
     const source = typeof result.source === 'string' ? result.source : new TextDecoder().decode(result.source);
+    const socketModule = /\/socket-close-[^/]+\.mjs$/.test(url);
+    if (/\bmakeWASocket\s*\(/.test(source) && !socketModule) throw new Error('WhatsApp security configuration error: unexpected socket factory; refusing an unprotected socket');
+    const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : socketModule ? patchWhatsAppSocketSecurity : null;
+    if (!patch) return result;
     let patched = patch(source);
+    if (socketModule && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0') patched = patchWhatsAppWebVersion(patched);
     if (patch === patchWhatsAppMonitor) patched = patchWhatsAppHealthAudit(patched);
     if (patch === patchWhatsAppMonitor && process.env.GENAIE_GROUP_ACTIVITY !== '0') {
       try { patched = patchWhatsAppGroupActivity(patched); }

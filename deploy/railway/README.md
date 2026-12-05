@@ -1,5 +1,24 @@
 # OpenClaw gateway — Railway deploy
 
+## Required WhatsApp retry security mitigation
+
+Every socket created by the pinned WhatsApp 2026.9.9 adapter is wrapped by the
+mandatory loader security contract. `enableRecentMessageCache` is forced off
+and `getMessage` returns no message. This mitigates GHSA-mchp-4q3r-rw7m, including
+the adapter's separate unverified message lookup. Authentication and group
+metadata caches remain enabled. The temporary cost is reduced retransmission
+support; a missing acknowledgement must never trigger an application resend.
+
+The same loader covers installed and integrity-checked captured plugin code,
+pairing, directory lookups and reconnects. Disabling optional Web-version lookup
+does not disable security. A changed socket contract refuses to load rather
+than falling back to an unprotected socket. Runtime startup prints
+`[whatsapp-security] retry-mitigation-v1 active` when it constructs a protected
+socket. Verify this record after release, before proceeding to a transport
+upgrade. The installed-runtime CI executes the actual socket options and
+Baileys resend routine with simulated DM and group receipts, without WhatsApp
+credentials or network traffic.
+
 The OpenClaw gateway (agent + internal cron + WhatsApp session) runs on **Railway**
 (project `openclaw-gateway` / service `gateway` / environment `production`, EU West).
 This directory holds the build that Railway ships. **This repo is the single source of
