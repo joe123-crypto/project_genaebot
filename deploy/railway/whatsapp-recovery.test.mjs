@@ -308,3 +308,14 @@ test('native restrictions persist hashed group fences outside the live roster', 
   await assert.rejects(f.make().beforeOpen({ sleep: f.sleep }), /restricted/);
   assert.deepEqual(JSON.parse(fs.readFileSync(file)).groups, marker.groups);
 });
+
+test('socket attestations contain only effective versions and are cleared before the next socket', async t => {
+  const f = setup(t); let policy = f.make();
+  await policy.beforeOpen({ sleep: f.sleep });
+  policy.connected({ securityProfile: 'patched-transport-v2', baileysVersion: '7.0.2', libsignalVersion: '6.0.1', private: 'private-fixture' });
+  assert.deepEqual(readWhatsAppRecovery('ads', f.root).transport, {
+    securityProfile: 'patched-transport-v2', baileysVersion: '7.0.2', libsignalVersion: '6.0.1' });
+  assert.doesNotMatch(fs.readFileSync(f.file, 'utf8'), /private-fixture/);
+  policy = f.make(); await policy.beforeOpen({ sleep: f.sleep });
+  assert.equal(readWhatsAppRecovery('ads', f.root).transport, null);
+});

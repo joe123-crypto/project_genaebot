@@ -174,13 +174,16 @@ export function createWhatsAppRecovery({ accountId, authDir, root = defaultRoot(
       const briefConnection = state.state === 'healthy' && state.automaticAttempt && state.lastConnectedAt !== null && now() - state.lastConnectedAt < 10 * 60_000;
       const automaticAttempt = (['retrying', 'cooldown'].includes(state.state) || briefConnection) && state.reason !== 'operator_retry';
       if (state.state === 'cooldown') state = { ...state, cooldownProbe: true };
-      save({ ...state, state: 'retrying', nextRetryAt: null, automaticAttempt, owner });
+      save({ ...state, state: 'retrying', nextRetryAt: null, automaticAttempt, owner, transport: null });
     },
     connected(transport = {}) {
       const state = current();
       if (state.owner !== owner || TERMINAL.has(state.state)) throw new WhatsAppRecoveryBlocked(state.state);
-      save({ ...state, state: 'healthy', reason: null, nextRetryAt: null, lastConnectedAt: now(), lastTransportAt: now() });
-      audit({ ...transport, event: 'recovery', reason: 'connected' });
+      const effective = ['retry-mitigation-v1', 'patched-transport-v2'].includes(transport.securityProfile) ? {
+        securityProfile: transport.securityProfile, baileysVersion: transport.baileysVersion === '7.0.2' ? '7.0.2' : null,
+        libsignalVersion: transport.libsignalVersion === '6.0.1' ? '6.0.1' : null } : null;
+      save({ ...state, state: 'healthy', reason: null, nextRetryAt: null, lastConnectedAt: now(), lastTransportAt: now(), transport: effective });
+      audit({ ...effective, event: 'recovery', reason: 'connected' });
     },
     failure({ statusCode = null, isLoggedOut = false, phase = 'connected', blocked = null } = {}) {
       let state = current();

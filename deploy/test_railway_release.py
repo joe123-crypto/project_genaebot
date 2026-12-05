@@ -400,6 +400,20 @@ class ReleaseTests(unittest.TestCase):
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_effective_transport_must_be_attested_by_each_connected_socket_owner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            directory = state / "runtime/whatsapp-recovery"; directory.mkdir(parents=True)
+            expected = {"securityProfile": "patched-transport-v2", "baileysVersion": "7.0.2", "libsignalVersion": "6.0.1"}
+            for account in ["default", "ads"]:
+                (directory / (account + ".json")).write_text(json.dumps({"state": "healthy", "transport": expected}))
+            READY.verify_effective_transport(state, ["default", "ads"])
+            for value in [None, {**expected, "securityProfile": "retry-mitigation-v1"}, {**expected, "baileysVersion": None}]:
+                (directory / "ads.json").write_text(json.dumps({"state": "healthy", "transport": value}))
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    READY.verify_effective_transport(state, ["default", "ads"])
+            READY.verify_effective_transport(state, [])
+
     def test_paused_required_lines_are_verified_stopped_without_connecting(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp); (state / "state").mkdir()

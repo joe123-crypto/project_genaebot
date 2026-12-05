@@ -16,6 +16,20 @@ import gateway_campaigns
 PREFIX = "GENAIE_RELEASE_READY "
 
 
+def verify_effective_transport(state, accounts):
+    """Check the socket owner's durable attestation, including when audit is off."""
+    expected = {"securityProfile": "patched-transport-v2", "baileysVersion": "7.0.2", "libsignalVersion": "6.0.1"}
+    for account in accounts:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", account):
+            raise ValueError("invalid WhatsApp transport account")
+        file = state / "runtime/whatsapp-recovery" / (account + ".json")
+        if file.stat().st_size > 1024 * 1024:
+            raise ValueError("invalid WhatsApp transport attestation")
+        value = json.loads(file.read_text())
+        if value.get("state") != "healthy" or value.get("transport") != expected:
+            raise ValueError("effective WhatsApp socket transport is not verified")
+
+
 def inspect(state, marker, channels, environment):
     required = gateway_campaigns.required_accounts(environment)
     config = json.loads((state / "openclaw.json").read_text())
@@ -81,8 +95,10 @@ def main():
                                     env=environment, capture_output=True, text=True,
                                     check=True, timeout=min(15, max(1, deadline - time.monotonic())))
             report = inspect(state, marker, json.loads(result.stdout), environment)
+            verify_effective_transport(state, report["connectedAccounts"])
             report["whatsappTransport"] = transport["versions"]
             report["whatsappSecurityProfile"] = "patched-transport-v2"
+            report["whatsappEffectiveAccounts"] = report["connectedAccounts"]
             print(PREFIX + json.dumps(report), flush=True)
             if environment.get("GENAIE_OVERNIGHT_STANDBY") == "1":
                 # Unique private directory per container; never reuse an old boot's readiness.
