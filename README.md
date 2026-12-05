@@ -5,6 +5,11 @@ the single source of truth for the live gateway: custom plugins, command
 wrappers, skills metadata, agent context, cron jobs, deployment helpers, and the
 sanitized config template.
 
+WhatsApp's pinned adapter now requires the GHSA-mchp-4q3r-rw7m retry mitigation
+on every socket: received messages cannot be supplied by either retry cache.
+Authentication and group metadata are preserved; retransmission support is
+temporarily reduced. See [security verification and rollout](deploy/railway/README.md#required-whatsapp-retry-security-mitigation).
+
 OpenClaw upgrades replace package-managed files. The image applies one guarded,
 version-specific catalog-worker patch; it is disabled by default and requires
 a new compatibility review whenever the pinned package changes.
