@@ -5,7 +5,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { createRequire, isBuiltin } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createWhatsAppTransportResolver, inspectWhatsAppTransport } from './whatsapp-transport.mjs';
 import { noteVerifiedWhatsAppTransport, secureWhatsAppSocketOptions } from './whatsapp-security.mjs';
@@ -60,6 +60,17 @@ test('every published adapter Baileys import is exported by the resolved transpo
     }
   }
   assert.ok(checked >= 20, 'review the compiled adapter import layout');
+});
+
+test('the installed synchronous plugin importer shares verified retry options with native ESM', { skip: !process.env.GENAIE_OPENCLAW_ROOT }, async () => {
+  const require = createRequire(path.join(process.env.GENAIE_OPENCLAW_ROOT, 'package.json'));
+  const jiti = require('jiti')(fileURLToPath(import.meta.url), { moduleCache: false, fsCache: false });
+  const captured = jiti(fileURLToPath(new URL('./whatsapp-security.mjs', import.meta.url)));
+  noteVerifiedWhatsAppTransport({ versions: { baileys: '7.0.2', libsignal: '6.0.1' } });
+  const options = captured.secureWhatsAppSocketOptions({ getMessage: async () => ({ conversation: 'received' }) });
+  assert.equal(options.enableRecentMessageCache, true);
+  assert.equal(captured.whatsAppSecurityStatus().securityProfile, 'patched-transport-v2');
+  assert.equal(await options.getMessage({ fromMe: true }), undefined);
 });
 
 test('the isolated transport keeps working image processing for advertisements', { skip: !root }, async () => {

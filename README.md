@@ -11,7 +11,9 @@ Authentication and group metadata are preserved. The image owns locked official
 Baileys 7.0.2 / libsignal 6.0.1 dependencies, restores their outbound-only retry
 cache after integrity verification, and keeps the adapter fallback disabled.
 The native account controller owns durable bounded recovery and restriction
-fences; quiet accounts with healthy transport remain connected. See [security verification and rollout](deploy/railway/README.md#required-whatsapp-retry-security-mitigation).
+fences; quiet accounts with healthy transport remain connected. Native ESM and
+the synchronous plugin importer share transport verification. Startup checks
+each connected socket owner's effective security profile and versions. See [security verification and rollout](deploy/railway/README.md#required-whatsapp-retry-security-mitigation).
 
 OpenClaw upgrades replace package-managed files. The image applies one guarded,
 version-specific catalog-worker patch; it is disabled by default and requires

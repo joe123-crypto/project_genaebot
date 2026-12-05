@@ -23,8 +23,12 @@ including plugin captures, to this image-owned installation. It verifies exact
 versions, official tarball integrity, critical file hashes and libsignal's actual
 resolution before enabling the patched outbound retry cache. Unverified Baileys
 loads are refused. Expect `[whatsapp-transport] verified baileys=7.0.2 libsignal=6.0.1`
-and `[whatsapp-security] patched-transport-v2 active`. Startup readiness also
-verifies integrity and reports versions. The adapter fallback stays disabled,
+and `[whatsapp-security] patched-transport-v2 active`. Verification is shared across
+native ESM and OpenClaw's synchronous jiti importer; each worker still verifies
+its own dependency. Startup readiness checks both image integrity and every
+connected socket owner's durable effective-profile attestation. Its
+`whatsappEffectiveAccounts` lists the verified live accounts; nominal installed
+versions alone cannot pass this gate. The adapter fallback stays disabled,
 including after the bounded outbound cache expires.
 
 Installed-runtime tests execute published receive/retry/status handling with
