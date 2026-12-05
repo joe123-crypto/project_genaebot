@@ -316,7 +316,10 @@ test('LID self-removal is immediate even when reconciliation fails', async t => 
   await d.scan();
   fail = true;
   ev.emit('group-participants.update', { id: '1@g.us', action: 'remove', participants: [{ id: '999:5@lid' }] });
-  await delay(30);
+  // The failing scan joins the same serialized inventory writes as the event.
+  // Wait for that work, rather than assuming filesystem I/O finishes in 30 ms
+  // while the installed-runtime suite is competing for the runner.
+  await d.scan();
   assert.equal(f.read().groups['1@g.us'], undefined);
   await delay(300); await d.scan();
   assert.equal(f.read().lastError, 'lookup_failed');
