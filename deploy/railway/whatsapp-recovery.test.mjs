@@ -114,6 +114,32 @@ test('an asynchronous 463 refusal suspends subsequent application sends', async 
   assert.throws(() => sock.sendMessage('customer', {}), /restricted/);
 });
 
+test('direct send rejections durably suspend the account without replaying the failed submission', async t => {
+  for (const asynchronous of [true, false]) {
+    const f = setup(t), policy = await connected(f); let submitted = 0;
+    const error = Object.assign(new Error('fixture refusal'), { output: { statusCode: asynchronous ? 463 : 475 } });
+    const sock = { ev: new EventEmitter(), sendMessage() {
+      submitted++;
+      if (asynchronous) return Promise.reject(error);
+      throw error;
+    } };
+    policy.observeSocket(sock, () => {});
+    if (asynchronous) await assert.rejects(sock.sendMessage('fixture', {}), error);
+    else assert.throws(() => sock.sendMessage('fixture', {}), error);
+    assert.throws(() => sock.sendMessage('fixture', {}), /restricted/);
+    await assert.rejects(f.make().beforeOpen({ sleep: f.sleep }), /restricted/);
+    assert.equal(submitted, 1);
+  }
+});
+
+test('an ordinary group permission error does not create an account restriction', async t => {
+  const f = setup(t), policy = await connected(f);
+  const sock = { ev: new EventEmitter(), sendMessage: async () => { throw Object.assign(new Error('forbidden'), { output: { statusCode: 403 } }); } };
+  policy.observeSocket(sock, () => {});
+  await assert.rejects(sock.sendMessage('fixture', {}), /forbidden/);
+  assert.equal(readWhatsAppRecovery('ads', f.root).state, 'healthy');
+});
+
 test('corrupt recovery state blocks sends and connection attempts without leaking raw data', async t => {
   const f = setup(t), policy = await connected(f);
   fs.writeFileSync(f.file, '{private-auth-fixture');

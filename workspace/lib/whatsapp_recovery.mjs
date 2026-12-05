@@ -250,9 +250,17 @@ export function createWhatsAppRecovery({ accountId, authDir, root = defaultRoot(
         } catch { storageFailed = true; close({ status: 503, isLoggedOut: false, error: 'recovery-state-unavailable' }); }
       };
       const original = sock.sendMessage;
+      const rejectedSend = error => {
+        const code = error?.output?.statusCode ?? error?.statusCode ?? error?.data?.statusCode;
+        if (code === 463 || code === 475) onUpdate({ reachoutTimeLock: { isActive: true } });
+        throw error;
+      };
       if (typeof original === 'function') sock.sendMessage = function (...args) {
         policy.assertCanSend();
-        return original.apply(this, args);
+        try {
+          const result = original.apply(this, args);
+          return typeof result?.then === 'function' ? Promise.resolve(result).catch(rejectedSend) : result;
+        } catch (error) { return rejectedSend(error); }
       };
       sock.ev?.on('connection.update', onUpdate);
       sock.ev?.on('messages.update', onMessages);
