@@ -156,8 +156,10 @@ test('status stanzas are acknowledged and do not block following messages', { sk
   assert.equal(f.ws.listenerCount('CB:status'), 1);
   await f.message('status@broadcast', 'status-id', 'status');
   await f.message('20000@s.whatsapp.net', 'following-id');
+  await f.receipt('20000@s.whatsapp.net', 'following-id');
   assert.equal(f.received.length, 2);
   assert.ok(f.acks.some(node => node.attrs?.id === 'status-id') ||
     f.receipts.some(([jid, , ids]) => jid === 'status@broadcast' && ids.includes('status-id')));
+  assert.ok(f.acks.some(node => node.attrs?.id === 'following-id' && node.attrs?.class === 'receipt'));
   assert.deepEqual(f.errors, []);
 });
