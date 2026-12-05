@@ -51,6 +51,18 @@ test('jitter stays within the specified bounds', async t => {
   }
 });
 
+test('restarting during a brief successful connection cannot replenish failed automatic attempts', async t => {
+  const f = setup(t); let policy = await connected(f);
+  assert.equal(policy.failure({ statusCode: 500 }).delayMs, 2000);
+  for (const expected of [5000, 15000, 30000, 60000, RECOVERY_WINDOW_MS]) {
+    policy = await connected(f, f.make());
+    policy = await connected(f, f.make()); // process replacement after a brief success
+    assert.equal(policy.failure({ statusCode: 500 }).delayMs, expected);
+  }
+  assert.equal(readWhatsAppRecovery('ads', f.root).state, 'cooldown');
+  assert.equal(readWhatsAppRecovery('ads', f.root).failures.length, 5);
+});
+
 test('authentication and conflict are terminal across boots and leave other accounts healthy', async t => {
   for (const [statusCode, state] of [[401, 'auth_required'], [440, 'conflict']]) {
     const f = setup(t), policy = await connected(f);

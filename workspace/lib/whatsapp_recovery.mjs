@@ -171,7 +171,8 @@ export function createWhatsAppRecovery({ accountId, authDir, root = defaultRoot(
         state = current();
         if (TERMINAL.has(state.state)) throw new WhatsAppRecoveryBlocked(state.state);
       }
-      const automaticAttempt = ['retrying', 'cooldown'].includes(state.state) && state.reason !== 'operator_retry';
+      const briefConnection = state.state === 'healthy' && state.automaticAttempt && state.lastConnectedAt !== null && now() - state.lastConnectedAt < 10 * 60_000;
+      const automaticAttempt = (['retrying', 'cooldown'].includes(state.state) || briefConnection) && state.reason !== 'operator_retry';
       if (state.state === 'cooldown') state = { ...state, cooldownProbe: true };
       save({ ...state, state: 'retrying', nextRetryAt: null, automaticAttempt, owner });
     },
