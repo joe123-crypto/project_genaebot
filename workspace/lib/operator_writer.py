@@ -69,7 +69,9 @@ AUDIT_COLLECTION = "audit"
 EDITABLE = {
     "groups": ("name", "source", "status", "activity", "account", "daily_cap",
                "promos", "paused_promos", "weekly", "note"),
-    "lines": ("number",),
+    # channel/name/facebookUserId describe a Facebook line (facebook_lines);
+    # promo_membership.validate keeps a WhatsApp line from claiming them.
+    "lines": ("number", "channel", "name", "facebookUserId"),
     "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks", "deliveryMode"),
     "settings": ("activity", "caps_enabled", "rotation_enabled", "contact_account",
                  "bands"),

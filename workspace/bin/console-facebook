@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Facebook lines for the console API: sessions, sign-in checks and joined groups.
+
+One request per run, as JSON on stdin; one JSON answer on stdout, in
+console-write's shape: ``{"ok": true, "status": 200, ...}`` or
+``{"ok": false, "status": 400|404|409|503, "error": ...}``.
+
+Operations (``"op"``):
+
+``session``  ``{"name": "shop1", "storageState": {...}, "actor": "..."}``
+    Connects (or reconnects) the Facebook line ``fb-shop1`` with a browser
+    session pushed from the operator's own machine (``fbg push`` in the console
+    repository). Creates or updates the ``lines/fb-shop1`` document through the
+    same validated, audited writer as every console edit, then stores the
+    session on the volume (facebook_lines). The session is never echoed back.
+``lines``    ``{}``
+    The Facebook lines with their sign-in status and last group refresh.
+``check``    ``{"line": "fb-shop1"}``
+    Opens Facebook with the stored session and records whether it still works.
+``refresh``  ``{"line": "fb-shop1"}``
+    Reads the groups the account has joined and stores them as the line's
+    inventory, which is what makes them appear in the groups list. Adding one
+    to a campaign is an ordinary group write (``config/groups/<id>@facebook``).
+``groups``   ``{"line": "fb-shop1"}``
+    The line's stored inventory, each group marked with whether it already
+    has settings in the groups list.
+``remove``   ``{"line": "fb-shop1"}``
+    Deletes the stored session and inventory: the line stops posting at once
+    and its groups leave the roster. Its Firestore line document is left for
+    the console's line deletion.
+
+Check, refresh and campaign posts on one line take its posting lock, so a
+second browser for the same account is refused (409) rather than run alongside.
+
+Needs ``GENAIE_FACEBOOK_GROUPS=1``; ``session`` also needs the write key.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+
+WORKSPACE = Path(__file__).resolve().parents[1]
+LIB_DIR = str(WORKSPACE / "lib")
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import facebook_delivery  # noqa: E402
+import facebook_lines  # noqa: E402
+import operator_config  # noqa: E402
+import operator_writer  # noqa: E402
+
+MAX_REQUEST_BYTES = facebook_lines.SESSION_MAX_BYTES + 16 * 1024
+OPS = {"session": {"name", "storageState", "actor"}, "lines": set(), "check": {"line"},
+       "refresh": {"line"}, "groups": {"line"}, "remove": {"line"}}
+
+
+class Refused(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def console_write():
+    """console-write, for its write environment (the write key and token cache)."""
+    path = str(WORKSPACE / "bin" / "console-write")
+    loader = importlib.machinery.SourceFileLoader("console_write", path)
+    spec = importlib.util.spec_from_loader("console_write", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def parse(raw):
+    if len(raw) > MAX_REQUEST_BYTES:
+        raise Refused("The request is too large.")
+    try:
+        request = json.loads(raw or b"{}")
+    except ValueError:
+        raise Refused("The request is not valid JSON.")
+    if not isinstance(request, dict) or request.get("op") not in OPS:
+        raise Refused("op must be one of %s." % ", ".join(sorted(OPS)))
+    unknown = set(request) - OPS[request["op"]] - {"op"}
+    if unknown:
+        raise Refused("Unexpected key(s): %s." % ", ".join(sorted(unknown)))
+    if "line" in OPS[request["op"]] and not facebook_lines.is_line_id(request.get("line")):
+        raise Refused("line must be a Facebook line id (fb-<name>).")
+    return request
+
+
+def configured(env):
+    """``{line: cfg}`` of Facebook lines and the saved groups, from the live config."""
+    loaded = operator_config.load(env)
+    membership = loaded["membership"]
+    return facebook_lines.configured_lines(membership), membership.get("groups") or {}
+
+
+def require_line(line, env):
+    lines, _ = configured(env)
+    if line not in lines:
+        raise Refused("There is no Facebook line %s." % line, status=404)
+    if not facebook_lines.has_session(line, env):
+        raise Refused("%s has no session; push one first." % line, status=409)
+
+
+def browser(line, request, env):
+    """Run one driver operation under the line's posting lock."""
+    import fcntl
+    directory = facebook_lines.line_dir(line, env)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "post.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("%s is busy posting or being checked; try again in a few minutes." % line, status=409)
+        return facebook_delivery.call_driver(dict(request, statePath=str(facebook_lines.session_path(line, env)),
+                                                  screenshotDir=str(directory / "screenshots")), env)
+
+
+def session(request, env):
+    name = request.get("name")
+    try:
+        line = facebook_lines.line_id_for(name)
+        user = facebook_lines.validate_session(request.get("storageState"))
+    except ValueError as exc:
+        raise Refused(str(exc))
+    actor = request.get("actor")
+    if actor is not None and not isinstance(actor, str):
+        raise Refused("actor must be a string.")
+    writer = console_write()
+    with writer.console_config.mutation(env):
+        result = operator_writer.write("lines", line, {"channel": facebook_lines.CHANNEL, "name": str(name).strip(),
+                                                       "facebookUserId": user}, actor, env=writer.write_env(env))
+    facebook_lines.save_session(line, request["storageState"], env)
+    return {"line": line, "facebookUserId": user, "change": result.get("change"), "audit": result.get("audit")}
+
+
+def lines(env):
+    configured_lines, _ = configured(env)
+    out = []
+    for line, cfg in configured_lines.items():
+        status = facebook_lines.read_status(line, env)
+        out.append({"line": line, "name": cfg.get("name") or line, "facebookUserId": cfg.get("facebookUserId"),
+                    "hasSession": facebook_lines.has_session(line, env), "signedIn": facebook_lines.signed_in(line, env),
+                    "checkedAt": status.get("checkedAt"), "error": status.get("error"),
+                    "groupsRefreshedAt": facebook_lines.inventory_refreshed_at(line, env),
+                    "groupCount": len(facebook_lines.read_inventory(line, env))})
+    return {"lines": out}
+
+
+def check(line, env):
+    require_line(line, env)
+    answer = browser(line, {"op": "status"}, env)
+    now = facebook_lines.stamp()
+    if answer.get("ok"):
+        facebook_lines.write_status(line, env, signedIn=True, userId=answer["result"].get("userId"),
+                                    checkedAt=now, error=None, source="check")
+        return {"line": line, "signedIn": True}
+    if answer.get("kind") in ("session", "blocked"):
+        facebook_lines.write_status(line, env, signedIn=answer["kind"] != "session", checkedAt=now,
+                                    error=answer.get("error"), source="check")
+        return {"line": line, "signedIn": answer["kind"] != "session", "error": answer.get("error")}
+    raise Refused("The check could not run: %s" % answer.get("error"), status=503)
+
+
+def refresh(line, env):
+    require_line(line, env)
+    answer = browser(line, {"op": "groups", "limit": facebook_lines.INVENTORY_MAX_GROUPS}, env)
+    if not answer.get("ok"):
+        if answer.get("kind") == "session":
+            facebook_lines.write_status(line, env, signedIn=False, checkedAt=facebook_lines.stamp(),
+                                        error=answer.get("error"), source="refresh")
+            raise Refused("%s must sign in again: %s" % (line, answer.get("error")), status=409)
+        raise Refused("The groups could not be read: %s" % answer.get("error"), status=503)
+    groups = facebook_lines.write_inventory(line, answer["result"]["groups"], env)
+    return {"line": line, "groupCount": len(groups)}
+
+
+def groups(line, env):
+    _, saved = configured(env)
+    inventory = facebook_lines.read_inventory(line, env)
+    return {"line": line, "refreshedAt": facebook_lines.inventory_refreshed_at(line, env),
+            "groups": [{"jid": key, "id": facebook_lines.group_id(key), "name": info.get("name"),
+                        "url": info.get("url"), "saved": key in saved}
+                       for key, info in sorted(inventory.items(), key=lambda item: (item[1].get("name") or "", item[0]))]}
+
+
+def main(stdin=None, stdout=None, env=None):
+    env = os.environ if env is None else env
+    stdin = stdin or sys.stdin.buffer
+    stdout = stdout or sys.stdout
+    try:
+        if not facebook_lines.enabled(env):
+            raise Refused("Facebook groups are not enabled on this bot.", status=503)
+        request = parse(stdin.read(MAX_REQUEST_BYTES + 1))
+        op = request["op"]
+        if op == "session":
+            result = session(request, env)
+        elif op == "lines":
+            result = lines(env)
+        elif op == "check":
+            result = check(request["line"], env)
+        elif op == "refresh":
+            result = refresh(request["line"], env)
+        elif op == "groups":
+            result = groups(request["line"], env)
+        else:
+            facebook_lines.remove(request["line"], env)
+            result = {"line": request["line"], "removed": True}
+        payload = dict(result, ok=True, status=200)
+    except Refused as exc:
+        payload = {"ok": False, "status": exc.status, "error": str(exc)}
+    except operator_writer.WriteRefused as exc:
+        payload = {"ok": False, "status": exc.status, "error": str(exc), "problems": exc.problems}
+    except operator_config.ConfigUnavailable as exc:
+        payload = {"ok": False, "status": 503, "error": "The config cannot be read right now: %s" % exc}
+    except operator_config.ConfigInvalid as exc:
+        payload = {"ok": False, "status": 409, "error": "The stored config is not readable: %s" % exc}
+    json.dump(payload, stdout, ensure_ascii=False)
+    stdout.write("\n")
+    return 0 if payload["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

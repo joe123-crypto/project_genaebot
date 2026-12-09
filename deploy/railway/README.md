@@ -1279,6 +1279,33 @@ Release this bot support before the paired console UI. Existing consoles ignore
 the added fields; the new console displays `—` with an older bot. No historical
 backfill, advertising tier changes or cap changes are involved.
 
+## Facebook group posting
+
+Off unless the service has `GENAIE_FACEBOOK_GROUPS=1`; see
+[workspace/docs/facebook-groups.md](../../workspace/docs/facebook-groups.md).
+The image always contains what the feature needs, because one image serves
+every bot:
+
+- `playwright-core` 1.65.1, from `deploy/railway/facebook-browser/` (a
+  committed lock), in `/usr/local/lib/genaie/playwright`.
+- The headless Chromium build that version is tested with, plus its system
+  libraries, in `/opt/ms-playwright`. This adds a few hundred MB to the image.
+
+Chromium runs only while a Facebook line is checked, refreshed or posting, one
+short-lived browser per operation. A bot with the flag off never starts it.
+
+The route is `POST /internal/console/facebook` (console token, at most 544 KB).
+A session push writes the line's Firestore document, so it needs the write key
+and is serialized with config writes. Checks and refreshes run on their own
+bridge with a six-minute limit, so they never hold up a config write.
+
+Sessions, inventories and per-line ledgers are under
+`/home/joseph/.openclaw/runtime/facebook/<line>/` (mode 700). Keep that
+directory during runtime cleanup: deleting it signs every Facebook line out.
+
+`facebook-groups.integration.test.mjs` runs the driver and the real browser
+against a local fake Facebook, inside the image job; it has no network access.
+
 ## Human takeover of a customer chat
 
 The operator runs the business from the same WhatsApp account as the bot, so a

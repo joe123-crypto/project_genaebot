@@ -53,10 +53,17 @@ it stays importable from the OpenClaw ``--command`` cron scripts.
 
 import json
 
+import facebook_lines
 import promo_broadcast
 
 STATUSES = ("active", "on-hold", "admin-only", "not-a-member")
-SOURCES = ("whatsapp", "operator", "git")
+SOURCES = ("whatsapp", "operator", "git", "facebook")
+# Which groups a caller wants. Everything that sends on WhatsApp -- targets,
+# caps, timeouts, pacing -- asks for WHATSAPP, the default, so a Facebook group
+# (``<id>@facebook``, see facebook_lines) can never reach the WhatsApp engine.
+WHATSAPP = "whatsapp"
+FACEBOOK = "facebook"
+ALL = None
 DEFAULT_ACTIVITY = "normal"
 DEFAULT_BANDS = {"busy": (6, 10), "normal": (4, 6), "quiet": (1, 3)}
 # The bot's original WhatsApp line. A group with no explicit ``account`` is
@@ -193,7 +200,12 @@ def promos_for_group(m, jid):
     return [str(p) for p in (entry.get("promos") or []) if str(p) not in paused]
 
 
-def groups_for_promo(m, promo, include_paused=False):
+def channel_of_group(jid):
+    """``"facebook"`` for a ``<id>@facebook`` group, otherwise ``"whatsapp"``."""
+    return FACEBOOK if facebook_lines.is_group(jid) else WHATSAPP
+
+
+def groups_for_promo(m, promo, include_paused=False, channel=WHATSAPP):
     """``(jids, weekly)`` for ``promo`` in the exact shape targets.json uses:
     ``jids`` is the daily list in membership order, and ``weekly`` is
     ``{jid: [weekday tokens]}`` for groups this promo posts to only on certain
@@ -203,10 +215,15 @@ def groups_for_promo(m, promo, include_paused=False):
     A group paused for ``promo`` is left out: it is still assigned, but nothing is
     sent to it. ``include_paused`` keeps it, for a screen that lists a campaign's
     assignments -- where a paused one has to appear, or it cannot be resumed.
-    Anything that decides where ads go must leave it False."""
+    Anything that decides where ads go must leave it False.
+
+    ``channel`` picks WhatsApp groups (the default), Facebook groups, or with
+    ``ALL`` both."""
     jids = []
     weekly = {}
     for jid, entry in groups(m).items():
+        if channel is not ALL and channel_of_group(jid) != channel:
+            continue
         if (not include_paused and entry.get("canPost") is False) or not is_active(entry) or promo not in (entry.get("promos") or []):
             continue
         if not include_paused and promo in paused_of(entry):
@@ -217,6 +234,22 @@ def groups_for_promo(m, promo, include_paused=False):
         else:
             jids.append(jid)
     return jids, weekly
+
+
+def facebook_targets(m, promo):
+    """``{line: [group key, ...]}``: the Facebook groups ``promo`` posts to today,
+    by the Facebook line that posts to each, in membership order. Weekly-limited
+    groups are included only on one of their weekdays (``weekly`` is honoured the
+    same way the WhatsApp engine honours it)."""
+    daily, weekly = groups_for_promo(m, promo, channel=FACEBOOK)
+    out = {}
+    all_groups = groups(m)
+    for jid in list(daily) + list(weekly):
+        entry = all_groups.get(jid) or {}
+        line = entry.get("postingAccount") or entry.get("account")
+        if line:
+            out.setdefault(str(line), []).append(jid)
+    return out, weekly
 
 
 def targets_payload(m, promo):
@@ -293,9 +326,20 @@ def validate(m):
     if raw_accounts is not None and not isinstance(raw_accounts, dict):
         errors.append("defaults.accounts must be an object")
         raw_accounts = {}
+    facebook = set()
     for acct, cfg in (raw_accounts or {}).items():
         if not isinstance(cfg, dict):
             errors.append("defaults.accounts[%r] must be an object" % acct)
+            continue
+        if cfg.get("channel") not in (None, WHATSAPP, FACEBOOK):
+            errors.append("defaults.accounts[%r]: unknown channel %r" % (acct, cfg.get("channel")))
+            continue
+        if facebook_lines.is_line(cfg):
+            # A Facebook line has no phone number; it is the Facebook account
+            # whose session the bot keeps on its volume.
+            facebook.add(acct)
+            if not facebook_lines.is_line_id(acct):
+                errors.append("defaults.accounts[%r]: a Facebook line id is fb-<name>" % acct)
             continue
         number = cfg.get("number")
         if not isinstance(number, str) or not number.strip():
@@ -313,8 +357,19 @@ def validate(m):
         if not isinstance(entry, dict):
             errors.append("%s: entry is not an object" % where)
             continue
-        if not str(jid).endswith("@g.us"):
+        on_facebook = facebook_lines.is_group(jid)
+        if on_facebook:
+            try:
+                facebook_lines.group_id(jid)
+            except ValueError:
+                errors.append("%s: not a Facebook group id" % where)
+            # No account is fine: the roster posts from the line that joined it.
+            if entry.get("account") is not None and entry.get("account") not in facebook:
+                errors.append("%s: a Facebook group must name a Facebook line as its account" % where)
+        elif not str(jid).endswith("@g.us"):
             errors.append("%s: JID does not end in @g.us" % where)
+        elif entry.get("account") in facebook:
+            errors.append("%s: a WhatsApp group cannot be on a Facebook line" % where)
         status = status_of(entry)
         if status not in STATUSES:
             errors.append("%s: unknown status %r (expected one of %s)"

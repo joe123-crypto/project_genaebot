@@ -79,6 +79,18 @@ COPY deploy/railway/whatsapp-transport.mjs /usr/local/lib/genaie/
 RUN npm ci --prefix /usr/local/lib/genaie/whatsapp-transport --omit=dev --ignore-scripts --no-audit --no-fund \
  && node /usr/local/lib/genaie/whatsapp-transport.mjs /usr/local/lib/genaie/whatsapp-transport --seal
 
+# Facebook group posting (workspace/lib/facebook_groups.mjs) drives a headless
+# Chromium through playwright-core. The two are pinned together: `install`
+# fetches the browser build this playwright-core release is tested against,
+# plus the system libraries it needs. It runs only while a Facebook line is
+# checked or posting, and only on a bot with GENAIE_FACEBOOK_GROUPS=1.
+COPY deploy/railway/facebook-browser/package.json deploy/railway/facebook-browser/package-lock.json /usr/local/lib/genaie/playwright/
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    GENAIE_PLAYWRIGHT_CORE=/usr/local/lib/genaie/playwright/node_modules/playwright-core/index.mjs
+RUN npm ci --prefix /usr/local/lib/genaie/playwright --omit=dev --ignore-scripts --no-audit --no-fund \
+ && node /usr/local/lib/genaie/playwright/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
+ && rm -rf /var/lib/apt/lists/* /root/.npm /home/joseph/.npm
+
 # Reuse the upstream pool's native-safe retirement rather than retaining its
 # stateless model-discovery worker for the gateway's entire lifetime.
 COPY deploy/railway/patch-worker-idle.py /usr/local/bin/patch-worker-idle.py

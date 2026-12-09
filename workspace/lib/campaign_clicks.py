@@ -27,6 +27,8 @@ PREVIEW_AGENT = re.compile(
 PREFETCH = re.compile(r"\b(?:prefetch|prerender)\b", re.IGNORECASE)
 CAMPAIGN_TIMEZONE = ZoneInfo("Africa/Harare")
 GROUP_SUFFIX = "@g.us"
+# Links posted into Facebook groups (facebook_lines) count as group clicks too.
+GROUP_SUFFIXES = (GROUP_SUFFIX, "@facebook")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS click_groups (
     campaign TEXT NOT NULL,
@@ -148,7 +150,7 @@ class ClickStore:
                 "UPDATE click_links SET clicks = clicks + 1 WHERE id = ? RETURNING jid", (link_id,)
             )) as result:
                 link = result.fetchone()
-            if link and link[0].endswith(GROUP_SUFFIX):
+            if link and link[0].endswith(GROUP_SUFFIXES):
                 self._ensure_daily(db, day)
                 db.execute("""
                     INSERT INTO click_daily (day, clicks) VALUES (?, 1)
@@ -182,10 +184,10 @@ class ClickStore:
             if not self._has_daily(db):
                 self.start_daily(day)
             total, today, first_day = db.execute("""
-                SELECT (SELECT COALESCE(SUM(clicks), 0) FROM click_links WHERE jid GLOB ?),
+                SELECT (SELECT COALESCE(SUM(clicks), 0) FROM click_links WHERE jid GLOB ? OR jid GLOB ?),
                        (SELECT COALESCE(SUM(clicks), 0) FROM click_daily WHERE day = ?),
                        (SELECT MIN(day) FROM click_daily)
-                """, ("*" + GROUP_SUFFIX, day)).fetchone()
+                """, ("*" + GROUP_SUFFIXES[0], "*" + GROUP_SUFFIXES[1], day)).fetchone()
         return {"totalClicks": total, "todayClicks": today, "todayPartial": first_day == day}
 
     def report(self, campaign):

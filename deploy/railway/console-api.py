@@ -141,6 +141,10 @@ GROUP_ACTIONS_VAR = "GENAIE_GROUP_ACTIONS"
 # GATE_ROUTES is deliberately the single read the gates make: the account routes
 # in particular stay out of it, because a link session carries pairing QR data.
 GATE_TOKEN_VAR = "CONSOLE_API_GATE_TOKEN"
+# Facebook lines (console-facebook): a session push carries a browser storage
+# state; browser operations can take a few minutes.
+FACEBOOK_BODY_LIMIT = 544 * 1024
+FACEBOOK_TIMEOUT_SECONDS = 360
 GATE_ROUTES = ("campaigns",)
 
 MIN_TOKEN_LENGTH = 32
@@ -455,6 +459,41 @@ class Handler(BaseHTTPRequestHandler):
             bridge.invalidate(config=parts[-1] == "delete")
         self.send_any(status, body, with_body)
 
+    def facebook_request(self, query):
+        """POST /internal/console/facebook
+
+        Body: one console-facebook request, ``{"op": ..., ...}``. A session push
+        carries a browser storage state, so this envelope is larger than the
+        config routes'; what the request means is console-facebook's judgement.
+        Browser operations take minutes and run on their own bridge, so they
+        never hold up config writes. A session push writes the line's Firestore
+        document, so it is serialized with them instead."""
+        if query:
+            self.send_any(400, b'{"error":"The Facebook route takes no query parameters."}', True)
+            return
+        try:
+            size = int(self.headers.get("Content-Length") or "0")
+            if self.headers.get("Transfer-Encoding") or not 0 < size <= FACEBOOK_BODY_LIMIT:
+                raise ValueError()
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip() != "application/json":
+                raise ValueError()
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError()
+            request = json.loads(raw)
+            if not isinstance(request, dict) or not isinstance(request.get("op"), str):
+                raise ValueError()
+        except (ValueError, TypeError, RecursionError):
+            self.send_any(400, b'{"error":"Invalid Facebook request."}', True)
+            return
+        writes = request["op"] == "session"
+        bridge = self.server.console["bridge"]
+        status, body = self.server.console["facebookWrites" if writes else "facebook"].run(request)
+        if writes or request["op"] in ("refresh", "remove", "check"):
+            # A new line, a new inventory or a lost session changes the roster.
+            bridge.invalidate(config=writes)
+        self.send_any(status, body, True)
+
     def customer_bot_request(self, query, method, with_body=True, route="customer-bot"):
         def respond(status, payload):
             self.send_any(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), with_body)
@@ -758,6 +797,12 @@ class Handler(BaseHTTPRequestHandler):
             # This copy is on the volume and has no effect on the Firestore index.
             self.customer_bot_request(split.query, "POST", route=split.path[len(PREFIX):])
             return
+        if split.path == PREFIX + "facebook":
+            if not authorized(self.headers.get("Authorization"), self.server.console["token"]):
+                self.send_any(401, b'{"error":"unauthorized"}', True)
+                return
+            self.facebook_request(split.query)
+            return
         live = self.server.console.get("live")
         if live is not None:
             live.begin_write()
@@ -1043,11 +1088,16 @@ def build_server(bind, port, token, bridge_path, write_path=None,
                       "writes": WriteBridge(write_path or default_write_bridge()),
                       "schedules": WriteBridge(_volume_bin("console-schedule"), timeout=30),
                       "campaigns": WriteBridge(_volume_bin("console-campaign-create"), timeout=120),
+                      "facebook": WriteBridge(_volume_bin("console-facebook"), timeout=FACEBOOK_TIMEOUT_SECONDS,
+                                              label=lambda request: "facebook/%s" % request.get("op")),
+                      "facebookWrites": WriteBridge(_volume_bin("console-facebook"), timeout=60,
+                                                    label=lambda request: "facebook/%s" % request.get("op")),
                       "actions": WriteBridge(
                           action_path or default_action_bridge(),
                           label=lambda request: "groups/%s" % request.get("jid"))}
     server.console["schedules"].lock = server.console["writes"].lock
     server.console["campaigns"].lock = server.console["writes"].lock
+    server.console["facebookWrites"].lock = server.console["writes"].lock
     return server
 
 

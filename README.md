@@ -1655,6 +1655,17 @@ It ships disabled. Enabling it is environment only, and
 `deploy/railway/README.md` has the recipe:
 [Operator console API](deploy/railway/README.md#operator-console-api).
 
+### Facebook lines and groups
+
+With `GENAIE_FACEBOOK_GROUPS=1`, a Facebook account can be a line (`lines/fb-<name>`,
+`{"channel": "facebook"}`) and its joined groups (`<id>@facebook`) join the
+groups list beside WhatsApp's, so one campaign can post to both. The bot posts
+through a headless browser signed in with a session pushed from the operator's
+machine, slowly and never twice to a group in a day. The route is
+`POST /internal/console/facebook`. The full description, including the risk of
+a security check when the session moves to Railway, is in
+[workspace/docs/facebook-groups.md](workspace/docs/facebook-groups.md).
+
 ### WhatsApp account controls
 
 The same bearer-authenticated API now exposes:
