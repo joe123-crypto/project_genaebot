@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import ad_assets
 import console_live_index
+import facebook_lines
 import group_discovery
 import group_metrics
 import group_roster
@@ -230,7 +231,7 @@ class LiveViews:
                 return self._with_roster({"sync": sync, "revision": revision, **({"unchanged": True} if params.get("since") == revision else payload)})
             if route == "group":
                 jid = params.get("ids", "")
-                if not group_discovery.GROUP.fullmatch(jid):
+                if not (group_discovery.GROUP.fullmatch(jid) or facebook_lines.is_group_key(jid)):
                     raise ValueError("Invalid group.")
                 return self._with_roster({"group": next((row for row in model["groups"] if row["jid"] == jid), None), "sync": sync})
             if route in ("campaign", "captions", "detail", "preview"):
@@ -327,7 +328,7 @@ class LiveViews:
 def matches(kind, row, params):
     q = params.get("q", "").strip().lower()
     if kind == "groups":
-        haystack = " ".join([row.get("name") or "Unnamed group", row["jid"], row["jid"].removesuffix("@g.us")])
+        haystack = " ".join([row.get("name") or "Unnamed group", row["jid"], row["jid"].removesuffix("@g.us").removesuffix("@facebook")])
         if params.get("ids") and row["jid"] not in params["ids"].split(","):
             return False
         if q not in haystack.lower():

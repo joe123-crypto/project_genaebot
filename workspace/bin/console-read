@@ -307,10 +307,22 @@ def group_rows(day):
 def accounts(m):
     numbers = promo_membership.account_numbers(m) or {}
     contact = (m.get("defaults") or {}).get("contact_account")
-    return [
+    rows = [
         {"id": account, "number": number, "isContact": account == contact}
         for account, number in sorted(numbers.items())
     ]
+    import facebook_lines
+    if facebook_lines.enabled():
+        # Facebook lines have no number; they are listed with their channel and
+        # whether their session still works. Only on a bot with Facebook on, so
+        # every other bot's payload is unchanged.
+        for line, cfg in sorted(facebook_lines.configured_lines(m).items()):
+            status = facebook_lines.read_status(line)
+            rows.append({"id": line, "number": None, "isContact": False, "channel": "facebook",
+                         "name": cfg.get("name") or line, "signedIn": facebook_lines.signed_in(line),
+                         "checkedAt": status.get("checkedAt"), "error": status.get("error"),
+                         "groupsRefreshedAt": facebook_lines.inventory_refreshed_at(line)})
+    return rows
 
 
 # ---------------------------------------------------------------------------

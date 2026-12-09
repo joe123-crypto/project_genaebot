@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -579,6 +580,12 @@ def sync_run_timeouts(store):
         if doc.get("deliveryMode") == "spread":
             import campaign_delivery
             wanted = campaign_delivery.timeout_seconds(slug, clean, enabled)
+        # The Facebook half runs beside the broadcast, so the job needs the
+        # longer of the two, with room to finish the post in progress.
+        import facebook_delivery
+        facebook = facebook_delivery.timeout_seconds(clean, slug)
+        if facebook:
+            wanted = max(wanted, facebook + facebook_delivery.DRIVER_TIMEOUT_SECONDS)
         if doc.get("timeoutSeconds") == wanted:
             continue
         set_run_timeout(slug, store, wanted)
@@ -759,10 +766,22 @@ def records(membership, day, switches=None, only_slug=None):
                        "targetCount": len(daily) + len(weekly), "weeklyCount": len(weekly), "accounts": accounts,
                        "source": "console", "jobName": job_name(slug, campaign),
                        "scheduleStatus": campaign.get("scheduleStatus", "pending"), "error": None})
+        import facebook_lines
+        if facebook_lines.enabled():
+            # Counted apart: targetCount and accounts keep meaning WhatsApp,
+            # which the release gates and timeouts read. Present only on a bot
+            # that has Facebook switched on, so every other bot's payload is
+            # unchanged.
+            fb_daily, fb_weekly = promo_membership.groups_for_promo(membership, slug, channel=promo_membership.FACEBOOK)
+            facebook_accounts = {}
+            for jid in list(fb_daily) + list(fb_weekly):
+                line = promo_membership.account_of(membership["groups"][jid])
+                facebook_accounts[line] = facebook_accounts.get(line, 0) + 1
+            result[-1].update(facebookCount=len(fb_daily) + len(fb_weekly), facebookAccounts=facebook_accounts)
     return result
 
 
-def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure=None):
+def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure=None, facebook=None):
     """Reuse the complete broadcast engine, with one config read and day."""
     import fcntl
     import promo_broadcast
@@ -806,8 +825,47 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        return (broadcast or promo_broadcast.broadcast)(text=campaign["captions"], image=paths, text_only=not campaign["images"],
+        def whatsapp():
+            return (broadcast or promo_broadcast.broadcast)(text=campaign["captions"], image=paths, text_only=not campaign["images"],
                     state_file=str(state / "state.json"),
                     tracking=campaign.get("tracking") or None, track_clicks=campaign.get("trackClicks", True), promo_name=slug + "-promo", argv=argv or [],
                     cron_timeout=campaign["timeoutSeconds"], run_day=day, cap_day=now.astimezone(ZoneInfo("Africa/Harare")).date(), resolve_config=lambda *args, **kwargs: source,
                     delivery_source=delivery_source)
+        import facebook_lines
+        if not facebook_lines.enabled():
+            return whatsapp()
+        return with_facebook(whatsapp, slug, campaign, source["membership"], day, paths, state, argv or [], dry, facebook)
+
+
+def with_facebook(whatsapp, slug, campaign, membership, day, paths, state, argv, dry, facebook=None):
+    """Run a campaign's WhatsApp broadcast and its Facebook groups together.
+
+    Facebook posts minutes apart, so it runs in a thread beside the broadcast
+    rather than after it, and the scheduled job stays one run covering both. A
+    dry run prints the two one after the other. The run's status is the worse
+    of the two; Facebook never changes it when the campaign has no Facebook
+    groups."""
+    import facebook_delivery
+    post = facebook or facebook_delivery.run
+    result = {}
+
+    def facebook_half():
+        try:
+            result["code"] = post(slug=slug, campaign=campaign, membership=membership, day=day,
+                                  image_paths=paths, state_dir=state, argv=argv)
+        except Exception as exc:  # A Facebook fault must never cost the WhatsApp run.
+            sys.stderr.write("[facebook] %s: run failed: %s: %s\n" % (slug, type(exc).__name__, exc))
+            result["code"] = 1
+    if dry:
+        code = whatsapp()
+        facebook_half()
+    else:
+        thread = threading.Thread(target=facebook_half, name="facebook-" + slug)
+        thread.start()
+        try:
+            code = whatsapp()
+        finally:
+            thread.join()
+    if not result.get("code"):
+        return code
+    return max(code or 0, result["code"])

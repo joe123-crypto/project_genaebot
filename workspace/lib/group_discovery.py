@@ -136,7 +136,10 @@ def _read(membership, env, now, cutoffs, only_jid=None):
     enabled = env.get("GENAIE_GROUP_DISCOVERY") != "0"
     directory = _runtime(env) / "whatsapp-groups"
     configured = membership.get("groups") or {}
-    account_ids = set((membership.get("defaults") or {}).get("accounts") or {})
+    configured_lines = (membership.get("defaults") or {}).get("accounts") or {}
+    # A Facebook line is not a WhatsApp account and has no inventory here.
+    account_ids = {line for line, cfg in configured_lines.items()
+                   if not (isinstance(cfg, dict) and cfg.get("channel") == "facebook")}
     try:
         account_ids.update(p.stem for p in directory.glob("*.json"))
     except OSError:

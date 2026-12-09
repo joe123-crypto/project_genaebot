@@ -1,0 +1,9 @@
+{
+  "name": "genaie-facebook-browser",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned playwright-core for workspace/lib/facebook_groups.mjs; its headless Chromium is installed beside it in the image.",
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}
