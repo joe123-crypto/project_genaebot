@@ -24,6 +24,14 @@ test('parseRequest accepts the three operations and refuses everything else', ()
   usage({ op: 'post', statePath: '/v/s.json', groupId: '111', text: 'Sale', images: [{ path: '/v/a.gif', contentType: 'image/gif', filename: 'a.gif' }] });
 });
 
+test('groupsFromLinks drops the activity line Facebook runs into a name', () => {
+  const groups = groupsFromLinks([
+    { href: 'https://www.facebook.com/groups/1586622471665058/', text: 'Jobs HarareLast active about an hour ago' },
+    { href: 'https://www.facebook.com/groups/780873994192395/', text: 'Zimbabwe jobs\nLast active 3 hours ago' },
+  ]);
+  assert.deepEqual(groups.map((g) => g.name), ['Jobs Harare', 'Zimbabwe jobs']);
+});
+
 test('groupsFromLinks keeps real groups once, under their best name', () => {
   const groups = groupsFromLinks([
     { href: 'https://www.facebook.com/groups/111/', text: 'View group' },

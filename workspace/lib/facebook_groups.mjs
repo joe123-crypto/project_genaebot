@@ -91,7 +91,10 @@ export function groupsFromLinks(links, root = FACEBOOK_URL) {
     }
     if (!GROUP_ID.test(id)) continue;
     const clean = String(text || "").trim();
-    const name = /^(view group|visit|see more)$/i.test(clean) ? "" : clean.split("\n")[0].slice(0, 200);
+    // The link's text runs the name into Facebook's activity line ("Jobs HarareLast
+    // active 20 minutes ago"), with or without a line break between them.
+    const first = clean.split("\n")[0].replace(/\s*Last active\b.*$/i, "").trim();
+    const name = /^(view group|visit|see more)$/i.test(first) ? "" : first.slice(0, 200);
     const known = groups.get(id);
     if (!known || name.length > known.name.length) groups.set(id, { id, name, url: `${root}/groups/${match[1]}/` });
   }

@@ -54,6 +54,7 @@ LIB = os.path.dirname(os.path.abspath(__file__))
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
+import facebook_lines
 import operator_config  # noqa: E402
 
 # Rank in steps of ten, so a document added between two others needs no
@@ -516,7 +517,8 @@ def write_group_batch(changes, actor, env=None, *, dry_run=False, store=None, no
     for change in changes:
         if (not isinstance(change, dict) or set(change) - {"id", "fields", "expected"}
                 or not isinstance(change.get("id"), str)
-                or not re.fullmatch(r"[0-9]+(?:-[0-9]+)?@g\.us", change["id"])
+                or not (re.fullmatch(r"[0-9]+(?:-[0-9]+)?@g\.us", change["id"])
+                        or facebook_lines.is_group_key(change["id"]))
                 or not isinstance(change.get("fields"), dict)
                 or not isinstance(change.get("expected", {}), dict)
                 or set(change.get("expected", {})) - set(change["fields"])):
