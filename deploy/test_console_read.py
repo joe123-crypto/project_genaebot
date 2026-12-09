@@ -25,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 BRIDGE = ROOT / "workspace/bin/console-read"
@@ -760,6 +761,21 @@ class PausedAssignmentTests(unittest.TestCase):
         self.assertIn("alpha", row["promos"])
         self.assertIn("alpha", row["pausedPromos"])
         self.assertNotIn("alpha", row["allowedToday"])
+
+
+
+class FacebookLinesStayOffTheLineList(unittest.TestCase):
+    """The console reads every ``accounts`` row as a WhatsApp line it can link by
+    QR, so a Facebook line must never appear there, flag on or off."""
+
+    def test_only_whatsapp_lines_are_listed(self):
+        console = load_console_read()
+        membership = {"defaults": {"contact_account": "default", "accounts": {
+            "default": {"number": "+263771000000"},
+            "fb-shop": {"channel": "facebook", "name": "shop"}}}}
+        with patch.dict(os.environ, {"GENAIE_FACEBOOK_GROUPS": "1"}):
+            rows = console.accounts(membership)
+        self.assertEqual(rows, [{"id": "default", "number": "+263771000000", "isContact": True}])
 
 
 if __name__ == "__main__":
