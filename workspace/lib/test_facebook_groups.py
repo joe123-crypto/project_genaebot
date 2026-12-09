@@ -150,6 +150,27 @@ class RosterTests(Volume):
         self.assertEqual(promo_membership.facebook_targets(projected, "sale")[0], {})
 
 
+class GroupWriteTests(Volume):
+    """The console's group write (one change or a batch) takes Facebook groups."""
+
+    def test_a_facebook_group_in_a_line_inventory_can_be_saved(self):
+        import operator_config
+        import operator_writer
+        from test_console_campaigns import MemoryStore
+        store = MemoryStore()
+        store.docs["lines"]["fb-shop"] = operator_config.encode_fields(
+            {"channel": "facebook", "name": "shop", "facebookUserId": "4242", "rank": 990})
+        facebook_lines.save_session("fb-shop", session(), self.env)
+        facebook_lines.write_inventory("fb-shop", [{"id": "111", "name": "Deals"}], self.env)
+        change = {"id": "111@facebook", "fields": {"promos": ["cv"], "account": "fb-shop", "source": "facebook"}}
+        operator_writer.write_group_batch([change], "Operator", self.env, store=store)
+        self.assertEqual(store.get("groups", "111@facebook")["promos"], ["cv"])
+        with self.assertRaises(operator_writer.WriteRefused):  # not in any line's inventory
+            operator_writer.write_group_batch([{"id": "999@facebook", "fields": {"promos": ["cv"]}}], "Operator", self.env, store=store)
+        with self.assertRaises(operator_writer.WriteRefused):  # not a group key at all
+            operator_writer.write_group_batch([{"id": "111@facebook.com", "fields": {"promos": ["cv"]}}], "Operator", self.env, store=store)
+
+
 class FakeClock:
     def __init__(self):
         self.t = 1_000_000.0
