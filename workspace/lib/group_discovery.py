@@ -17,7 +17,7 @@ ACCOUNT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 GROUP = re.compile(r"\d+(?:-\d+)?@g\.us")
 STALE_SECONDS = 2 * 60 * 60
 MAX_BYTES = 8 * 1024 * 1024
-ERRORS = {"lookup_failed", "lookup_timeout", "invalid_metadata"}
+ERRORS = {"lookup_failed", "lookup_rate_limited", "lookup_timeout", "invalid_metadata"}
 
 
 class DiscoveryUnavailable(Exception):

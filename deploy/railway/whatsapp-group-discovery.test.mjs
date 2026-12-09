@@ -5,7 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
-import { createWhatsAppGroupDiscovery, DISCOVERY_INTERVAL_MS, inventoryPath, pruneGroupFromInventory } from './whatsapp-group-discovery.mjs';
+import { createWhatsAppGroupDiscovery, DISCOVERY_INTERVAL_MS, FAILURE_BACKOFF_MS, MIN_SCAN_GAP_MS, inventoryPath, pruneGroupFromInventory } from './whatsapp-group-discovery.mjs';
 import { patchWhatsAppGroupDiscovery, patchWhatsAppHealthAudit, patchWhatsAppCacheCleanup } from './whatsapp-lid-loader.mjs';
 
 const upstream = fs.readFileSync(new URL('./fixtures/whatsapp-lifecycle-2026.9.9.js', import.meta.url), 'utf8');
@@ -13,12 +13,14 @@ const upstream = fs.readFileSync(new URL('./fixtures/whatsapp-lifecycle-2026.9.9
 function fixture(t, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'group-discovery-'));
   let stamp = new Date('2026-11-08T06:00:00Z');
-  const warnings = [], timers = [];
+  const warnings = [], timers = [], timeouts = [];
   const create = (options = {}) => {
     const discovery = createWhatsAppGroupDiscovery({ root, accountId: 'ads', now: () => stamp,
       warn: value => warnings.push(value),
       setIntervalFn: (callback, ms) => { const timer = { callback, ms }; timers.push(timer); return timer; },
-      clearIntervalFn: timer => { timer.stopped = true; }, ...extra, ...options });
+      clearIntervalFn: timer => { timer.stopped = true; },
+      setTimeoutFn: (callback, ms) => { const timer = { callback, ms }; timeouts.push(timer); return timer; },
+      clearTimeoutFn: timer => { timer.stopped = true; }, ...extra, ...options });
     const start = discovery.start;
     discovery.start = sock => start({ user: { id: '123@s.whatsapp.net' }, ...sock });
     t.after(() => discovery.stop());
@@ -26,7 +28,16 @@ function fixture(t, extra = {}) {
   };
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const read = (account = 'ads') => JSON.parse(fs.readFileSync(path.join(root, 'runtime/whatsapp-groups', `${account}.json`)));
-  return { root, warnings, timers, create, read, tick: () => { stamp = new Date(stamp.getTime() + 3600_000); } };
+  return { root, warnings, timers, timeouts, create, read,
+    tick: () => { stamp = new Date(stamp.getTime() + 3600_000); },
+    advance: ms => { stamp = new Date(stamp.getTime() + ms); },
+    pending: () => timeouts.filter(timer => !timer.stopped && !timer.fired),
+    fire: timer => { timer.fired = true; timer.callback(); } };
+}
+
+async function until(condition, what) {
+  for (let i = 0; i < 400 && !condition(); i++) await delay(5);
+  assert.ok(condition(), what);
 }
 
 test('initial scan persists all groups, names and timestamps, without participants or a 100-row limit', async t => {
@@ -293,21 +304,105 @@ test('changing the WhatsApp identity cannot inherit old metadata or scan authori
   assert.equal(current.scanGeneration, current.connection.generation);
 });
 
-test('self-removal prunes immediately and debounced membership events reconcile once', async t => {
-  const f = fixture(t), d = f.create(), ev = new EventEmitter(); let calls = 0, groups = { '1@g.us': {}, '2@g.us': {} };
-  d.start({ ev, groupFetchAllParticipating: async () => { calls++; return groups; } }); await d.scan();
-  groups = { '2@g.us': {}, '3@g.us': {} };
-  ev.emit('group-participants.update', { id: '1@g.us', action: 'remove', participants: ['123@s.whatsapp.net'] });
-  await delay(30);
-  assert.equal(f.read().groups['1@g.us'], undefined);
-  ev.emit('groups.upsert', [{ id: '3@g.us' }]);
-  ev.emit('groups.update', [{ id: '2@g.us', subject: 'Changed' }]);
-  await delay(300); await d.scan();
-  assert.deepEqual(Object.keys(f.read().groups), ['2@g.us', '3@g.us']);
-  assert.ok(calls <= 3);
-  d.stop(); assert.equal(ev.listenerCount('groups.upsert'), 0);
+// Baileys' groupFetchAllParticipating() emits `groups.update` for every group it
+// returns. Rescanning on that event made every lookup start the next one, and
+// lines asked WhatsApp for their whole group list until it answered
+// rate-overlimit -- all day, while sending nothing.
+function baileysLike(ev, groups, counter) {
+  return async () => {
+    counter.calls++;
+    const value = typeof groups === 'function' ? groups() : groups;
+    ev.emit('groups.update', Object.entries(value).map(([id, metadata]) => ({ id, ...metadata })));
+    return value;
+  };
+}
+
+test("a lookup's own groups.update, renames and other members' changes never start another lookup", async t => {
+  const f = fixture(t), d = f.create(), ev = new EventEmitter(), counter = { calls: 0 };
+  d.start({ ev, groupFetchAllParticipating: baileysLike(ev, { '1@g.us': { subject: 'One' } }, counter) });
+  await d.scan();
+  ev.emit('groups.update', [{ id: '1@g.us', subject: 'Renamed' }]);
+  ev.emit('group-participants.update', { id: '1@g.us', action: 'add', participants: [{ id: '555@s.whatsapp.net' }] });
+  ev.emit('group-participants.update', { id: '1@g.us', action: 'remove', participants: ['556@s.whatsapp.net'] });
+  await delay(300);
+  assert.equal(counter.calls, 1);
+  assert.deepEqual(f.pending(), []);
+  assert.equal(ev.listenerCount('groups.update'), 0);
+  assert.deepEqual(Object.keys(f.read().groups), ['1@g.us']);
 });
 
+test('the hourly scan still runs, and an early one waits for the minimum gap', async t => {
+  const f = fixture(t), d = f.create(), ev = new EventEmitter(), counter = { calls: 0 };
+  d.start({ ev, groupFetchAllParticipating: baileysLike(ev, { '1@g.us': {} }, counter) });
+  await d.scan();
+  f.tick(); f.timers[0].callback();
+  await until(() => counter.calls === 2 && f.read().lastSuccessAt === '2026-11-08T07:00:00.000Z', 'the hourly timer scans');
+  // A membership request a minute later is folded into one deferred scan.
+  f.advance(60_000);
+  ev.emit('groups.upsert', [{ id: '2@g.us' }]);
+  ev.emit('groups.upsert', [{ id: '3@g.us' }]);
+  assert.equal(f.pending().length, 1);
+  assert.equal(f.pending()[0].ms, MIN_SCAN_GAP_MS - 60_000);
+  assert.equal(counter.calls, 2);
+});
+
+test('self-removal prunes at once; a self-add leads to one scan after the gap', async t => {
+  const f = fixture(t), d = f.create(), ev = new EventEmitter(), counter = { calls: 0 };
+  let groups = { '1@g.us': {}, '2@g.us': {} };
+  d.start({ ev, groupFetchAllParticipating: baileysLike(ev, () => groups, counter) });
+  await d.scan();
+  ev.emit('group-participants.update', { id: '1@g.us', action: 'remove', participants: ['123@s.whatsapp.net'] });
+  await until(() => f.read().groups['1@g.us'] === undefined, 'self-removal prunes without a lookup');
+  assert.equal(counter.calls, 1);
+  groups = { '2@g.us': {}, '3@g.us': {} };
+  // Baileys names participants as objects, with the phone number beside a LID.
+  ev.emit('group-participants.update', { id: '3@g.us', action: 'add',
+    participants: [{ id: '777@lid', phoneNumber: '123@s.whatsapp.net' }] });
+  const [deferred] = f.pending();
+  assert.equal(deferred.ms, MIN_SCAN_GAP_MS);
+  assert.equal(counter.calls, 1);
+  f.advance(MIN_SCAN_GAP_MS); f.fire(deferred);
+  await until(() => counter.calls === 2 && '3@g.us' in f.read().groups, 'the deferred scan runs');
+  assert.deepEqual(Object.keys(f.read().groups), ['2@g.us', '3@g.us']);
+  d.stop(); assert.equal(ev.listenerCount('groups.upsert'), 0);
+  assert.equal(ev.listenerCount('group-participants.update'), 0);
+});
+
+test('a rate-limited lookup is named, backs off 15, 30 then 60 minutes, and a success resets it', async t => {
+  const f = fixture(t), d = f.create(); let limited = true, calls = 0;
+  d.start({ groupFetchAllParticipating: async () => {
+    calls++;
+    // The shape Baileys throws for an IQ error: Boom(text, { data: code }).
+    if (limited) throw Object.assign(new Error('rate-overlimit'), { data: 429 });
+    return { '1@g.us': {} };
+  } });
+  await d.scan();
+  assert.equal(f.read().lastError, 'lookup_rate_limited');
+  assert.match(f.warnings.at(-1), /ads: lookup_rate_limited; previous observations retained; next lookup in 15 min/);
+  for (const [i, wait] of [...FAILURE_BACKOFF_MS, FAILURE_BACKOFF_MS.at(-1)].entries()) {
+    const [retry] = f.pending();
+    assert.equal(retry.ms, wait, `retry ${i + 1}`);
+    // The hourly timer does not add a second request while one is waiting.
+    f.timers[0].callback(); assert.equal(f.pending().length, 1);
+    f.advance(wait); f.fire(retry);
+    await until(() => calls === i + 2 && f.pending().length === 1, `retry ${i + 1} runs and schedules the next`);
+  }
+  limited = false;
+  const [retry] = f.pending(); f.advance(retry.ms); f.fire(retry);
+  await until(() => calls === 6, 'the last retry runs');
+  await until(() => f.read().lastError === null, 'success clears the error');
+  assert.deepEqual(f.pending(), []);
+  f.advance(MIN_SCAN_GAP_MS - 1); f.timers[0].callback();
+  assert.equal(f.pending()[0].ms, 1, 'after a success the normal gap applies again');
+});
+
+test('other lookup failures stay lookup_failed and back off the same way', async t => {
+  const f = fixture(t), d = f.create();
+  d.start({ groupFetchAllParticipating: async () => { throw Object.assign(new Error('item-not-found'), { data: 404 }); } });
+  await d.scan();
+  assert.equal(f.read().lastError, 'lookup_failed');
+  assert.equal(f.pending()[0].ms, FAILURE_BACKOFF_MS[0]);
+});
 
 test('LID self-removal is immediate even when reconciliation fails', async t => {
   const f = fixture(t), d = f.create(), ev = new EventEmitter(); let fail = false;

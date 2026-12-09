@@ -12,6 +12,12 @@ import { observeWhatsAppGroups } from './whatsapp-group-activity.mjs';
 
 export const DISCOVERY_INTERVAL_MS = 60 * 60 * 1000;
 export const DISCOVERY_TIMEOUT_MS = 45_000;
+// The full participating-groups query is the heaviest group call a linked
+// device makes, and WhatsApp answers `rate-overlimit` when it comes too often.
+// Apart from the scan at connect, no two start closer than this...
+export const MIN_SCAN_GAP_MS = 10 * 60 * 1000;
+// ...and after a failure the next waits longer each time, until a success.
+export const FAILURE_BACKOFF_MS = [15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
 const ACCOUNT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const GROUP = /^\d+(?:-\d+)?@g\.us$/;
 // A reconnect may replace the monitor before its old request finishes.
@@ -124,17 +130,26 @@ export async function pruneGroupFromInventory(filename, accountId, jid,
   });
 }
 
+/** WhatsApp's answer when the line asks too often (Baileys: Boom 'rate-overlimit', data 429). */
+function rateLimited(error) {
+  return error?.data === 429 || error?.output?.statusCode === 429 || error?.message === 'rate-overlimit';
+}
+
 export function createWhatsAppGroupDiscovery({ accountId,
   root = process.env.OPENCLAW_STATE_DIR || path.join(os.homedir(), '.openclaw'),
   environment = process.env, now = () => new Date(), warn = console.warn,
   intervalMs = DISCOVERY_INTERVAL_MS, timeoutMs = DISCOVERY_TIMEOUT_MS,
   setIntervalFn = setInterval, clearIntervalFn = clearInterval,
+  setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
 } = {}) {
   const enabled = environment.GENAIE_GROUP_DISCOVERY !== '0' && ACCOUNT.test(accountId ?? '') &&
     !['__proto__', 'constructor', 'prototype'].includes(accountId);
   const filename = inventoryPath(root, accountId);
   const owner = {};
-  let socket, timer, heartbeatTimer, eventTimer, generation = 0, inFlight, session;
+  let socket, timer, heartbeatTimer, retryTimer, generation = 0, inFlight, session;
+  // When the last lookup started, and how many in a row have failed. Kept
+  // across reconnects: a reconnect does not reset WhatsApp's rate limit.
+  let lastStartedAt = null, failures = 0;
   const listeners = [];
 
   function publishConnection(connected) {
@@ -155,23 +170,58 @@ export function createWhatsAppGroupDiscovery({ accountId,
     }).catch(() => warn(`[whatsapp-groups] ${accountId}: connection state unavailable`));
   }
 
-  function membershipChanged(update) {
-    const normalize = value => String(value?.id ?? value ?? '').replace(/:\d+@/, '@');
+  /** True when a participant entry, in any shape Baileys uses, is this line. */
+  function namesUs(participants) {
+    const normalize = value => String(value ?? '').replace(/:\d+@/, '@');
     const identities = new Set([socket?.user?.id, socket?.user?.lid].filter(Boolean).map(normalize));
-    if (update?.action === 'remove' && GROUP.test(update.id ?? '') &&
-        update.participants?.some(participant => identities.has(normalize(participant)))) {
+    return Array.isArray(participants) && participants.some(participant =>
+      [participant?.id, participant?.phoneNumber, participant?.lid, typeof participant === 'string' ? participant : null]
+        .some(value => value && identities.has(normalize(value))));
+  }
+
+  // Only changes to this line's own membership matter here. Everything else --
+  // renames, other people joining or leaving, and the `groups.update` that
+  // Baileys emits for every group a participating lookup returns -- waits for
+  // the hourly scan. Rescanning on those turned each lookup into the trigger
+  // for the next one, until WhatsApp rate-limited the line.
+  function participantsChanged(update) {
+    if (!GROUP.test(update?.id ?? '') || !namesUs(update.participants)) return;
+    if (update.action === 'remove') {
       void pruneGroupFromInventory(filename, accountId, update.id, () => now().getTime());
+    } else if (update.action === 'add') {
+      requestScan();
     }
-    if (eventTimer) clearTimeout(eventTimer);
-    eventTimer = setTimeout(() => { eventTimer = undefined; void (async () => { if (inFlight) await inFlight.done; await scan(); })(); }, 250);
-    eventTimer.unref?.();
+  }
+
+  function groupsCreated() { requestScan(); }
+
+  function nextAllowedAt() {
+    if (lastStartedAt === null) return 0;
+    const wait = failures ? FAILURE_BACKOFF_MS[Math.min(failures, FAILURE_BACKOFF_MS.length) - 1] : MIN_SCAN_GAP_MS;
+    return lastStartedAt + wait;
+  }
+
+  /** Every scan after the one at connect comes through here. Requests made too
+   *  soon are folded into one deferred scan, never dropped and never stacked. */
+  function requestScan() {
+    if (!enabled || !socket || owners.get(filename) !== owner || retryTimer !== undefined) return;
+    // A lookup in flight has already moved lastStartedAt, so this also defers
+    // a request made while one is running.
+    const wait = nextAllowedAt() - now().getTime();
+    if (wait <= 0) { void scan(); return; }
+    const epoch = generation;
+    retryTimer = setTimeoutFn(() => {
+      retryTimer = undefined;
+      if (generation === epoch) requestScan();
+    }, wait);
+    retryTimer?.unref?.();
   }
 
   function stop() {
     if (owners.get(filename) === owner) void publishConnection(false);
     for (const [events, event, listener] of listeners.splice(0)) events.off?.(event, listener);
-    if (eventTimer) clearTimeout(eventTimer);
-    eventTimer = undefined;
+    if (retryTimer !== undefined) clearTimeoutFn(retryTimer);
+    retryTimer = undefined;
     if (heartbeatTimer !== undefined) clearIntervalFn(heartbeatTimer);
     heartbeatTimer = undefined;
     generation++;
@@ -195,6 +245,7 @@ export function createWhatsAppGroupDiscovery({ accountId,
     // Taken before the lookup, so a leave that happens while it is in flight
     // is newer than everything this lookup saw.
     const startedAt = now().getTime();
+    lastStartedAt = startedAt;
     const fetch = Promise.resolve().then(() => sock.groupFetchAllParticipating());
     // A timed-out query may still be pending on Baileys. Do not pile another
     // request onto that socket until it settles (or the connection is replaced).
@@ -209,9 +260,10 @@ export function createWhatsAppGroupDiscovery({ accountId,
         })]);
         if (!groups || typeof groups !== 'object' || Array.isArray(groups)) failure = 'invalid_metadata';
       } catch (error) {
-        failure = error?.discoveryTimeout ? 'lookup_timeout' : 'lookup_failed';
+        failure = error?.discoveryTimeout ? 'lookup_timeout' : rateLimited(error) ? 'lookup_rate_limited' : 'lookup_failed';
       } finally { clearTimeout(deadline); }
       if (!current()) return;
+      failures = failure ? failures + 1 : 0;
       const stamp = now().toISOString();
       try {
         await serialWrite(filename, async () => {
@@ -246,7 +298,10 @@ export function createWhatsAppGroupDiscovery({ accountId,
           forgetOldMarks(filename, startedAt - timeoutMs);
           await atomicSave(filename, inventory, current);
         });
-        if (failure && current()) warn(`[whatsapp-groups] ${accountId}: ${failure}; previous observations retained`);
+        if (failure && current()) {
+          const minutes = Math.round((nextAllowedAt() - now().getTime()) / 60_000);
+          warn(`[whatsapp-groups] ${accountId}: ${failure}; previous observations retained; next lookup in ${minutes} min`);
+        }
       } catch {
         if (current()) warn(`[whatsapp-groups] ${accountId}: inventory unavailable; targeting unchanged`);
       }
@@ -254,7 +309,12 @@ export function createWhatsAppGroupDiscovery({ accountId,
       // Discovery must never reject into the channel's lifecycle or log raw
       // provider errors (which may include private transport details).
       if (current()) warn(`[whatsapp-groups] ${accountId}: discovery unavailable`);
-    }).finally(() => { attempt.finished = true; release(); });
+    }).finally(() => {
+      attempt.finished = true; release();
+      // A failed scan schedules its own retry: the hourly timer alone would
+      // leave the roster stale past its two-hour window after two failures.
+      if (failures && current()) requestScan();
+    });
     return attempt.done;
   }
 
@@ -274,13 +334,15 @@ export function createWhatsAppGroupDiscovery({ accountId,
     owners.set(filename, owner);
     void publishConnection(true);
     if (sock.ev?.on) {
-      for (const event of ['groups.upsert', 'groups.update', 'group-participants.update']) {
-        sock.ev.on(event, membershipChanged);
-        listeners.push([sock.ev, event, membershipChanged]);
+      for (const [event, listener] of [['groups.upsert', groupsCreated], ['group-participants.update', participantsChanged]]) {
+        sock.ev.on(event, listener);
+        listeners.push([sock.ev, event, listener]);
       }
     }
+    // The scan at connect is never deferred: only a scan in this connection
+    // lets the roster treat the line as live.
     void scan();
-    timer = setIntervalFn(() => { void scan(); }, intervalMs);
+    timer = setIntervalFn(() => { requestScan(); }, intervalMs);
     timer?.unref?.();
     heartbeatTimer = setIntervalFn(() => { void publishConnection(true); }, 30_000);
     heartbeatTimer?.unref?.();

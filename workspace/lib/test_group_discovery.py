@@ -104,6 +104,13 @@ class GroupDiscoveryTests(unittest.TestCase):
         self.assertEqual([g["jid"] for g in self.read()["discoveredGroups"]], ["4@g.us"])
         self.assertEqual(self.m, before)
 
+    def test_a_rate_limited_lookup_reads_as_an_error_not_a_damaged_inventory(self):
+        self.save(lastError="lookup_rate_limited", lastAttemptAt=LATER)
+        result = self.read()
+        self.assertEqual(result["groupDiscovery"]["accounts"][0]["status"], "error")
+        self.assertEqual(result["groupDiscovery"]["accounts"][0]["lastError"], "lookup_rate_limited")
+        self.assertEqual(len(result["discoveredGroups"]), 1)
+
     def test_failure_stale_and_disabled_keep_saved_observations(self):
         self.save(lastError="lookup_timeout", lastAttemptAt=LATER)
         result = self.read()
