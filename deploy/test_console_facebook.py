@@ -1,5 +1,6 @@
 """console-facebook (Facebook lines) and its console API route."""
 import contextlib
+import http.client
 import importlib.machinery
 import importlib.util
 import io
@@ -161,11 +162,26 @@ class FacebookRouteTests(unittest.TestCase):
         with result:
             return result.status
 
+    def oversized(self):
+        """Declare a body past the limit and send none: the route must refuse on
+        the length alone, before reading (sending it would race the refusal)."""
+        host, port = self.url.split("/")[2].split(":")
+        connection = http.client.HTTPConnection(host, int(port), timeout=4)
+        try:
+            connection.putrequest("POST", "/internal/console/facebook")
+            for name, value in (("Authorization", "Bearer " + TOKEN), ("Content-Type", "application/json"),
+                                ("Content-Length", str(API.FACEBOOK_BODY_LIMIT + 1))):
+                connection.putheader(name, value)
+            connection.endheaders()
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
     def test_auth_shape_and_bridge_choice(self):
         self.assertEqual(self.post({"op": "lines"}, token="x" * 32), 401)
         self.assertEqual(self.post({"op": "lines"}, content_type="text/plain"), 400)
         self.assertEqual(self.post(b"[1]"), 400)
-        self.assertEqual(self.post(b"x" * (API.FACEBOOK_BODY_LIMIT + 1)), 400)
+        self.assertEqual(self.oversized(), 400)
         self.assertEqual(self.post({"op": "refresh", "line": "fb-shop"}), 200)
         self.assertEqual(self.post({"op": "session", "name": "shop", "storageState": state()}), 200)
         self.assertEqual([name for name, _ in self.seen], ["facebook", "facebookWrites"])
