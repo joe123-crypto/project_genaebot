@@ -511,8 +511,16 @@ connection state after spacing; uncertain sends are never automatically retried.
 
 Inventories bind observations to the hashed WhatsApp identity and connection
 generation. Each successful complete scan replaces membership, including an empty
-scan. Membership events trigger debounced reconciliation; explicit self-removal
-prunes immediately. A local 30-second heartbeat expires after 90 seconds, and a
+scan. Only events about the line's own membership act at once: a self-removal
+prunes immediately, and a self-add or new group asks for a scan. Every scan after
+the one at connect starts at least 10 minutes after the last, and a failed lookup
+waits 15, then 30, then 60 minutes until one succeeds; a `rate-overlimit` answer
+is recorded as `lookup_rate_limited`. Renames and other people's joins and leaves
+wait for the hourly scan. Baileys emits `groups.update` for every group a
+participating lookup returns, so rescanning on it made each lookup start the next
+one; from 2026-12-03 to the fix, lines asked WhatsApp for their group list until it
+answered `rate-overlimit`, all day, while sending nothing. A WhatsApp warning about
+"unauthorized tools" on the ads line followed. A local 30-second heartbeat expires after 90 seconds, and a
 connected inventory expires after two hours without a successful scan. Disconnect
 and unlink remove memberships; reconnect requires a successful scan for the new
 session. Deliberate pauses retain the same identity's last confirmed inventory for
