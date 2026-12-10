@@ -1239,7 +1239,12 @@ The console Groups endpoint reports unassigned discoveries and scan health.
 Entries older than two hours are stale; an offline account or overnight standby
 can cause that normally. Failed lookups retain the last good observations and
 emit sanitized `[whatsapp-groups]` warnings; they never restart a channel or
-change campaign targeting. Set `GENAIE_GROUP_DISCOVERY=0` to disable scans while
+change campaign targeting. Scans after the one at connect are spaced at least
+10 minutes apart and back off 15, 30, then 60 minutes after failures. A warning
+names `lookup_rate_limited` when WhatsApp answered `rate-overlimit` and says when
+the next lookup is. More than a few `[whatsapp-groups] … lookup_*` lines a day
+per account means something is asking too often again: see the README for the
+`groups.update` rescan loop this replaced. Set `GENAIE_GROUP_DISCOVERY=0` to disable scans while
 retaining the inventory. Build/runtime compatibility checks fetch the exact
 WhatsApp 2026.9.9 package before exercising its contracts in the networkless
 test container. See the repository README's *Automatic group discovery* section
