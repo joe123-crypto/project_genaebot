@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  CAPTION_LIMIT, DriverError, chatEntry, classify, parseRequest, post, run, whatsappToHtml,
+} from "./telegram_groups.mjs";
+
+const ENV = { TELEGRAM_API_ID: "12345", TELEGRAM_API_HASH: "0123456789abcdef0123456789abcdef" };
+const rpc = (text, extra = {}) => Object.assign(new Error(text), { text, code: 400, ...extra });
+
+/** Just enough of @mtcute/node for the driver: the client records every call. */
+function fakeLib(behaviour = {}) {
+  const calls = [];
+  class TelegramClient {
+    constructor(options) { calls.push(["new", options]); }
+    async importSession(session) { calls.push(["importSession", session]); }
+    async connect() { calls.push(["connect"]); }
+    async destroy() { calls.push(["destroy"]); }
+    async exportSession() { return behaviour.exported ?? "exported-session"; }
+  }
+  for (const name of ["sendCode", "signIn", "checkPassword", "getPasswordHint", "getMe", "logOut", "sendText", "sendMedia", "sendMediaGroup"]) {
+    TelegramClient.prototype[name] = async function (...args) {
+      calls.push([name, ...args]);
+      const answer = behaviour[name];
+      if (typeof answer === "function") return answer(...args);
+      if (answer instanceof Error) throw answer;
+      return answer ?? { id: calls.length };
+    };
+  }
+  TelegramClient.prototype.iterDialogs = async function* () {
+    calls.push(["iterDialogs"]);
+    for (const dialog of behaviour.dialogs ?? []) yield dialog;
+  };
+  return {
+    calls,
+    TelegramClient,
+    MemoryStorage: class {},
+    Long: { fromString: (value) => ({ long: value }) },
+    html: (text) => ({ html: text }),
+    InputMedia: { photo: (file, params = {}) => ({ photo: file, ...params }) },
+  };
+}
+
+test("requests are checked before anything connects", () => {
+  assert.throws(() => parseRequest({ op: "nope" }), (e) => e.kind === "usage");
+  assert.throws(() => parseRequest({ op: "send_code", phone: "0771234567" }), /international/);
+  assert.throws(() => parseRequest({ op: "status" }), /session/);
+  assert.throws(() => parseRequest({ op: "sign_in", session: "s", phone: "+263771111111", phoneCodeHash: "h", code: "abc" }), /4-8 digits/);
+  assert.equal(parseRequest({ op: "sign_in", session: "s", phone: "+263771111111", phoneCodeHash: "h", code: "12 345" }).code, "12345");
+  const peer = { type: "channel", id: "1111", accessHash: "-99" };
+  assert.throws(() => parseRequest({ op: "post", session: "s", peer: { type: "channel", id: "1" }, text: "x" }), /peer/);
+  assert.throws(() => parseRequest({ op: "post", session: "s", peer, text: "x", images: [{ path: "rel.jpg", contentType: "image/jpeg", filename: "a" }] }), /absolute/);
+  const ok = parseRequest({ op: "post", session: "s", peer, text: "hi", canSendMedia: false });
+  assert.deepEqual([ok.images, ok.canSendMedia], [[], false]);
+});
+
+test("WhatsApp markup becomes Telegram HTML and everything else is escaped", () => {
+  assert.deepEqual(whatsappToHtml("*Sale* _now_ ~old~ <b>&"), {
+    html: "<b>Sale</b> <i>now</i> <s>old</s> &lt;b&gt;&amp;", plain: "Sale now old <b>&",
+  });
+  assert.equal(whatsappToHtml("5 * 3 = 15, file_name_v2").html, "5 * 3 = 15, file_name_v2");
+  assert.equal(whatsappToHtml("https://x.test/a_b_c").html, "https://x.test/a_b_c");
+  assert.equal(whatsappToHtml("```code```").html, "<code>code</code>");
+});
+
+test("only chats the account may post in are listed", () => {
+  const now = 1_000_000;
+  const channel = (extra) => ({ _: "channel", id: 1111, accessHash: { toString: () => "-42" }, title: " Deals ", ...extra });
+  const supergroup = chatEntry(channel({ megagroup: true, username: "deals" }), -1001111, now);
+  assert.deepEqual(supergroup, { id: "-1001111", name: "Deals", username: "deals", kind: "supergroup",
+    peer: { type: "channel", id: "1111", accessHash: "-42" }, canSendMedia: true, slowMode: false });
+  // Members may not write, or may not post links (every caption carries one).
+  assert.equal(chatEntry(channel({ megagroup: true, defaultBannedRights: { sendMessages: true, untilDate: 0 } }), -1, now), null);
+  assert.equal(chatEntry(channel({ megagroup: true, defaultBannedRights: { embedLinks: true, untilDate: 0 } }), -1, now), null);
+  // A personal restriction that has run out no longer counts.
+  assert.ok(chatEntry(channel({ megagroup: true, bannedRights: { sendMessages: true, untilDate: now - 5 } }), -1, now));
+  assert.equal(chatEntry(channel({ megagroup: true, bannedRights: { sendMessages: true, untilDate: now + 5 } }), -1, now), null);
+  // Admins post anyway; pictures can be closed while text is open.
+  assert.ok(chatEntry(channel({ megagroup: true, adminRights: {}, defaultBannedRights: { sendMessages: true, untilDate: 0 } }), -1, now));
+  assert.equal(chatEntry(channel({ megagroup: true, defaultBannedRights: { sendPhotos: true, untilDate: 0 } }), -1, now).canSendMedia, false);
+  // Paid messages would charge the account.
+  assert.equal(chatEntry(channel({ megagroup: true, sendPaidMessagesStars: { toString: () => "5" } }), -1, now), null);
+  // Broadcast channels: only with the right to post.
+  assert.equal(chatEntry(channel({ broadcast: true }), -1, now), null);
+  assert.equal(chatEntry(channel({ broadcast: true, adminRights: { postMessages: false } }), -1, now), null);
+  assert.equal(chatEntry(channel({ broadcast: true, adminRights: { postMessages: true } }), -1, now).kind, "channel");
+  assert.equal(chatEntry(channel({ broadcast: true, creator: true }), -1, now).kind, "channel");
+  assert.equal(chatEntry(channel({ megagroup: true, gigagroup: true }), -1, now), null);
+  // Left, migrated, forbidden and incomplete chats are out.
+  assert.equal(chatEntry(channel({ megagroup: true, left: true }), -1, now), null);
+  assert.equal(chatEntry(channel({ megagroup: true, accessHash: undefined }), -1, now), null);
+  assert.equal(chatEntry({ _: "chat", id: 5, title: "Old", migratedTo: {} }, -5, now), null);
+  assert.equal(chatEntry({ _: "channelForbidden", id: 5 }, -5, now), null);
+  assert.deepEqual(chatEntry({ _: "chat", id: 5, title: "Family" }, -5, now).peer, { type: "chat", id: "5" });
+});
+
+test("errors are sorted into what the caller does next", () => {
+  assert.equal(classify(rpc("AUTH_KEY_UNREGISTERED", { code: 401 })).kind, "session");
+  assert.equal(classify(rpc("PEER_FLOOD")).kind, "blocked");
+  const wait = classify(rpc("FLOOD_WAIT_%d", { seconds: 30, code: 420 }));
+  assert.deepEqual([wait.kind, wait.seconds], ["blocked", 30]);
+  assert.equal(classify(rpc("CHAT_WRITE_FORBIDDEN")).kind, "chat");
+  assert.equal(classify(rpc("SLOWMODE_WAIT_%d", { seconds: 60 })).kind, "chat");
+  assert.equal(classify(rpc("CHAT_SEND_PHOTOS_FORBIDDEN")).kind, "media");
+  assert.equal(classify(rpc("PHONE_CODE_INVALID")).message, "That code is not right.");
+  assert.equal(classify(rpc("API_ID_PUBLISHED_FLOOD")).kind, "usage");
+  assert.equal(classify(new Error("socket hang up"), { sending: true }).kind, "uncertain");
+  assert.equal(classify(new Error("socket hang up")).kind, "usage");
+});
+
+test("sign-in: code, then a two-step password when the account has one", async () => {
+  const lib = fakeLib({ sendCode: { phoneCodeHash: "h1", length: 5, type: "app" }, signIn: rpc("SESSION_PASSWORD_NEEDED"),
+                        getPasswordHint: "pet", checkPassword: { id: 777, firstName: "Shop", username: "shop" } });
+  const sent = await run({ op: "send_code", phone: "+263771111111" }, { lib, env: ENV });
+  assert.deepEqual(sent, { status: "code_sent", phoneCodeHash: "h1", codeLength: 5, delivery: "app", session: "exported-session" });
+  assert.equal(lib.calls[0][1].apiId, 12345);
+  const asked = await run({ op: "sign_in", session: "p", phone: "+263771111111", phoneCodeHash: "h1", code: "12345" }, { lib, env: ENV });
+  assert.deepEqual(asked, { status: "password_needed", hint: "pet", session: "exported-session" });
+  assert.ok(lib.calls.some(([name, session]) => name === "importSession" && session === "p"));
+  const done = await run({ op: "password", session: "p2", password: "hunter2" }, { lib, env: ENV });
+  assert.deepEqual(done, { status: "signed_in", userId: "777", name: "Shop", username: "shop", session: "exported-session" });
+  assert.ok(lib.calls.filter(([name]) => name === "destroy").length >= 3);
+});
+
+test("missing API credentials and refused codes are reported, not thrown raw", async () => {
+  await assert.rejects(run({ op: "send_code", phone: "+263771111111" }, { lib: fakeLib(), env: {} }), (e) => e.kind === "usage");
+  const lib = fakeLib({ signIn: rpc("PHONE_CODE_EXPIRED") });
+  await assert.rejects(run({ op: "sign_in", session: "p", phone: "+263771111111", phoneCodeHash: "h", code: "12345" }, { lib, env: ENV }),
+    (e) => e instanceof DriverError && e.kind === "login" && /expired/.test(e.message));
+});
+
+test("groups lists dialogs that are postable chats", async () => {
+  const dialogs = [
+    { peer: { type: "chat", id: -1001111, raw: { _: "channel", id: 1111, megagroup: true, accessHash: 7n, title: "Deals" } } },
+    { peer: { type: "chat", id: -1002222, raw: { _: "channel", id: 2222, broadcast: true, accessHash: 8n, title: "News" } } },
+    { peer: { type: "user", id: 99, raw: { _: "user" } } },
+  ];
+  const result = await run({ op: "groups", session: "s" }, { lib: fakeLib({ dialogs }), env: ENV });
+  assert.deepEqual(result.groups.map((g) => [g.id, g.kind]), [["-1001111", "supergroup"]]);
+  assert.equal(result.session, "exported-session");
+});
+
+const request = (extra = {}) => parseRequest({ op: "post", session: "s", peer: { type: "channel", id: "1111", accessHash: "-9" },
+  text: "*Sale* {link}", images: [], ...extra });
+const image = (n) => ({ path: `/pics/${n}.jpg`, contentType: "image/jpeg", filename: `${n}.jpg` });
+
+test("a post with one picture carries its caption; several go as an album", async () => {
+  let lib = fakeLib();
+  let result = await post(new lib.TelegramClient({}), lib, request({ images: [image(1)] }));
+  const media = lib.calls.find(([name]) => name === "sendMedia");
+  assert.deepEqual(media[1], { _: "inputPeerChannel", channelId: 1111, accessHash: { long: "-9" } });
+  assert.deepEqual(media[2], { photo: "file:/pics/1.jpg", caption: { html: "<b>Sale</b> {link}" } });
+  assert.deepEqual([result.status, result.pictures], ["posted", 1]);
+
+  lib = fakeLib({ sendMediaGroup: [{ id: 1 }, { id: 2 }] });
+  result = await post(new lib.TelegramClient({}), lib, request({ images: [image(1), image(2)] }));
+  const album = lib.calls.find(([name]) => name === "sendMediaGroup")[2];
+  assert.deepEqual(album.map((m) => Boolean(m.caption)), [true, false]);
+  assert.deepEqual(result.messageIds, [1, 2]);
+});
+
+test("a long caption follows its picture as text; a text-only chat gets the text", async () => {
+  let lib = fakeLib();
+  await post(new lib.TelegramClient({}), lib, request({ text: "x".repeat(CAPTION_LIMIT + 1), images: [image(1)] }));
+  assert.deepEqual(lib.calls.filter(([n]) => n.startsWith("send")).map(([n, , m]) => [n, Boolean(m?.caption)]),
+    [["sendMedia", false], ["sendText", false]]);
+
+  lib = fakeLib();
+  await post(new lib.TelegramClient({}), lib, request({ images: [image(1)], canSendMedia: false }));
+  assert.deepEqual(lib.calls.filter(([n]) => n.startsWith("send")).map(([n]) => n), ["sendText"]);
+
+  lib = fakeLib({ sendMedia: rpc("CHAT_SEND_PHOTOS_FORBIDDEN") });
+  const result = await post(new lib.TelegramClient({}), lib, request({ images: [image(1)] }));
+  assert.deepEqual([result.status, result.pictures], ["posted", 0]);
+  assert.deepEqual(lib.calls.filter(([n]) => n.startsWith("send")).map(([n]) => n), ["sendMedia", "sendText"]);
+});
+
+test("a short FLOOD_WAIT is waited out once; a long one or a broken send is never retried", async () => {
+  let tries = 0;
+  const slept = [];
+  let lib = fakeLib({ sendText: () => { if (tries++ === 0) throw rpc("FLOOD_WAIT_%d", { seconds: 20 }); return { id: 5 }; } });
+  const result = await post(new lib.TelegramClient({}), lib, request(), { sleep: async (ms) => slept.push(ms) });
+  assert.deepEqual([result.status, tries, slept], ["posted", 2, [21_000]]);
+
+  lib = fakeLib({ sendText: rpc("FLOOD_WAIT_%d", { seconds: 3600 }) });
+  await assert.rejects(post(new lib.TelegramClient({}), lib, request(), { sleep: async () => assert.fail("no wait") }),
+    (e) => e.kind === "blocked");
+
+  lib = fakeLib({ sendText: new Error("connection reset") });
+  await assert.rejects(post(new lib.TelegramClient({}), lib, request()), (e) => e.kind === "uncertain");
+  assert.equal(lib.calls.filter(([n]) => n === "sendText").length, 1);
+});

@@ -91,6 +91,15 @@ RUN npm ci --prefix /usr/local/lib/genaie/playwright --omit=dev --ignore-scripts
  && node /usr/local/lib/genaie/playwright/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium \
  && rm -rf /var/lib/apt/lists/* /root/.npm /home/joseph/.npm
 
+# Telegram group posting (workspace/lib/telegram_groups.mjs) signs in as a
+# Telegram user account through @mtcute/node. --ignore-scripts skips building
+# better-sqlite3: the driver keeps its session in memory and never loads it.
+# It runs only on a bot with GENAIE_TELEGRAM_GROUPS=1.
+COPY deploy/railway/telegram-client/package.json deploy/railway/telegram-client/package-lock.json /usr/local/lib/genaie/telegram/
+ENV GENAIE_TELEGRAM_CLIENT=/usr/local/lib/genaie/telegram/node_modules/@mtcute/node/index.js
+RUN npm ci --prefix /usr/local/lib/genaie/telegram --omit=dev --ignore-scripts --no-audit --no-fund \
+ && rm -rf /root/.npm /home/joseph/.npm
+
 # Reuse the upstream pool's native-safe retirement rather than retaining its
 # stateless model-discovery worker for the gateway's entire lifetime.
 COPY deploy/railway/patch-worker-idle.py /usr/local/bin/patch-worker-idle.py

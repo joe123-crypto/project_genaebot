@@ -104,7 +104,7 @@ class ValidationTests(unittest.TestCase):
         bad_line["defaults"]["accounts"]["shop"] = {"channel": "facebook"}
         self.assertIn("fb-<name>", " ".join(promo_membership.validate(bad_line)))
         bad_channel = membership(groups={})
-        bad_channel["defaults"]["accounts"]["x"] = {"channel": "telegram", "number": "+1"}
+        bad_channel["defaults"]["accounts"]["x"] = {"channel": "signal", "number": "+1"}
         self.assertIn("unknown channel", " ".join(promo_membership.validate(bad_channel)))
 
     def test_whatsapp_never_sees_facebook_groups(self):

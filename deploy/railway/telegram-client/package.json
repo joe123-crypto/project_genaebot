@@ -1,0 +1,9 @@
+{
+  "name": "genaie-telegram-client",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned @mtcute/node for workspace/lib/telegram_groups.mjs. Installed with --ignore-scripts: the driver uses an in-memory store, so better-sqlite3's native module is never built or loaded.",
+  "dependencies": {
+    "@mtcute/node": "0.32.9"
+  }
+}

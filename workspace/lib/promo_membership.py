@@ -55,14 +55,17 @@ import json
 
 import facebook_lines
 import promo_broadcast
+import telegram_lines
 
 STATUSES = ("active", "on-hold", "admin-only", "not-a-member")
-SOURCES = ("whatsapp", "operator", "git", "facebook")
+SOURCES = ("whatsapp", "operator", "git", "facebook", "telegram")
 # Which groups a caller wants. Everything that sends on WhatsApp -- targets,
 # caps, timeouts, pacing -- asks for WHATSAPP, the default, so a Facebook group
-# (``<id>@facebook``, see facebook_lines) can never reach the WhatsApp engine.
+# (``<id>@facebook``, see facebook_lines) or a Telegram chat (``<id>@telegram``,
+# see telegram_lines) can never reach the WhatsApp engine.
 WHATSAPP = "whatsapp"
 FACEBOOK = "facebook"
+TELEGRAM = "telegram"
 ALL = None
 DEFAULT_ACTIVITY = "normal"
 DEFAULT_BANDS = {"busy": (6, 10), "normal": (4, 6), "quiet": (1, 3)}
@@ -201,8 +204,13 @@ def promos_for_group(m, jid):
 
 
 def channel_of_group(jid):
-    """``"facebook"`` for a ``<id>@facebook`` group, otherwise ``"whatsapp"``."""
-    return FACEBOOK if facebook_lines.is_group(jid) else WHATSAPP
+    """``"facebook"`` for a ``<id>@facebook`` group, ``"telegram"`` for a
+    ``<id>@telegram`` chat, otherwise ``"whatsapp"``."""
+    if facebook_lines.is_group(jid):
+        return FACEBOOK
+    if telegram_lines.is_group(jid):
+        return TELEGRAM
+    return WHATSAPP
 
 
 def groups_for_promo(m, promo, include_paused=False, channel=WHATSAPP):
@@ -217,8 +225,8 @@ def groups_for_promo(m, promo, include_paused=False, channel=WHATSAPP):
     assignments -- where a paused one has to appear, or it cannot be resumed.
     Anything that decides where ads go must leave it False.
 
-    ``channel`` picks WhatsApp groups (the default), Facebook groups, or with
-    ``ALL`` both."""
+    ``channel`` picks WhatsApp groups (the default), Facebook groups, Telegram
+    chats, or with ``ALL`` every channel."""
     jids = []
     weekly = {}
     for jid, entry in groups(m).items():
@@ -241,7 +249,12 @@ def facebook_targets(m, promo):
     by the Facebook line that posts to each, in membership order. Weekly-limited
     groups are included only on one of their weekdays (``weekly`` is honoured the
     same way the WhatsApp engine honours it)."""
-    daily, weekly = groups_for_promo(m, promo, channel=FACEBOOK)
+    return channel_targets(m, promo, FACEBOOK)
+
+
+def channel_targets(m, promo, channel):
+    """``facebook_targets`` for any channel whose groups name their line."""
+    daily, weekly = groups_for_promo(m, promo, channel=channel)
     out = {}
     all_groups = groups(m)
     for jid in list(daily) + list(weekly):
@@ -327,11 +340,12 @@ def validate(m):
         errors.append("defaults.accounts must be an object")
         raw_accounts = {}
     facebook = set()
+    telegram = set()
     for acct, cfg in (raw_accounts or {}).items():
         if not isinstance(cfg, dict):
             errors.append("defaults.accounts[%r] must be an object" % acct)
             continue
-        if cfg.get("channel") not in (None, WHATSAPP, FACEBOOK):
+        if cfg.get("channel") not in (None, WHATSAPP, FACEBOOK, TELEGRAM):
             errors.append("defaults.accounts[%r]: unknown channel %r" % (acct, cfg.get("channel")))
             continue
         if facebook_lines.is_line(cfg):
@@ -340,6 +354,15 @@ def validate(m):
             facebook.add(acct)
             if not facebook_lines.is_line_id(acct):
                 errors.append("defaults.accounts[%r]: a Facebook line id is fb-<name>" % acct)
+            continue
+        if telegram_lines.is_line(cfg):
+            # A Telegram line keeps its phone as ``phone``: a ``number`` would
+            # make it a WhatsApp line everywhere account_numbers is read.
+            telegram.add(acct)
+            if not telegram_lines.is_line_id(acct):
+                errors.append("defaults.accounts[%r]: a Telegram line id is tg-<name>" % acct)
+            if cfg.get("number") is not None:
+                errors.append("defaults.accounts[%r]: a Telegram line has no WhatsApp number" % acct)
             continue
         number = cfg.get("number")
         if not isinstance(number, str) or not number.strip():
@@ -366,10 +389,17 @@ def validate(m):
             # No account is fine: the roster posts from the line that joined it.
             if entry.get("account") is not None and entry.get("account") not in facebook:
                 errors.append("%s: a Facebook group must name a Facebook line as its account" % where)
+        elif telegram_lines.is_group(jid):
+            if not telegram_lines.is_group_key(jid):
+                errors.append("%s: not a Telegram chat id" % where)
+            if entry.get("account") is not None and entry.get("account") not in telegram:
+                errors.append("%s: a Telegram chat must name a Telegram line as its account" % where)
         elif not str(jid).endswith("@g.us"):
             errors.append("%s: JID does not end in @g.us" % where)
         elif entry.get("account") in facebook:
             errors.append("%s: a WhatsApp group cannot be on a Facebook line" % where)
+        elif entry.get("account") in telegram:
+            errors.append("%s: a WhatsApp group cannot be on a Telegram line" % where)
         status = status_of(entry)
         if status not in STATUSES:
             errors.append("%s: unknown status %r (expected one of %s)"

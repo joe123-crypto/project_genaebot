@@ -12,6 +12,7 @@ import time
 
 import facebook_lines
 import group_discovery
+import telegram_lines
 
 CAPABILITY = 1
 HEARTBEAT_SECONDS = 90
@@ -30,9 +31,9 @@ def resolve(membership, env=None, now=None):
     directory = root / 'whatsapp-groups'
     account_ids = set(configured)
     account_ids.update(p.stem for p in directory.glob('*.json'))
-    # A Facebook line has no WhatsApp inventory; its groups come from its own
-    # refresh, below.
-    account_ids = {a for a in account_ids if not facebook_lines.is_line(configured.get(a))}
+    # A Facebook or Telegram line has no WhatsApp inventory; its groups come
+    # from its own refresh, below.
+    account_ids = {a for a in account_ids if not telegram_lines.is_side_line(configured.get(a))}
     if env.get('GENAIE_GROUP_DISCOVERY') == '0':
         account_ids = set()
     account_ids.difference_update(membership.get('_retiredLines') or [])
@@ -76,6 +77,8 @@ def resolve(membership, env=None, now=None):
             continue  # Missing, corrupt, expired and obsolete inventories fail closed.
     if facebook_lines.enabled(env):
         _facebook_presence(membership, env, now, found, states)
+    if telegram_lines.enabled(env):
+        _side_presence(telegram_lines, membership, env, now, found, states)
     groups = {}
     settings = membership.get('groups') or {}
     retiring = set(membership.get('_retiringGroups') or [])
@@ -89,7 +92,7 @@ def resolve(membership, env=None, now=None):
         display = effective or (preferred if preferred in observation['accounts'] else observation['accounts'][0])
         entry = dict(copy.deepcopy(saved))
         entry.update(name=saved.get('name') or observation['name'],
-                     source=saved.get('source') or ('facebook' if facebook_lines.is_group(jid) else 'whatsapp'),
+                     source=saved.get('source') or _source(jid),
                      status=saved.get('status') or 'active', activity=saved.get('activity') or (membership.get('defaults') or {}).get('activity') or 'normal', account=display,
                      promos=list(saved.get('promos') or []), memberAccounts=observation['accounts'], postingAccounts=candidates,
                      preferredAccount=saved.get('account'), postingAccount=effective, canPost=effective is not None)
@@ -102,6 +105,14 @@ def resolve(membership, env=None, now=None):
                        'validUntil': stamp(valid_until), 'lines': states}
 
 
+def _source(jid):
+    if facebook_lines.is_group(jid):
+        return 'facebook'
+    if telegram_lines.is_group(jid):
+        return 'telegram'
+    return 'whatsapp'
+
+
 def _facebook_presence(membership, env, now, found, states):
     """Add the groups each Facebook line had joined at its last refresh.
 
@@ -109,15 +120,21 @@ def _facebook_presence(membership, env, now, found, states):
     facebook_lines). One whose session was last found signed out is ``paused``:
     its groups stay listed, so their settings remain visible, but nothing posts
     to them until the session is pushed again."""
+    _side_presence(facebook_lines, membership, env, now, found, states)
+
+
+def _side_presence(lines, membership, env, now, found, states):
+    """The groups of every line of one non-WhatsApp channel (``lines`` is
+    facebook_lines or telegram_lines), by the rule _facebook_presence states."""
     retired = set(membership.get('_retiredLines') or [])
-    for line in facebook_lines.configured_lines(membership):
-        if line in retired or not facebook_lines.has_session(line, env):
+    for line in lines.configured_lines(membership):
+        if line in retired or not lines.has_session(line, env):
             continue
-        inventory = facebook_lines.read_inventory(line, env, now)
+        inventory = lines.read_inventory(line, env, now)
         if not inventory:
             continue
-        states[line] = 'posting' if facebook_lines.signed_in(line, env) else 'paused'
-        seen = facebook_lines.inventory_refreshed_at(line, env) or ''
+        states[line] = 'posting' if lines.signed_in(line, env) else 'paused'
+        seen = lines.inventory_refreshed_at(line, env) or ''
         for key, observation in inventory.items():
             row = found.setdefault(key, {'accounts': [], 'posting': [], 'name': None, 'seen': ''})
             row['accounts'].append(line)
