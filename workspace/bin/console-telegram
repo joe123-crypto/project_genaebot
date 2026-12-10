@@ -13,6 +13,14 @@ Operations (``"op"``):
     written to Firestore yet; the sign-in in progress waits on the volume.
     Replacing an existing line requires reconnect=true. The initiating actor
     must complete the code, password and finish steps.
+    Answers ``"step": "code_sent"`` with ``delivery`` (where the code went:
+    ``app``, ``sms``, ``call``, ``email``, ``email_required``, ...),
+    ``nextDelivery`` (where ``resend`` would send it; ``none`` when nowhere) and
+    ``timeout`` (seconds Telegram wants before a resend, or null).
+``resend``    ``{"line": "tg-shop1", "actor": "..."}``
+    Asks Telegram to send the code of the sign-in in progress the next way
+    (usually SMS or a call, when the app message did not arrive); answers like
+    ``login``. The earlier code stops working.
 ``code``      ``{"line": "tg-shop1", "code": "12345", "actor": "..."}``
     Gives Telegram the code. Answers ``"step": "authorized"`` when Telegram
     accepts the account, or ``"step": "password_needed"`` when the account has
@@ -69,7 +77,8 @@ import telegram_delivery  # noqa: E402
 import telegram_lines  # noqa: E402
 
 MAX_REQUEST_BYTES = 16 * 1024
-OPS = {"login": {"name", "phone", "actor", "reconnect"}, "code": {"line", "code", "actor"},
+OPS = {"login": {"name", "phone", "actor", "reconnect"}, "resend": {"line", "actor"},
+       "code": {"line", "code", "actor"},
        "password": {"line", "password", "actor"}, "finish": {"line", "actor"}, "lines": set(),
        "check": {"line"}, "refresh": {"line"}, "groups": {"line"}, "remove": {"line"}}
 # The op that writes Firestore; console-api sends it through its write bridge.
@@ -156,10 +165,13 @@ def talk(line, request, env, driver=None, timeout=QUICK_TIMEOUT_SECONDS):
 def refused(answer, doing):
     """The Refused for a driver answer that was not ok."""
     kind = answer.get("kind")
+    # The driver words its login and limit refusals itself ("That code is not
+    # right.", "...wait 300 s..."), from a fixed list; anything else stays generic.
+    error = str(answer.get("error") or "")[:300]
     if kind == "login":
-        return Refused("Telegram refused the sign-in. Check your details or start again.", status=400)
+        return Refused(error or "Telegram refused the sign-in. Check your details or start again.", status=400)
     if kind == "blocked":
-        return Refused("Telegram is limiting this account. Try again later.", status=429)
+        return Refused(error or "Telegram is limiting this account. Try again later.", status=429)
     return Refused("%s could not run. Try again later." % doing, status=503)
 
 
@@ -187,8 +199,34 @@ def login(line, request, env, driver=None):
     telegram_lines.save_pending(line, env, name=str(request["name"]).strip(), phone=phone,
                                 phoneCodeHash=result["phoneCodeHash"], session=result["session"],
                                 needsPassword=False, actor=request.get("actor"))
+    return code_sent(line, result)
+
+
+def code_sent(line, result):
     return {"line": line, "step": "code_sent", "codeLength": result.get("codeLength"),
-            "delivery": result.get("delivery")}
+            "delivery": result.get("delivery"), "nextDelivery": result.get("nextDelivery"),
+            "timeout": result.get("timeout")}
+
+
+def resend(request, env, driver=None):
+    """Sends the pending sign-in's code the next way Telegram offers. The new
+    code gets the full 15 minutes; the earlier one stops working."""
+    line = request["line"]
+    pending = pending_for(request, env)
+    if pending.get("stage") == "authorized":
+        raise Refused("This sign-in is already authorized. Retry the last step.", status=409)
+    if pending.get("needsPassword"):
+        raise Refused("The code was accepted; enter the two-step verification password.", status=409)
+    answer = talk(line, {"op": "resend_code", "session": pending["session"], "phone": pending["phone"],
+                         "phoneCodeHash": pending["phoneCodeHash"]}, env, driver)
+    if not answer.get("ok"):
+        if "expired" in str(answer.get("error") or "").lower():
+            telegram_lines.clear_pending(line, env)
+        raise refused(answer, "Sending the code again")
+    result = answer["result"]
+    telegram_lines.save_pending(line, env, **kept(pending, phoneCodeHash=result["phoneCodeHash"],
+                                                  session=result["session"]))
+    return code_sent(line, result)
 
 
 def pending_for(request, env, password=False):
@@ -387,6 +425,8 @@ def main(stdin=None, stdout=None, env=None, driver=None):
         with lock:
             if op == "login":
                 result = login(line, request, env, driver)
+            elif op == "resend":
+                result = resend(request, env, driver)
             elif op == "code":
                 result = sign_in(request, env, driver)
             elif op == "password":

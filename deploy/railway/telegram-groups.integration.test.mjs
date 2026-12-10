@@ -54,7 +54,7 @@ test('the library has everything the driver calls', { skip }, async () => {
   const client = new lib.TelegramClient({ apiId: 12345, apiHash: ENV.TELEGRAM_API_HASH, storage: new lib.MemoryStorage(),
     logLevel: 0, disableUpdates: true });
   try {
-    for (const method of ['importSession', 'exportSession', 'connect', 'destroy', 'sendCode', 'signIn', 'checkPassword',
+    for (const method of ['importSession', 'exportSession', 'connect', 'destroy', 'sendCode', 'resendCode', 'signIn', 'checkPassword',
       'getPasswordHint', 'getMe', 'logOut', 'iterDialogs', 'sendText', 'sendMedia', 'sendMediaGroup']) {
       assert.equal(typeof client[method], 'function', method);
     }

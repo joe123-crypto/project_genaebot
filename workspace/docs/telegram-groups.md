@@ -84,7 +84,8 @@ body of at most 16 KB. `workspace/bin/console-telegram` handles it.
 
 | `op` | Body | What it does |
 |---|---|---|
-| `login` | `name`, `phone`, `actor` | asks Telegram to send a code (usually to the account's Telegram app); answers `"step": "code_sent"` |
+| `login` | `name`, `phone`, `actor` | asks Telegram to send a code (usually to the account's Telegram app); answers `"step": "code_sent"` with `delivery` (where it went), `nextDelivery` (where `resend` would send it, `none` when nowhere) and `timeout` |
+| `resend` | `line`, `actor` | sends the pending code the next way Telegram offers (SMS, a call); answers like `login`, and the earlier code stops working |
 | `code` | `line`, `code`, `actor` | gives Telegram the code: `"step": "authorized"`, or `"step": "password_needed"` with the account's hint |
 | `password` | `line`, `password`, `actor` | gives Telegram the two-step password: `"step": "authorized"`; the password is never stored |
 | `finish` | `line`, `actor` | writes the line for an authorized sign-in and stores its session: `"step": "signed_in"`. Never talks to Telegram |
@@ -100,6 +101,15 @@ validated, audited writer as every console edit and stores the session only afte
 succeeds. The console API runs `finish` itself straight after an `authorized` answer, so the
 console sees one `signed_in`. If the write fails, the authorized sign-in waits (15 minutes from
 the code being sent), and sending the code again retries the write without asking Telegram.
+
+**Codes that never arrive.** Telegram can answer `delivery: "app"` (the code is in the account's
+"Telegram" chat) and then deliver nothing: its anti-spam holds codes back for a new api_id used from
+a server, and after repeated requests. The console's "Send the code another way" calls `resend`,
+which usually moves the code to SMS or a call. console-api logs every `login` and `resend` as
+`telegram/<op> tg-<name>: code sent via '<delivery>', next '<nextDelivery>'` (never the phone),
+the only record of where Telegram said it sent a code. Telegram reserves SMS for third-party apps
+it has enabled (email sms@telegram.org with `#enableSMS` in the subject), so a resend can also be
+refused or silent; then wait a few hours before trying again.
 
 - Signing in an account that is already connected as another line is refused, and the new session
   is signed out again. Two lines on one account would post twice and split its limits.
@@ -167,7 +177,7 @@ How each outcome is handled:
 ## The driver
 
 `workspace/lib/telegram_groups.mjs` reads one JSON request on stdin and writes one JSON answer on
-stdout. Its ops are `send_code`, `sign_in`, `password`, `status`, `groups`, `post` and `log_out`.
+stdout. Its ops are `send_code`, `resend_code`, `sign_in`, `password`, `status`, `groups`, `post` and `log_out`.
 It is handed the session and hands back any refreshed session. `telegram_lines.py` owns the files.
 
 It loads `@mtcute/node` from `GENAIE_TELEGRAM_CLIENT`. The image pins 0.32.9 under

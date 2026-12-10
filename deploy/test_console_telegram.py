@@ -73,7 +73,7 @@ class ConsoleTelegramTests(unittest.TestCase):
 
     def call(self, request, env=None, driver=None):
         out = io.StringIO()
-        if isinstance(request, dict) and request.get("op") in {"login", "code", "password", "finish"}:
+        if isinstance(request, dict) and request.get("op") in {"login", "resend", "code", "password", "finish"}:
             request = {"actor": "joe", **request}
         raw = request if isinstance(request, bytes) else json.dumps(request).encode()
         code = CT.main(io.BytesIO(raw), out, env or self.env, driver)
@@ -154,9 +154,42 @@ class ConsoleTelegramTests(unittest.TestCase):
         self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SIGNED)
         self.assertIsNone(telegram_lines.read_pending("tg-shop", self.env))
 
+    def test_resend_sends_the_code_another_way_and_signs_in_with_the_new_one(self):
+        driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "h1", "codeLength": 5, "delivery": "app",
+                                                          "nextDelivery": "sms", "timeout": 60, "session": PENDING}},
+                        resend_code={"ok": True, "result": {"phoneCodeHash": "h2", "codeLength": 5, "delivery": "sms",
+                                                            "nextDelivery": "none", "timeout": None, "session": PENDING + "2"}},
+                        sign_in={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED}})
+        with self.writer():
+            self.assertEqual(self.call({"op": "resend", "line": "tg-shop"}, driver=driver)["status"], 409)  # nothing started
+            started = self.call({"op": "login", "name": "shop", "phone": "+263771111111"}, driver=driver)
+            self.assertEqual((started["delivery"], started["nextDelivery"], started["timeout"]), ("app", "sms", 60))
+            self.assertEqual(self.call({"op": "resend", "line": "tg-shop", "actor": "other"}, driver=driver)["status"], 409)
+            again = self.call({"op": "resend", "line": "tg-shop"}, driver=driver)
+            self.assertEqual((again["status"], again["step"], again["delivery"], again["nextDelivery"]),
+                             (200, "code_sent", "sms", "none"))
+            self.assertNotIn("session", again)
+            self.assertEqual(self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)["step"], "authorized")
+            self.assertEqual(self.call({"op": "resend", "line": "tg-shop"}, driver=driver)["status"], 409)  # already accepted
+        self.assertEqual(driver.requests[1], {"op": "resend_code", "session": PENDING, "phone": "+263771111111",
+                                              "phoneCodeHash": "h1"})
+        self.assertEqual({k: driver.requests[2][k] for k in ("session", "phoneCodeHash")},
+                         {"session": PENDING + "2", "phoneCodeHash": "h2"})
+
+    def test_a_resend_telegram_refuses_says_why(self):
+        driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "h1", "session": PENDING}},
+                        resend_code={"ok": False, "kind": "login",
+                                     "error": "Telegram has no other way left to send the code. Start again later."})
+        with self.writer():
+            self.call({"op": "login", "name": "shop", "phone": "+263771111111"}, driver=driver)
+            refused = self.call({"op": "resend", "line": "tg-shop"}, driver=driver)
+        self.assertEqual((refused["status"], refused["error"]),
+                         (400, "Telegram has no other way left to send the code. Start again later."))
+        self.assertIsNotNone(telegram_lines.read_pending("tg-shop", self.env))  # the first code can still be entered
+
     def test_two_step_password_and_a_wrong_code(self):
         driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "h1", "session": PENDING}},
-                        sign_in=lambda r: ({"ok": False, "kind": "login", "error": "Code 11111 is not right."} if r["code"] == "11111"
+                        sign_in=lambda r: ({"ok": False, "kind": "login", "error": "That code is not right."} if r["code"] == "11111"
                                            else {"ok": True, "result": {"status": "password_needed", "hint": "pet",
                                                                         "session": PENDING + "2"}}),
                         password={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED}})
@@ -165,7 +198,7 @@ class ConsoleTelegramTests(unittest.TestCase):
             self.assertEqual(self.call({"op": "password", "line": "tg-shop", "password": "x"}, driver=driver)["status"], 409)
             wrong = self.call({"op": "code", "line": "tg-shop", "code": "11111"}, driver=driver)
             self.assertEqual(wrong["status"], 400)
-            self.assertNotIn("11111", wrong["error"])
+            self.assertEqual(wrong["error"], "That code is not right.")  # the driver's fixed words, never the code
             asked = self.call({"op": "code", "line": "tg-shop", "code": "22222"}, driver=driver)
             self.assertEqual((asked["status"], asked["step"], asked["hint"]), (200, "password_needed", "pet"))
             self.assertEqual(self.writes, [])
@@ -334,6 +367,21 @@ class TelegramRouteTests(unittest.TestCase):
                          ["telegram", "telegram", "telegramWrites", "telegram", "telegram", "telegramReads", "telegramReads"])
         # An authorized code is finished under the write lock, with the actor and no code.
         self.assertEqual(self.seen[2][1], {"op": "finish", "line": "tg-shop", "actor": "joe"})
+
+    def test_code_requests_log_the_route_but_never_the_phone(self):
+        logged = []
+        with patch.object(API, "log", side_effect=logged.append):
+            API.log_code_route({"op": "login", "name": "shop", "phone": "+263771111111"}, 200,
+                               b'{"ok": true, "delivery": "app", "nextDelivery": "sms", "timeout": 60}')
+            API.log_code_route({"op": "resend", "line": "tg-shop\nforged", "actor": "joe"}, 400,
+                               b'{"ok": false, "error": "Telegram has no other way left to send the code."}')
+            API.log_code_route({"op": "login", "name": "shop"}, 502, b"not json")
+        self.assertEqual(logged[0], "telegram/login tg-shop: code sent via 'app', next 'sms', resend after 60 s")
+        self.assertEqual(logged[1], "telegram/resend tg-shop?forged: 400 'Telegram has no other way left to send the code.'")
+        self.assertEqual(logged[2], "telegram/login tg-shop: 502 ''")
+        self.assertNotIn("771111111", " ".join(logged))
+        self.assertEqual(self.post({"op": "resend", "line": "tg-shop", "actor": "joe"}), 200)
+        self.assertEqual(self.seen[-1][0], "telegram")
 
 
 if __name__ == "__main__":
