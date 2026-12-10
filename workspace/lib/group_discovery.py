@@ -137,9 +137,10 @@ def _read(membership, env, now, cutoffs, only_jid=None):
     directory = _runtime(env) / "whatsapp-groups"
     configured = membership.get("groups") or {}
     configured_lines = (membership.get("defaults") or {}).get("accounts") or {}
-    # A Facebook line is not a WhatsApp account and has no inventory here.
+    # A Facebook or Telegram line is not a WhatsApp account and has no
+    # inventory here.
     account_ids = {line for line, cfg in configured_lines.items()
-                   if not (isinstance(cfg, dict) and cfg.get("channel") == "facebook")}
+                   if not (isinstance(cfg, dict) and cfg.get("channel") in ("facebook", "telegram"))}
     try:
         account_ids.update(p.stem for p in directory.glob("*.json"))
     except OSError:

@@ -1311,6 +1311,32 @@ directory during runtime cleanup: deleting it signs every Facebook line out.
 `facebook-groups.integration.test.mjs` runs the driver and the real browser
 against a local fake Facebook, inside the image job; it has no network access.
 
+## Telegram group posting
+
+Off unless the service has `GENAIE_TELEGRAM_GROUPS=1`, and it needs
+`TELEGRAM_API_ID` and `TELEGRAM_API_HASH` from my.telegram.org. See
+[workspace/docs/telegram-groups.md](../../workspace/docs/telegram-groups.md).
+The image always contains `@mtcute/node` 0.32.9 from
+`deploy/railway/telegram-client/` (a committed lock), in
+`/usr/local/lib/genaie/telegram`. It is installed with `--ignore-scripts`
+because the driver keeps its session in memory and never loads better-sqlite3,
+so no native build happens.
+
+The route is `POST /internal/console/telegram` (console token, at most 16 KB).
+Only `finish`, which completes a sign-in, writes Firestore: it needs the write
+key, is serialized with config writes and never talks to Telegram. The API runs
+it itself after a `code` or `password` that answers `authorized`. Requests that
+talk to Telegram run one at a time on their own bridge with a four-minute limit,
+and `lines` / `groups` reads on a third, so a slow refresh never holds up the
+console's pages.
+
+Sessions, inventories and per-line ledgers are under
+`/home/joseph/.openclaw/runtime/telegram/<line>/` (mode 700). Keep that
+directory during runtime cleanup: deleting it signs every Telegram line out.
+
+`telegram-groups.integration.test.mjs` checks, inside the image job, that the
+pinned library still has everything the driver calls; it has no network access.
+
 ## Human takeover of a customer chat
 
 The operator runs the business from the same WhatsApp account as the bot, so a

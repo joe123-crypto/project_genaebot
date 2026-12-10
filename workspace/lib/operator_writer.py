@@ -56,6 +56,7 @@ if LIB not in sys.path:
 
 import facebook_lines
 import operator_config  # noqa: E402
+import telegram_lines  # noqa: E402
 
 # Rank in steps of ten, so a document added between two others needs no
 # renumbering of its neighbours.
@@ -70,9 +71,10 @@ AUDIT_COLLECTION = "audit"
 EDITABLE = {
     "groups": ("name", "source", "status", "activity", "account", "daily_cap",
                "promos", "paused_promos", "weekly", "note"),
-    # channel/name/facebookUserId describe a Facebook line (facebook_lines);
+    # channel/name/facebookUserId describe a Facebook line (facebook_lines),
+    # channel/name/telegramUserId/phone a Telegram line (telegram_lines);
     # promo_membership.validate keeps a WhatsApp line from claiming them.
-    "lines": ("number", "channel", "name", "facebookUserId"),
+    "lines": ("number", "channel", "name", "facebookUserId", "telegramUserId", "phone"),
     "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks", "deliveryMode"),
     "settings": ("activity", "caps_enabled", "rotation_enabled", "contact_account",
                  "bands"),
@@ -518,7 +520,8 @@ def write_group_batch(changes, actor, env=None, *, dry_run=False, store=None, no
         if (not isinstance(change, dict) or set(change) - {"id", "fields", "expected"}
                 or not isinstance(change.get("id"), str)
                 or not (re.fullmatch(r"[0-9]+(?:-[0-9]+)?@g\.us", change["id"])
-                        or facebook_lines.is_group_key(change["id"]))
+                        or facebook_lines.is_group_key(change["id"])
+                        or telegram_lines.is_group_key(change["id"]))
                 or not isinstance(change.get("fields"), dict)
                 or not isinstance(change.get("expected", {}), dict)
                 or set(change.get("expected", {})) - set(change["fields"])):

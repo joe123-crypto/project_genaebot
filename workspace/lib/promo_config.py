@@ -141,7 +141,7 @@ def resolve(promo, env=None, err=None, config_loader=None, roster_resolver=None,
                   % (PREFIX, loaded.get("fetchedAt"), loaded["degraded"]))
     return {"source": loaded["source"], "mode": FIRESTORE, "doc": doc,
             "membership": membership, "savedMembership": saved_membership, "roster": roster,
-            "rosterEnv": {key: env[key] for key in ("OPENCLAW_STATE_DIR", "GENAIE_GROUP_DISCOVERY", "GENAIE_FACEBOOK_GROUPS") if key in env}, "switches": switches,
+            "rosterEnv": {key: env[key] for key in ("OPENCLAW_STATE_DIR", "GENAIE_GROUP_DISCOVERY", "GENAIE_FACEBOOK_GROUPS", "GENAIE_TELEGRAM_GROUPS") if key in env}, "switches": switches,
             "storeSwitches": dict(loaded["enabled"]), "cronSwitches": cron,
             "enabled": loaded["enabled"].get(slug), "report": loaded["report"],
             "deleted": loaded.get("deleted", []), "notes": notes}

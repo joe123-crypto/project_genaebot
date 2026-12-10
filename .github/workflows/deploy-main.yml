@@ -151,6 +151,7 @@ jobs:
                 deploy/railway/console-accounts.integration.test.mjs \
                 deploy/railway/customer-bot.integration.test.mjs \
                 deploy/railway/facebook-groups.integration.test.mjs \
+                deploy/railway/telegram-groups.integration.test.mjs \
                 deploy/railway/worker-idle.integration.test.mjs \
                 deploy/railway/history-idle.integration.test.mjs \
                 deploy/railway/catalog-recovery.integration.test.mjs

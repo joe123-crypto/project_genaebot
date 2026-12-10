@@ -586,6 +586,11 @@ def sync_run_timeouts(store):
         facebook = facebook_delivery.timeout_seconds(clean, slug)
         if facebook:
             wanted = max(wanted, facebook + facebook_delivery.DRIVER_TIMEOUT_SECONDS)
+        # Telegram too, in its own thread.
+        import telegram_delivery
+        telegram = telegram_delivery.timeout_seconds(clean, slug)
+        if telegram:
+            wanted = max(wanted, telegram + telegram_delivery.DRIVER_TIMEOUT_SECONDS)
         if doc.get("timeoutSeconds") == wanted:
             continue
         set_run_timeout(slug, store, wanted)
@@ -778,10 +783,19 @@ def records(membership, day, switches=None, only_slug=None):
                 line = promo_membership.account_of(membership["groups"][jid])
                 facebook_accounts[line] = facebook_accounts.get(line, 0) + 1
             result[-1].update(facebookCount=len(fb_daily) + len(fb_weekly), facebookAccounts=facebook_accounts)
+        import telegram_lines
+        if telegram_lines.enabled():
+            # The same, for Telegram chats.
+            tg_daily, tg_weekly = promo_membership.groups_for_promo(membership, slug, channel=promo_membership.TELEGRAM)
+            telegram_accounts = {}
+            for jid in list(tg_daily) + list(tg_weekly):
+                line = promo_membership.account_of(membership["groups"][jid])
+                telegram_accounts[line] = telegram_accounts.get(line, 0) + 1
+            result[-1].update(telegramCount=len(tg_daily) + len(tg_weekly), telegramAccounts=telegram_accounts)
     return result
 
 
-def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure=None, facebook=None):
+def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure=None, facebook=None, telegram=None):
     """Reuse the complete broadcast engine, with one config read and day."""
     import fcntl
     import promo_broadcast
@@ -831,41 +845,60 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
                     tracking=campaign.get("tracking") or None, track_clicks=campaign.get("trackClicks", True), promo_name=slug + "-promo", argv=argv or [],
                     cron_timeout=campaign["timeoutSeconds"], run_day=day, cap_day=now.astimezone(ZoneInfo("Africa/Harare")).date(), resolve_config=lambda *args, **kwargs: source,
                     delivery_source=delivery_source)
+        import facebook_delivery
         import facebook_lines
-        if not facebook_lines.enabled():
+        import telegram_delivery
+        import telegram_lines
+        sides = []
+        if facebook_lines.enabled():
+            sides.append(("facebook", facebook or facebook_delivery.run))
+        if telegram_lines.enabled():
+            sides.append(("telegram", telegram or telegram_delivery.run))
+        if not sides:
             return whatsapp()
-        return with_facebook(whatsapp, slug, campaign, source["membership"], day, paths, state, argv or [], dry, facebook)
+        return with_side_channels(whatsapp, sides, slug, campaign, source["membership"], day, paths, state, argv or [], dry)
 
 
 def with_facebook(whatsapp, slug, campaign, membership, day, paths, state, argv, dry, facebook=None):
-    """Run a campaign's WhatsApp broadcast and its Facebook groups together.
-
-    Facebook posts minutes apart, so it runs in a thread beside the broadcast
-    rather than after it, and the scheduled job stays one run covering both. A
-    dry run prints the two one after the other. The run's status is the worse
-    of the two; Facebook never changes it when the campaign has no Facebook
-    groups."""
+    """Run a campaign's WhatsApp broadcast and its Facebook groups together."""
     import facebook_delivery
-    post = facebook or facebook_delivery.run
-    result = {}
+    return with_side_channels(whatsapp, [("facebook", facebook or facebook_delivery.run)],
+                              slug, campaign, membership, day, paths, state, argv, dry)
 
-    def facebook_half():
+
+def with_side_channels(whatsapp, sides, slug, campaign, membership, day, paths, state, argv, dry):
+    """Run a campaign's WhatsApp broadcast and its other channels together.
+
+    ``sides`` is ``[(name, post)]``, one per channel that is switched on
+    (facebook_delivery.run, telegram_delivery.run). They post minutes apart, so
+    each runs in a thread beside the broadcast rather than after it, and the
+    scheduled job stays one run covering them all. A dry run prints them one
+    after the other. The run's status is the worst of them; a channel never
+    changes it when the campaign has no groups there, and a fault in one never
+    costs another."""
+    results = {}
+
+    def side(name, post):
         try:
-            result["code"] = post(slug=slug, campaign=campaign, membership=membership, day=day,
-                                  image_paths=paths, state_dir=state, argv=argv)
-        except Exception as exc:  # A Facebook fault must never cost the WhatsApp run.
-            sys.stderr.write("[facebook] %s: run failed: %s: %s\n" % (slug, type(exc).__name__, exc))
-            result["code"] = 1
+            results[name] = post(slug=slug, campaign=campaign, membership=membership, day=day,
+                                 image_paths=paths, state_dir=state, argv=argv)
+        except Exception as exc:  # One channel's fault must never cost another's run.
+            sys.stderr.write("[%s] %s: run failed: %s: %s\n" % (name, slug, type(exc).__name__, exc))
+            results[name] = 1
     if dry:
         code = whatsapp()
-        facebook_half()
+        for name, post in sides:
+            side(name, post)
     else:
-        thread = threading.Thread(target=facebook_half, name="facebook-" + slug)
-        thread.start()
+        threads = [threading.Thread(target=side, args=(name, post), name="%s-%s" % (name, slug)) for name, post in sides]
+        for thread in threads:
+            thread.start()
         try:
             code = whatsapp()
         finally:
-            thread.join()
-    if not result.get("code"):
+            for thread in threads:
+                thread.join()
+    worst = max([value for value in results.values() if value] or [0])
+    if not worst:
         return code
-    return max(code or 0, result["code"])
+    return max(code or 0, worst)

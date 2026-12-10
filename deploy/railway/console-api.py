@@ -145,6 +145,18 @@ GATE_TOKEN_VAR = "CONSOLE_API_GATE_TOKEN"
 # state; browser operations can take a few minutes.
 FACEBOOK_BODY_LIMIT = 544 * 1024
 FACEBOOK_TIMEOUT_SECONDS = 360
+# Telegram lines (console-telegram): small JSON requests; reading every chat of
+# a busy account can take a couple of minutes. A sign-in step talks to Telegram
+# once, then writes the line's document.
+TELEGRAM_BODY_LIMIT = 16 * 1024
+TELEGRAM_TIMEOUT_SECONDS = 240
+TELEGRAM_WRITE_TIMEOUT_SECONDS = 60
+TELEGRAM_READ_TIMEOUT_SECONDS = 30
+# Only finish writes Firestore, and it never talks to Telegram, so the config
+# write lock is never held behind a Telegram request.
+TELEGRAM_WRITES = ("finish",)
+# Reads of the volume and the config: never queued behind a slow refresh.
+TELEGRAM_READS = ("lines", "groups")
 GATE_ROUTES = ("campaigns",)
 
 MIN_TOKEN_LENGTH = 32
@@ -494,6 +506,59 @@ class Handler(BaseHTTPRequestHandler):
             bridge.invalidate(config=writes)
         self.send_any(status, body, True)
 
+    def telegram_request(self, query):
+        """POST /internal/console/telegram
+
+        Body: one console-telegram request, ``{"op": ..., ...}``.
+
+        Three bridges, so nothing waits on what it does not need: ``lines`` and
+        ``groups`` read on their own; the requests that talk to Telegram
+        (sign-in steps, checks, a refresh that can take minutes) run one at a
+        time on another; and ``finish``, the only Firestore write, runs under
+        the config-write lock. When ``code`` or ``password`` answers
+        ``authorized`` this runs ``finish`` straight away, so the console sees
+        one answer, ``signed_in``. A 2FA password passes through here to
+        console-telegram's stdin and is never logged: the bridges log only
+        ``telegram/<op>``."""
+        if query:
+            self.send_any(400, b'{"error":"The Telegram route takes no query parameters."}', True)
+            return
+        try:
+            size = int(self.headers.get("Content-Length") or "0")
+            if self.headers.get("Transfer-Encoding") or not 0 < size <= TELEGRAM_BODY_LIMIT:
+                raise ValueError()
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip() != "application/json":
+                raise ValueError()
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError()
+            request = json.loads(raw)
+            if not isinstance(request, dict) or not isinstance(request.get("op"), str):
+                raise ValueError()
+        except (ValueError, TypeError, RecursionError):
+            self.send_any(400, b'{"error":"Invalid Telegram request."}', True)
+            return
+        op = request["op"]
+        writes = op in TELEGRAM_WRITES
+        bridge = self.server.console["bridge"]
+        name = "telegramWrites" if writes else "telegramReads" if op in TELEGRAM_READS else "telegram"
+        status, body = self.server.console[name].run(request)
+        if op in ("code", "password") and status == 200:
+            try:
+                authorized = json.loads(body).get("step") == "authorized"
+            except (ValueError, AttributeError):
+                authorized = False
+            if authorized:
+                finish = {"op": "finish", "line": request.get("line")}
+                if isinstance(request.get("actor"), str):
+                    finish["actor"] = request["actor"]
+                status, body = self.server.console["telegramWrites"].run(finish)
+                writes = True
+        if writes or op in ("refresh", "remove", "check"):
+            # A new line, a new inventory or a lost session changes the roster.
+            bridge.invalidate(config=writes)
+        self.send_any(status, body, True)
+
     def customer_bot_request(self, query, method, with_body=True, route="customer-bot"):
         def respond(status, payload):
             self.send_any(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), with_body)
@@ -803,6 +868,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.facebook_request(split.query)
             return
+        if split.path == PREFIX + "telegram":
+            if not authorized(self.headers.get("Authorization"), self.server.console["token"]):
+                self.send_any(401, b'{"error":"unauthorized"}', True)
+                return
+            self.telegram_request(split.query)
+            return
         live = self.server.console.get("live")
         if live is not None:
             live.begin_write()
@@ -1092,12 +1163,19 @@ def build_server(bind, port, token, bridge_path, write_path=None,
                                               label=lambda request: "facebook/%s" % request.get("op")),
                       "facebookWrites": WriteBridge(_volume_bin("console-facebook"), timeout=60,
                                                     label=lambda request: "facebook/%s" % request.get("op")),
+                      "telegram": WriteBridge(_volume_bin("console-telegram"), timeout=TELEGRAM_TIMEOUT_SECONDS,
+                                              label=lambda request: "telegram/%s" % request.get("op")),
+                      "telegramWrites": WriteBridge(_volume_bin("console-telegram"), timeout=TELEGRAM_WRITE_TIMEOUT_SECONDS,
+                                                    label=lambda request: "telegram/%s" % request.get("op")),
+                      "telegramReads": WriteBridge(_volume_bin("console-telegram"), timeout=TELEGRAM_READ_TIMEOUT_SECONDS,
+                                                   label=lambda request: "telegram/%s" % request.get("op")),
                       "actions": WriteBridge(
                           action_path or default_action_bridge(),
                           label=lambda request: "groups/%s" % request.get("jid"))}
     server.console["schedules"].lock = server.console["writes"].lock
     server.console["campaigns"].lock = server.console["writes"].lock
     server.console["facebookWrites"].lock = server.console["writes"].lock
+    server.console["telegramWrites"].lock = server.console["writes"].lock
     return server
 
 
