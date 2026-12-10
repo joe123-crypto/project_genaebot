@@ -113,8 +113,13 @@ class ConsoleTelegramTests(unittest.TestCase):
             self.assertEqual((started["status"], started["step"], started["line"], started["codeLength"]), (200, "code_sent", "tg-shop", 5))
             self.assertNotIn("session", started)
             self.assertEqual(self.writes, [])  # nothing written until the code is right
-            done = self.call({"op": "code", "line": "tg-shop", "code": "12 345", "actor": "joe"}, driver=driver)
-        self.assertEqual((done["status"], done["step"], done["telegramUserId"]), (200, "signed_in", "777"))
+            accepted = self.call({"op": "code", "line": "tg-shop", "code": "12 345", "actor": "joe"}, driver=driver)
+            self.assertEqual((accepted["status"], accepted["step"]), (200, "authorized"))
+            self.assertEqual(self.writes, [])  # the Telegram step never writes Firestore
+            self.assertFalse(telegram_lines.has_session("tg-shop", self.env))
+            done = self.call({"op": "finish", "line": "tg-shop", "actor": "joe"})
+        self.assertEqual((done["status"], done["step"], done["telegramUserId"], done["accountName"]),
+                         (200, "signed_in", "777", "Shop Owner"))
         self.assertNotIn("session", done)
         self.assertEqual(driver.requests[0], {"op": "send_code", "phone": "+263771111111"})
         self.assertEqual({k: driver.requests[1][k] for k in ("session", "phoneCodeHash", "phone")},
@@ -138,8 +143,11 @@ class ConsoleTelegramTests(unittest.TestCase):
             asked = self.call({"op": "code", "line": "tg-shop", "code": "22222"}, driver=driver)
             self.assertEqual((asked["status"], asked["step"], asked["hint"]), (200, "password_needed", "pet"))
             self.assertEqual(self.writes, [])
-            done = self.call({"op": "password", "line": "tg-shop", "password": "hunter2"}, driver=driver)
+            self.assertEqual(self.call({"op": "password", "line": "tg-shop", "password": "hunter2"}, driver=driver)["step"],
+                             "authorized")
+            done = self.call({"op": "finish", "line": "tg-shop"})
         self.assertEqual((done["status"], done["step"]), (200, "signed_in"))
+        self.assertNotIn("hunter2", (telegram_lines.line_dir("tg-shop", self.env) / "session.json").read_text())
         self.assertEqual(driver.requests[-1], {"op": "password", "session": PENDING + "2", "password": "hunter2"})
         self.assertNotIn("hunter2", json.dumps(telegram_lines.read_status("tg-shop", self.env)))
         self.assertEqual(len(self.writes), 1)
@@ -157,14 +165,51 @@ class ConsoleTelegramTests(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertFalse(telegram_lines.has_session("tg-new", self.env))
 
-    def test_a_refused_line_write_stores_no_session(self):
+    def test_a_refused_line_write_stores_no_session_and_can_be_retried_without_telegram(self):
         driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "h", "session": PENDING}},
                         sign_in={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED}})
         with self.writer():
             self.call({"op": "login", "name": "shop", "phone": "+263771111111"}, driver=driver)
+            self.assertEqual(self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)["step"], "authorized")
             with patch.object(CT.operator_writer, "write", side_effect=operator_writer.WriteRefused("nope", status=409)):
-                self.assertEqual(self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)["status"], 409)
-        self.assertFalse(telegram_lines.has_session("tg-shop", self.env))
+                self.assertEqual(self.call({"op": "finish", "line": "tg-shop"})["status"], 409)
+            self.assertFalse(telegram_lines.has_session("tg-shop", self.env))
+            asked = len(driver.requests)
+            # Sign in again: Telegram already accepted it, so only the write runs.
+            self.assertEqual(self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)["step"], "authorized")
+            self.assertEqual(len(driver.requests), asked)
+            self.assertEqual(self.call({"op": "finish", "line": "tg-shop"})["step"], "signed_in")
+        self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SIGNED)
+        self.assertEqual(self.call({"op": "finish", "line": "tg-shop"})["status"], 409)  # nothing left to finish
+
+    def test_reconnecting_ends_the_old_session_and_another_account_forgets_the_old_chats(self):
+        telegram_lines.save_session("tg-shop", SIGNED, 777, self.env)
+        telegram_lines.write_inventory("tg-shop", [{"id": "-1001111", "name": "Deals",
+                                                    "peer": {"type": "channel", "id": "1111", "accessHash": "9"}}], self.env)
+        driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "h", "session": PENDING}},
+                        sign_in={"ok": True, "result": {"status": "signed_in", "userId": "888", "session": SIGNED + "2"}},
+                        log_out={"ok": True, "result": {"status": "logged_out"}})
+        with self.writer(load=config(users={"tg-shop": "777"})):
+            self.call({"op": "login", "name": "shop", "phone": "+263772222222"}, driver=driver)
+            self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)
+            self.assertEqual(driver.requests[-1], {"op": "log_out", "session": SIGNED})
+            self.assertEqual(self.call({"op": "finish", "line": "tg-shop"})["telegramUserId"], "888")
+        self.assertEqual(telegram_lines.read_inventory("tg-shop", self.env), {})
+        self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SIGNED + "2")
+        self.assertTrue(telegram_lines.signed_in("tg-shop", self.env))
+
+    def test_reconnecting_the_same_account_keeps_its_chats(self):
+        telegram_lines.save_session("tg-shop", SIGNED, 777, self.env)
+        telegram_lines.write_inventory("tg-shop", [{"id": "-1001111", "name": "Deals",
+                                                    "peer": {"type": "channel", "id": "1111", "accessHash": "9"}}], self.env)
+        driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "h", "session": PENDING}},
+                        sign_in={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED + "2"}},
+                        log_out={"ok": True, "result": {"status": "logged_out"}})
+        with self.writer(load=config(users={"tg-shop": "777"})):
+            self.call({"op": "login", "name": "shop", "phone": "+263771111111"}, driver=driver)
+            self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)
+            self.call({"op": "finish", "line": "tg-shop"})
+        self.assertEqual(list(telegram_lines.read_inventory("tg-shop", self.env)), ["-1001111@telegram"])
 
     def test_check_refresh_groups_and_remove(self):
         telegram_lines.save_session("tg-shop", SIGNED, 777, self.env)
@@ -212,9 +257,12 @@ class TelegramRouteTests(unittest.TestCase):
 
             def run(stub, request):
                 self.seen.append((stub.name, request))
+                if request.get("op") in ("code", "password") and request.get("line") == "tg-shop":
+                    return 200, b'{"ok": true, "status": 200, "step": "authorized", "line": "tg-shop"}'
                 return 200, b'{"ok": true, "status": 200}'
         server.console["telegram"] = Stub("telegram")
         server.console["telegramWrites"] = Stub("telegramWrites")
+        server.console["telegramReads"] = Stub("telegramReads")
         thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
@@ -251,10 +299,15 @@ class TelegramRouteTests(unittest.TestCase):
         self.assertEqual(self.post(b"[1]"), 400)
         self.assertEqual(self.oversized(), 400)
         self.assertEqual(self.post({"op": "login", "name": "shop", "phone": "+263771111111"}), 200)
-        self.assertEqual(self.post({"op": "code", "line": "tg-shop", "code": "12345"}), 200)
-        self.assertEqual(self.post({"op": "password", "line": "tg-shop", "password": "x"}), 200)
+        self.assertEqual(self.post({"op": "code", "line": "tg-shop", "code": "12345", "actor": "joe"}), 200)
+        self.assertEqual(self.post({"op": "password", "line": "tg-pw", "password": "x"}), 200)  # asks for nothing more
         self.assertEqual(self.post({"op": "refresh", "line": "tg-shop"}), 200)
-        self.assertEqual([name for name, _ in self.seen], ["telegram", "telegramWrites", "telegramWrites", "telegram"])
+        self.assertEqual(self.post({"op": "lines"}), 200)
+        self.assertEqual(self.post({"op": "groups", "line": "tg-shop"}), 200)
+        self.assertEqual([name for name, _ in self.seen],
+                         ["telegram", "telegram", "telegramWrites", "telegram", "telegram", "telegramReads", "telegramReads"])
+        # An authorized code is finished under the write lock, with the actor and no code.
+        self.assertEqual(self.seen[2][1], {"op": "finish", "line": "tg-shop", "actor": "joe"})
 
 
 if __name__ == "__main__":

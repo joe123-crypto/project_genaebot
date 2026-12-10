@@ -9,7 +9,7 @@
 //          {"op": "log_out", "session": "..."}            (ends the session on Telegram too)
 //          {"op": "groups", "session": "...", "limit": 2000}
 //          {"op": "post", "session": "...", "peer": {"type": "channel" | "chat", "id": "123", "accessHash": "456"},
-//           "text": "...", "images": [{"path", "contentType", "filename"}], "canSendMedia": true}
+//           "text": "...", "images": [{"path", "contentType", "filename"}], "canSendMedia": true, "slowMode": false}
 // Result:  {"ok": true, "result": {...}}         ("session" in it is to be stored)
 //       or {"ok": false, "kind": "login" | "session" | "blocked" | "chat" | "uncertain" | "usage", "error": "..."}
 //
@@ -19,7 +19,8 @@
 // "chat" means this one chat refused the post; "uncertain" means the send was
 // interrupted after it started, so the message may exist. Nothing here retries
 // a send that may have reached Telegram. A send Telegram refused with a short
-// FLOOD_WAIT is retried once after the wait, since a refusal sent nothing.
+// FLOOD_WAIT or SLOWMODE_WAIT is retried once after the wait, since a refusal
+// sent nothing.
 //
 // The session is a string (mtcute's exportSession) that this file is given and
 // hands back; telegram_lines.py owns where it is stored. A session is the login
@@ -101,7 +102,8 @@ export function parseRequest(request) {
         throw usage("Each image needs an absolute path, a JPEG, PNG or WebP contentType and a filename.");
       }
     }
-    Object.assign(parsed, { peer, text: request.text, images, canSendMedia: request.canSendMedia !== false });
+    Object.assign(parsed, { peer, text: request.text, images, canSendMedia: request.canSendMedia !== false,
+                            slowMode: request.slowMode === true });
   }
   return parsed;
 }
@@ -113,7 +115,8 @@ const escapeHtml = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").r
  * ```mono```. Everything else is escaped. A marker counts only when it wraps a
  * run of text on one line with no space just inside it, so "5 * 3" and
  * "file_name_v2" are left alone -- the same rule facebook_delivery uses to strip
- * them. Returns {html, plain}; plain is what Telegram counts against its limits.
+ * them. Returns {html, plain}. The HTML is for mtcute's thtml, which keeps
+ * newlines and spaces as written; the limits are measured on what it parses.
  */
 export function whatsappToHtml(text) {
   const tags = { "*": "b", _: "i", "~": "s" };
@@ -141,7 +144,8 @@ function banned(rights, field, nowSeconds) {
  * administers it with the right to post, which is all Telegram allows.
  */
 export function chatEntry(raw, markedId, nowSeconds = Math.floor(Date.now() / 1000)) {
-  if (!raw || raw.left || raw.min) return null;
+  // A monoforum is a channel's direct-message inbox, which charges per message.
+  if (!raw || raw.left || raw.min || raw.monoforum) return null;
   const own = raw.bannedRights;
   const defaults = raw.defaultBannedRights;
   const admin = Boolean(raw.creator || raw.adminRights);
@@ -229,6 +233,14 @@ export function classify(error, { sending = false } = {}) {
   if (/^CHAT_SEND_(PHOTOS|MEDIA)_FORBIDDEN$/.test(text)) {
     return new DriverError("media", `This chat does not take pictures (${text}).`);
   }
+  if (/^(PHOTO_EXT_INVALID|PHOTO_INVALID_DIMENSIONS|PHOTO_SAVE_FILE_INVALID|PHOTO_INVALID|IMAGE_PROCESS_FAILED|PHOTO_CROP_SIZE_SMALL)$/.test(text)) {
+    // Telegram would not take the picture itself; the words can still go.
+    return new DriverError("media", `Telegram refused the picture (${text}).`);
+  }
+  if (text.startsWith("SLOWMODE_WAIT")) {
+    const seconds = Number(error.seconds ?? text.match(/(\d+)$/)?.[1] ?? 0);
+    return new DriverError("chat", `The chat is in slow mode for another ${seconds} s (SLOWMODE_WAIT).`, { seconds, slowMode: true });
+  }
   // Anything else Telegram answered is a refusal by, or about, this one chat:
   // CHAT_WRITE_FORBIDDEN, USER_BANNED_IN_CHANNEL, CHANNEL_PRIVATE,
   // SLOWMODE_WAIT_X, CHAT_ADMIN_REQUIRED, ALLOW_PAYMENT_REQUIRED, ...
@@ -285,11 +297,21 @@ function inputPeer(lib, peer) {
  */
 export async function post(client, lib, request, { sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const peer = inputPeer(lib, request.peer);
-  const { html, plain } = whatsappToHtml(request.text);
-  if (plain.length > TEXT_LIMIT) throw new DriverError("usage", `The caption is ${plain.length} characters; Telegram allows ${TEXT_LIMIT}.`);
-  const text = lib.html(html);
-  const images = request.canSendMedia ? request.images : [];
-  const captioned = plain.length <= CAPTION_LIMIT;
+  // thtml, not html: html collapses newlines and runs of spaces like a browser.
+  const text = lib.thtml(whatsappToHtml(request.text).html);
+  const length = text.text.length;
+  // Too long for any one message: this chat fails, the line goes on (another
+  // chat may get a shorter caption variant).
+  if (length > TEXT_LIMIT) throw new DriverError("chat", `The caption is ${length} characters; Telegram allows ${TEXT_LIMIT}.`);
+  const captioned = length <= CAPTION_LIMIT;
+  let images = request.canSendMedia ? request.images : [];
+  let skipped = null;
+  if (images.length && !captioned && request.slowMode) {
+    // Slow mode refuses the caption's message right after the picture, which
+    // would leave a picture without its words or link. Words alone are better.
+    images = [];
+    skipped = "Slow mode: the caption is too long to go on a picture, so it went as text only.";
+  }
 
   // Each step is one Telegram request. A refusal (an RpcError) sent nothing; a
   // short FLOOD_WAIT is waited out once. Anything that is not a refusal may
@@ -300,7 +322,8 @@ export async function post(client, lib, request, { sleep = (ms) => new Promise((
         return await send();
       } catch (error) {
         const failure = classify(error, { sending: true });
-        if (failure.kind === "blocked" && failure.seconds && failure.seconds <= FLOOD_RETRY_SECONDS && tries === 0) {
+        const waits = failure.kind === "blocked" || failure.slowMode;
+        if (waits && failure.seconds && failure.seconds <= FLOOD_RETRY_SECONDS && tries === 0) {
           await sleep((failure.seconds + 1) * 1000);
           continue;
         }
@@ -312,7 +335,7 @@ export async function post(client, lib, request, { sleep = (ms) => new Promise((
   const sendText = () => attempt(() => client.sendText(peer, text, { disableWebPreview: images.length > 0 }));
   if (!images.length) {
     const message = await sendText();
-    return { status: "posted", messageIds: [message.id], pictures: 0 };
+    return { status: "posted", messageIds: [message.id], pictures: 0, ...(skipped ? { note: skipped } : {}) };
   }
   const media = images.map((image, index) => lib.InputMedia.photo(`file:${image.path}`,
     index === 0 && captioned ? { caption: text } : {}));

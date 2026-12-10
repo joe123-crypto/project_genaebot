@@ -232,15 +232,20 @@ def write_inventory(line, groups, env=None, now=None):
     return out
 
 
-def read_inventory(line, env=None, now=None):
+def read_inventory(line, env=None, now=None, max_age=INVENTORY_MAX_AGE_SECONDS):
     """``{key: entry}`` from the last refresh, or ``{}`` when there is none, it is
-    for another line, or it is too old to trust."""
+    for another line, or it is older than ``max_age`` seconds.
+
+    The age limit is for presence (the groups list): a chat nobody has seen in two
+    weeks should not look current. Posting passes ``max_age=None``, since a
+    chat's peer and access hash do not expire, and telegram_delivery refreshes
+    an old list itself."""
     try:
         doc = _read(line_dir(line, env) / "groups.json", 4 * 1024 * 1024)
         if not isinstance(doc, dict) or doc.get("version") != 1 or doc.get("line") != line:
             return {}
         now = time.time() if now is None else now
-        if now - parse_stamp(doc["refreshedAt"]) > INVENTORY_MAX_AGE_SECONDS:
+        if max_age is not None and now - parse_stamp(doc["refreshedAt"]) > max_age:
             return {}
         groups = doc.get("groups")
         return {key: value for key, value in groups.items()
@@ -249,11 +254,29 @@ def read_inventory(line, env=None, now=None):
         return {}
 
 
+def inventory_age(line, env=None, now=None):
+    """Seconds since the line's chats were last read, or ``None`` when never."""
+    stamp_ = inventory_refreshed_at(line, env)
+    try:
+        return (time.time() if now is None else now) - parse_stamp(stamp_)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
 def inventory_refreshed_at(line, env=None):
     try:
         return _read(line_dir(line, env) / "groups.json", 4 * 1024 * 1024).get("refreshedAt")
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def clear_inventory(line, env=None):
+    """Forget the line's chats and sign-in status (another account signed in)."""
+    for name in ("groups.json", "status.json"):
+        try:
+            (line_dir(line, env) / name).unlink()
+        except OSError:
+            pass
 
 
 def remove(line, env=None):

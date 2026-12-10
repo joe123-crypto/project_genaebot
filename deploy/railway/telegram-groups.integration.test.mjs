@@ -42,10 +42,14 @@ function drive(request, env = {}) {
 }
 
 test('the library has everything the driver calls', { skip }, async () => {
-  for (const name of ['TelegramClient', 'MemoryStorage', 'Long', 'html', 'InputMedia']) assert.ok(lib[name], name);
+  for (const name of ['TelegramClient', 'MemoryStorage', 'Long', 'thtml', 'InputMedia']) assert.ok(lib[name], name);
   assert.equal(typeof lib.Long.fromString, 'function');
   assert.equal(typeof lib.InputMedia.photo, 'function');
-  const media = lib.InputMedia.photo('file:/tmp/x.jpg', { caption: lib.html('<b>x</b>') });
+  // thtml keeps a caption's newlines and spaces as written (html would collapse them).
+  const caption = lib.thtml('<b>Sale</b>\n\nCall  us &amp; save');
+  assert.equal(caption.text, 'Sale\n\nCall  us & save');
+  assert.equal(caption.entities.length, 1);
+  const media = lib.InputMedia.photo('file:/tmp/x.jpg', { caption });
   assert.equal(media.type, 'photo');
   const client = new lib.TelegramClient({ apiId: 12345, apiHash: ENV.TELEGRAM_API_HASH, storage: new lib.MemoryStorage(),
     logLevel: 0, disableUpdates: true });

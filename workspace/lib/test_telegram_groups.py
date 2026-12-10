@@ -2,6 +2,7 @@
 import datetime as dt
 import io
 import json
+import time
 import os
 from pathlib import Path
 import stat
@@ -206,9 +207,15 @@ class DeliveryTests(Volume):
         self.state.mkdir()
         self.calls = []
         self.answers = {}
+        self.refreshes = []
+        self.groups_answer = {"ok": True, "result": {"groups": [
+            chat("-1001111", "Deals"), chat("-2222", "Weekly", kind="group"), chat("-1004444", "Text only", media=False)]}}
         self.clock = FakeClock()
 
     def driver(self, request, env):
+        if request["op"] == "groups":
+            self.refreshes.append(request)
+            return self.groups_answer
         self.calls.append(request)
         return self.answers.get(request["peer"]["id"], {"ok": True, "result": {"status": "posted", "messageIds": [9]}})
 
@@ -282,6 +289,38 @@ class DeliveryTests(Volume):
         self.assertEqual([c["peer"]["id"] for c in self.calls], ["1111"])
         self.assertIn("not in tg-shop's chat list", out.getvalue())
 
+    def test_an_old_chat_list_is_read_again_before_posting(self):
+        self.clock.t = time.time() + 4 * 24 * 3600  # four days after the list was read
+        self.groups_answer["result"]["session"] = SESSION + "y"
+        code, out = self.deliver()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.refreshes), 1)
+        self.assertEqual([c["peer"]["id"] for c in self.calls], ["1111", "4444"])
+        self.assertIn("read tg-shop's chats again (3", out)
+        self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SESSION + "y")
+        self.assertLess(telegram_lines.inventory_age("tg-shop", self.env, self.clock.t), 3600)
+
+    def test_a_list_past_presence_age_still_posts_when_refresh_fails(self):
+        self.clock.t = time.time() + 20 * 24 * 3600
+        self.groups_answer = {"ok": False, "kind": "blocked", "error": "FLOOD_WAIT 900"}
+        code, out = self.deliver()
+        self.assertEqual(code, 0)
+        self.assertEqual([c["peer"]["id"] for c in self.calls], ["1111", "4444"])
+        self.assertIn("using the saved list", out)
+
+    def test_a_signed_out_refresh_stops_the_line(self):
+        self.clock.t = time.time() + 4 * 24 * 3600
+        self.groups_answer = {"ok": False, "kind": "session", "error": "AUTH_KEY_UNREGISTERED"}
+        code, _ = self.deliver()
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertFalse(telegram_lines.signed_in("tg-shop", self.env))
+
+    def test_slow_mode_reaches_the_driver(self):
+        telegram_lines.write_inventory("tg-shop", [dict(chat("-1001111", "Deals"), slowMode=True)], self.env)
+        m = membership(groups={"-1001111@telegram": {"account": "tg-shop", "promos": ["sale"]}})
+        self.deliver(m)
+        self.assertEqual([c["slowMode"] for c in self.calls], [True])
+
     def test_dry_run_and_flag_off_post_nothing(self):
         code, out = self.deliver(argv=["--dry-run"])
         self.assertEqual((code, self.calls), (0, []))
@@ -292,7 +331,8 @@ class DeliveryTests(Volume):
         self.assertEqual(telegram_delivery.gap_bounds({"TELEGRAM_GAP_MIN": "5", "TELEGRAM_GAP_MAX": "10"}), (30, 30))
         self.assertEqual(telegram_delivery.gap_bounds({"TELEGRAM_GAP_MIN": "x"}), telegram_delivery.DEFAULT_GAP)
         m = membership()
-        expected = 2 * (telegram_delivery.DEFAULT_GAP[1] + telegram_delivery.POST_SECONDS)
+        expected = (2 * (telegram_delivery.DEFAULT_GAP[1] + telegram_delivery.POST_SECONDS)
+                    + telegram_delivery.DRIVER_TIMEOUT_SECONDS)
         self.assertEqual(telegram_delivery.timeout_seconds(m, "sale", self.env), expected)
         self.assertEqual(telegram_delivery.timeout_seconds(m, "sale", {}), 0)
 

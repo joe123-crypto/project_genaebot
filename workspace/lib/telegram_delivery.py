@@ -18,6 +18,9 @@ paced per line and across campaigns, like Facebook:
   refused with a short FLOOD_WAIT is retried once by the driver, since a
   refusal sent nothing.
 
+A line's chat list (its peers and access hashes) is read again before posting
+when it is over three days old, so posting never waits on a manual refresh.
+
 Stop rules, per line: a session Telegram signed out marks the line signed out
 (the roster reads it) and stops it; Telegram limiting the account stops it for
 the run; a chat that refuses the post is skipped and the line goes on.
@@ -50,6 +53,12 @@ POST_SECONDS = 45
 DEFAULT_GAP = (60, 180)
 MIN_GAP = 30
 DEFAULT_DAILY_POSTS = 30
+# A line's chat list is read again before posting when it is older than this,
+# so posting never depends on someone pressing Refresh, and a chat the account
+# has joined since shows up. A chat missing from a list over an hour old also
+# triggers it, once per run.
+AUTO_REFRESH_SECONDS = 3 * 24 * 3600
+MISSING_REFRESH_SECONDS = 3600
 STATE_FILE = "telegram-state.json"
 LOG_FILE = "telegram-log.jsonl"
 STOPS_LINE = ("session", "blocked", "usage")
@@ -89,7 +98,8 @@ def timeout_seconds(membership, slug, env=None):
     if not per_line:
         return 0
     busiest = min(max(per_line.values()), daily_limit(env))
-    return busiest * (gap_bounds(env)[1] + POST_SECONDS)
+    # Plus one chat-list refresh before the first post.
+    return busiest * (gap_bounds(env)[1] + POST_SECONDS) + DRIVER_TIMEOUT_SECONDS
 
 
 def todays_targets(membership, slug, day):
@@ -210,7 +220,26 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
             out.write("[telegram] %s: %s is signed out; connect it again. Skipped %d chat(s).\n" % (slug, line, len(keys)))
             failures.append(line)
             return
-        inventory = telegram_lines.read_inventory(line, env)
+        inventory = telegram_lines.read_inventory(line, env, max_age=None)
+        age = telegram_lines.inventory_age(line, env, now())
+        missing = any(key not in inventory and sent.get(key) != str(day) for key in keys)
+        if age is None or age > AUTO_REFRESH_SECONDS or (missing and age > MISSING_REFRESH_SECONDS):
+            with LineLedger(line, env, now=now, sleep=sleep):
+                answer = driver({"op": "groups", "session": session, "limit": telegram_lines.INVENTORY_MAX_GROUPS}, env)
+            if answer.get("ok"):
+                telegram_lines.update_session(line, answer["result"].get("session"), env)
+                inventory = telegram_lines.write_inventory(line, answer["result"].get("groups") or [], env, now=now())
+                out.write("[telegram] %s: read %s's chats again (%d it can post in).\n" % (slug, line, len(inventory)))
+            elif answer.get("kind") == "session":
+                telegram_lines.write_status(line, env, signedIn=False, checkedAt=telegram_lines.stamp(now()),
+                                            error=answer.get("error"), source="refresh")
+                out.write("[telegram] %s: %s is signed out; connect it again. Skipped %d chat(s).\n" % (slug, line, len(keys)))
+                failures.append(line)
+                return
+            else:
+                # Post from the list it has; peers do not go stale.
+                out.write("[telegram] %s: could not read %s's chats again (%s); using the saved list.\n"
+                          % (slug, line, answer.get("error")))
         for key in keys:
             if sent.get(key) == str(day):
                 continue
@@ -228,7 +257,8 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                     return
                 ledger.wait_gap(day, rng.uniform(*gap_bounds(env)))
                 answer = driver({"op": "post", "session": session, "peer": chat["peer"], "text": caption(key),
-                                 "images": images, "canSendMedia": chat.get("canSendMedia") is not False}, env)
+                                 "images": images, "canSendMedia": chat.get("canSendMedia") is not False,
+                                 "slowMode": chat.get("slowMode") is True}, env)
                 outcome = answer["result"]["status"] if answer.get("ok") else answer.get("kind", "chat")
                 if outcome in SENT:
                     ledger.record(day)

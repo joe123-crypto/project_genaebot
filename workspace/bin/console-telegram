@@ -12,13 +12,21 @@ Operations (``"op"``):
     Telegram sends a code to the account's Telegram app (or by SMS). Nothing is
     written to Firestore yet; the sign-in in progress waits on the volume.
 ``code``      ``{"line": "tg-shop1", "code": "12345", "actor": "..."}``
-    Finishes the sign-in with that code (``"step": "signed_in"``) -- or answers
-    ``"step": "password_needed"`` when the account has two-step verification.
+    Gives Telegram the code. Answers ``"step": "authorized"`` when Telegram
+    accepts the account, or ``"step": "password_needed"`` when the account has
+    two-step verification.
 ``password``  ``{"line": "tg-shop1", "password": "...", "actor": "..."}``
-    Finishes a sign-in that asked for the two-step verification password. The
-    password goes to Telegram and is never stored.
-    A finished sign-in writes ``lines/tg-shop1`` through the same validated,
-    audited writer as every console edit, then stores the session on the volume.
+    Gives Telegram the two-step verification password, for a sign-in that asked
+    for it; answers ``"step": "authorized"``. The password is never stored.
+``finish``    ``{"line": "tg-shop1", "actor": "..."}``
+    Completes an authorized sign-in: writes ``lines/tg-shop1`` through the same
+    validated, audited writer as every console edit, then stores the session on
+    the volume (``"step": "signed_in"``). It never talks to Telegram, so the
+    console API can run it under the config-write lock without holding every
+    other edit up behind Telegram. console-api runs it straight after a
+    ``code`` or ``password`` that answered ``authorized``; when the write
+    fails, the authorized sign-in waits (15 minutes) and sending the code again
+    retries the write without asking Telegram.
 ``lines``     ``{}``
     The Telegram lines with their sign-in status and last chat refresh.
 ``check``     ``{"line": "tg-shop1"}``
@@ -37,7 +45,7 @@ Operations (``"op"``):
 Requests that talk to Telegram for a line take its posting lock, so a check
 during a campaign post is refused (409) rather than run alongside.
 
-Needs ``GENAIE_TELEGRAM_GROUPS=1``; ``code`` and ``password`` also need the write key.
+Needs ``GENAIE_TELEGRAM_GROUPS=1``; ``finish`` also needs the write key.
 """
 import fcntl
 import importlib.machinery
@@ -59,10 +67,13 @@ import telegram_lines  # noqa: E402
 
 MAX_REQUEST_BYTES = 16 * 1024
 OPS = {"login": {"name", "phone", "actor"}, "code": {"line", "code", "actor"},
-       "password": {"line", "password", "actor"}, "lines": set(), "check": {"line"},
-       "refresh": {"line"}, "groups": {"line"}, "remove": {"line"}}
-# Ops that write Firestore; console-api sends them through its write bridge.
-WRITES = ("code", "password")
+       "password": {"line", "password", "actor"}, "finish": {"line", "actor"}, "lines": set(),
+       "check": {"line"}, "refresh": {"line"}, "groups": {"line"}, "remove": {"line"}}
+# The op that writes Firestore; console-api sends it through its write bridge.
+WRITES = ("finish",)
+# Sign-in steps and checks are one quick Telegram request; the console waits
+# 150 s for a code step, which may be followed by the write.
+QUICK_TIMEOUT_SECONDS = 60
 
 
 class Refused(Exception):
@@ -117,7 +128,7 @@ def require_line(line, env):
     return session
 
 
-def talk(line, request, env, driver=None):
+def talk(line, request, env, driver=None, timeout=QUICK_TIMEOUT_SECONDS):
     """Run one driver operation under the line's posting lock."""
     directory = telegram_lines.line_dir(line, env)
     directory.mkdir(parents=True, exist_ok=True)
@@ -127,7 +138,9 @@ def talk(line, request, env, driver=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused("%s is busy posting or being checked; try again in a few minutes." % line, status=409)
-        return (driver or telegram_delivery.call_driver)(request, env)
+        if driver is not None:
+            return driver(request, env)
+        return telegram_delivery.call_driver(request, env, timeout=timeout)
 
 
 def refused(answer, doing):
@@ -161,13 +174,57 @@ def pending_for(line, env, password=False):
     pending = telegram_lines.read_pending(line, env)
     if pending is None:
         raise Refused("There is no sign-in in progress for %s (or it expired); start again." % line, status=409)
-    if password and not pending.get("needsPassword"):
+    if password and not pending.get("needsPassword") and pending.get("stage") != "authorized":
         raise Refused("This sign-in has not asked for a password; enter the code first.", status=409)
     return pending
 
 
-def finish(line, pending, result, actor, env, driver=None):
-    """A signed-in account: write its line, then keep its session."""
+AUTHORIZED = lambda line: {"line": line, "step": "authorized"}  # noqa: E731
+
+
+def sign_in(request, env, driver=None):
+    line = request["line"]
+    pending = pending_for(line, env)
+    if pending.get("stage") == "authorized":
+        return AUTHORIZED(line)  # Telegram already said yes; only the write is left
+    answer = talk(line, {"op": "sign_in", "session": pending["session"], "phone": pending["phone"],
+                         "phoneCodeHash": pending["phoneCodeHash"], "code": str(request.get("code") or "")}, env, driver)
+    return after_step(line, pending, answer, env, driver)
+
+
+def password(request, env, driver=None):
+    line = request["line"]
+    pending = pending_for(line, env, password=True)
+    if pending.get("stage") == "authorized":
+        return AUTHORIZED(line)
+    answer = talk(line, {"op": "password", "session": pending["session"],
+                         "password": str(request.get("password") or "")}, env, driver)
+    return after_step(line, pending, answer, env, driver)
+
+
+def kept(pending, **changes):
+    """``pending`` with ``changes``, keeping its start time (and so its expiry)."""
+    fields = {k: v for k, v in pending.items() if k != "startedAt"}
+    fields.update(changes)
+    return fields
+
+
+def after_step(line, pending, answer, env, driver):
+    if not answer.get("ok"):
+        if "expired" in str(answer.get("error") or "").lower():
+            telegram_lines.clear_pending(line, env)
+        raise refused(answer, "The sign-in")
+    result = answer["result"]
+    if result.get("status") == "password_needed":
+        telegram_lines.save_pending(line, env, now=pending.get("startedAt"),
+                                    **kept(pending, session=result["session"], needsPassword=True))
+        return {"line": line, "step": "password_needed", "hint": result.get("hint")}
+    return authorize(line, pending, result, env, driver)
+
+
+def authorize(line, pending, result, env, driver=None):
+    """Telegram accepted the account: check it may be this line, end the line's
+    previous session, and keep the new one in the pending sign-in for finish."""
     user = str(result.get("userId") or "")
     if not user.isdigit():
         raise Refused("Telegram did not say who signed in.", status=503)
@@ -178,45 +235,50 @@ def finish(line, pending, result, actor, env, driver=None):
             talk(line, {"op": "log_out", "session": result["session"]}, env, driver)
             telegram_lines.clear_pending(line, env)
             raise Refused("This Telegram account is already connected as %s." % other, status=409)
+    previous = telegram_lines.read_session(line, env)
+    if previous is not None and previous != result["session"]:
+        # Reconnecting: the old sign-in is replaced, so end it on Telegram
+        # rather than leave it listed on the account's devices. Best effort.
+        talk(line, {"op": "log_out", "session": previous}, env, driver)
+    telegram_lines.save_pending(line, env, now=pending.get("startedAt"),
+                                **kept(pending, session=result["session"], stage="authorized", userId=user,
+                                       accountName=result.get("name"), username=result.get("username")))
+    return AUTHORIZED(line)
+
+
+def finish(request, env):
+    """Write the line for an authorized sign-in, then keep its session. Makes no
+    Telegram request: this runs under the console's config-write lock."""
+    line = request["line"]
+    pending = telegram_lines.read_pending(line, env)
+    if pending is None or pending.get("stage") != "authorized":
+        raise Refused("There is no finished sign-in for %s (or it expired); start again." % line, status=409)
+    user = str(pending.get("userId") or "")
+    if not user.isdigit():
+        telegram_lines.clear_pending(line, env)
+        raise Refused("The sign-in for %s is incomplete; start again." % line, status=409)
+    lines, _ = configured(env)
+    for other, cfg in lines.items():
+        if other != line and str(cfg.get("telegramUserId") or "") == user:
+            telegram_lines.clear_pending(line, env)
+            raise Refused("This Telegram account is already connected as %s." % other, status=409)
+    previous = str((lines.get(line) or {}).get("telegramUserId")
+                   or telegram_lines.read_status(line, env).get("userId") or "")
     writer = console_write()
     fields = {"channel": telegram_lines.CHANNEL, "name": pending.get("name") or line[len(telegram_lines.LINE_PREFIX):],
               "telegramUserId": user, "phone": pending["phone"]}
+    actor = request.get("actor")
     with writer.console_config.mutation(env):
         written = operator_writer.write("lines", line, fields, actor if actor is not None else pending.get("actor"),
                                         env=writer.write_env(env))
-    telegram_lines.save_session(line, result["session"], user, env)
+    if previous and previous != user:
+        # Another Telegram account now: the old one's chats and access hashes
+        # mean nothing to it, so they must not be posted to or listed.
+        telegram_lines.clear_inventory(line, env)
+    telegram_lines.save_session(line, pending["session"], user, env)
     telegram_lines.clear_pending(line, env)
-    return {"line": line, "step": "signed_in", "telegramUserId": user, "accountName": result.get("name"),
-            "username": result.get("username"), "change": written.get("change"), "audit": written.get("audit")}
-
-
-def sign_in(request, env, driver=None):
-    line = request["line"]
-    pending = pending_for(line, env)
-    answer = talk(line, {"op": "sign_in", "session": pending["session"], "phone": pending["phone"],
-                         "phoneCodeHash": pending["phoneCodeHash"], "code": str(request.get("code") or "")}, env, driver)
-    return after_step(line, pending, answer, request.get("actor"), env, driver)
-
-
-def password(request, env, driver=None):
-    line = request["line"]
-    pending = pending_for(line, env, password=True)
-    answer = talk(line, {"op": "password", "session": pending["session"],
-                         "password": str(request.get("password") or "")}, env, driver)
-    return after_step(line, pending, answer, request.get("actor"), env, driver)
-
-
-def after_step(line, pending, answer, actor, env, driver):
-    if not answer.get("ok"):
-        if "expired" in str(answer.get("error") or "").lower():
-            telegram_lines.clear_pending(line, env)
-        raise refused(answer, "The sign-in")
-    result = answer["result"]
-    if result.get("status") == "password_needed":
-        telegram_lines.save_pending(line, env, **dict({k: v for k, v in pending.items() if k != "startedAt"},
-                                                      session=result["session"], needsPassword=True))
-        return {"line": line, "step": "password_needed", "hint": result.get("hint")}
-    return finish(line, pending, result, actor, env, driver)
+    return {"line": line, "step": "signed_in", "telegramUserId": user, "accountName": pending.get("accountName"),
+            "username": pending.get("username"), "change": written.get("change"), "audit": written.get("audit")}
 
 
 def lines(env):
@@ -249,7 +311,8 @@ def check(line, env, driver=None):
 
 def refresh(line, env, driver=None):
     session = require_line(line, env)
-    answer = talk(line, {"op": "groups", "session": session, "limit": telegram_lines.INVENTORY_MAX_GROUPS}, env, driver)
+    answer = talk(line, {"op": "groups", "session": session, "limit": telegram_lines.INVENTORY_MAX_GROUPS}, env, driver,
+                  timeout=telegram_delivery.DRIVER_TIMEOUT_SECONDS)
     if not answer.get("ok"):
         if answer.get("kind") == "session":
             telegram_lines.write_status(line, env, signedIn=False, checkedAt=telegram_lines.stamp(),
@@ -296,6 +359,8 @@ def main(stdin=None, stdout=None, env=None, driver=None):
             result = sign_in(request, env, driver)
         elif op == "password":
             result = password(request, env, driver)
+        elif op == "finish":
+            result = finish(request, env)
         elif op == "lines":
             result = lines(env)
         elif op == "check":

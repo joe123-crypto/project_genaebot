@@ -54,6 +54,12 @@ in:
 The roster lists a line's chats when the line has a stored session, its inventory was refreshed in
 the last 14 days, and the flag is on. A signed-out line keeps its chats listed but cannot post.
 
+Posting does not depend on that age: a chat's peer and access hash do not expire. Before a line
+posts, delivery reads its chats again when the list is over three days old, or when a chat it
+must post to is missing from a list over an hour old. So a line that posts keeps its list
+current without anyone pressing Refresh. If that read fails, the line posts from the list it
+has; if it finds the account signed out, the line stops.
+
 ## What is stored where
 
 The session never goes to Firestore. It lives on the volume in `runtime/telegram/<line>/`, a
@@ -79,21 +85,33 @@ body of at most 16 KB. `workspace/bin/console-telegram` handles it.
 | `op` | Body | What it does |
 |---|---|---|
 | `login` | `name`, `phone`, `actor` | asks Telegram to send a code (usually to the account's Telegram app); answers `"step": "code_sent"` |
-| `code` | `line`, `code`, `actor` | finishes the sign-in (`"step": "signed_in"`), or answers `"step": "password_needed"` with the account's hint |
-| `password` | `line`, `password`, `actor` | finishes a sign-in that needs the two-step password; the password is never stored |
+| `code` | `line`, `code`, `actor` | gives Telegram the code: `"step": "authorized"`, or `"step": "password_needed"` with the account's hint |
+| `password` | `line`, `password`, `actor` | gives Telegram the two-step password: `"step": "authorized"`; the password is never stored |
+| `finish` | `line`, `actor` | writes the line for an authorized sign-in and stores its session: `"step": "signed_in"`. Never talks to Telegram |
 | `lines` | — | every Telegram line: signed in, last check, last error, chat count |
 | `check` | `line` | asks Telegram whether the session still works |
 | `refresh` | `line` | reads the postable chats and stores them as the line's inventory |
 | `groups` | `line` | the stored inventory, each chat marked `saved` if it has settings |
 | `remove` | `line` | signs the session out on Telegram, then deletes it and the inventory |
 
-A finished sign-in writes `lines/tg-<name>` through the same validated, audited writer as every
-console edit. It stores the session only after that write succeeds. Signing in an account that is
-already connected as another line is refused, and the new session is signed out again. Two lines
-on one account would post twice and split its limits.
+Signing in is two halves. `code` / `password` talk to Telegram and, once it accepts the account,
+keep the authorized session in `pending.json`. `finish` writes `lines/tg-<name>` through the same
+validated, audited writer as every console edit and stores the session only after that write
+succeeds. The console API runs `finish` itself straight after an `authorized` answer, so the
+console sees one `signed_in`. If the write fails, the authorized sign-in waits (15 minutes from
+the code being sent), and sending the code again retries the write without asking Telegram.
 
-`code` and `password` write Firestore, so they share the config-write lock. The other ops run on
-their own bridge. The bridges log only `telegram/<op>`.
+- Signing in an account that is already connected as another line is refused, and the new session
+  is signed out again. Two lines on one account would post twice and split its limits.
+- Reconnecting a line signs its previous session out on Telegram (best effort), so old sign-ins do
+  not pile up under Settings → Devices.
+- Reconnecting a line as a *different* Telegram account deletes the old chat list: access hashes
+  belong to one account. Refresh the line to list the new account's chats.
+
+Three bridges keep each kind of request off the others' locks: `lines` and `groups` (reads, 30 s);
+the requests that talk to Telegram (sign-in steps, checks, refreshes, 240 s, one at a time);
+and `finish`, the only Firestore write, under the config-write lock (60 s). Sign-in steps and
+checks give the driver 60 s. The bridges log only `telegram/<op>`.
 
 Telegram tells the account's other devices about the new sign-in, as "Genaie campaigns, server". It
 shows in Settings → Devices, where it can also be ended.
@@ -117,7 +135,11 @@ Each Telegram line posts to one chat at a time:
   and code blocks become Telegram formatting.
 - One picture goes with its caption. Several go as an album with the caption on the first. A
   caption longer than Telegram's 1024-character limit is sent as a text message straight after the
-  pictures.
+  pictures. In a slow-mode chat that second message would be refused, so a long caption goes there
+  as text only. Captions keep their line breaks (the driver uses mtcute's `thtml`, not `html`,
+  which collapses whitespace like a browser).
+- A picture Telegram will not take (`PHOTO_EXT_INVALID` and the like) or a chat that takes no
+  pictures gets the text alone, with a note in the log.
 - Weekly chats are honoured, as on WhatsApp.
 
 The limits:
@@ -127,7 +149,8 @@ The limits:
 - At most 30 posts a line a day (`TELEGRAM_DAILY_POSTS_PER_LINE`).
 - One post per chat per campaign per day.
 - A send that may have reached Telegram is never repeated. A send Telegram *refused* sent nothing.
-  If the refusal was a FLOOD_WAIT of 60 s or less, the driver waits it out and tries once more.
+  If the refusal was a FLOOD_WAIT or SLOWMODE_WAIT of 60 s or less, the driver waits it out and
+  tries once more.
 
 How each outcome is handled:
 

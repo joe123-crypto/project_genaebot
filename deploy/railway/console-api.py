@@ -150,8 +150,13 @@ FACEBOOK_TIMEOUT_SECONDS = 360
 # once, then writes the line's document.
 TELEGRAM_BODY_LIMIT = 16 * 1024
 TELEGRAM_TIMEOUT_SECONDS = 240
-TELEGRAM_WRITE_TIMEOUT_SECONDS = 120
-TELEGRAM_WRITES = ("code", "password")
+TELEGRAM_WRITE_TIMEOUT_SECONDS = 60
+TELEGRAM_READ_TIMEOUT_SECONDS = 30
+# Only finish writes Firestore, and it never talks to Telegram, so the config
+# write lock is never held behind a Telegram request.
+TELEGRAM_WRITES = ("finish",)
+# Reads of the volume and the config: never queued behind a slow refresh.
+TELEGRAM_READS = ("lines", "groups")
 GATE_ROUTES = ("campaigns",)
 
 MIN_TOKEN_LENGTH = 32
@@ -504,12 +509,17 @@ class Handler(BaseHTTPRequestHandler):
     def telegram_request(self, query):
         """POST /internal/console/telegram
 
-        Body: one console-telegram request, ``{"op": ..., ...}``. The sign-in
-        steps that finish a sign-in (``code``, ``password``) write the line's
-        Firestore document, so they are serialized with config writes; the rest
-        run on their own bridge and never hold those up. A 2FA password passes
-        through here to console-telegram's stdin and is never logged: the
-        bridges log only ``telegram/<op>``."""
+        Body: one console-telegram request, ``{"op": ..., ...}``.
+
+        Three bridges, so nothing waits on what it does not need: ``lines`` and
+        ``groups`` read on their own; the requests that talk to Telegram
+        (sign-in steps, checks, a refresh that can take minutes) run one at a
+        time on another; and ``finish``, the only Firestore write, runs under
+        the config-write lock. When ``code`` or ``password`` answers
+        ``authorized`` this runs ``finish`` straight away, so the console sees
+        one answer, ``signed_in``. A 2FA password passes through here to
+        console-telegram's stdin and is never logged: the bridges log only
+        ``telegram/<op>``."""
         if query:
             self.send_any(400, b'{"error":"The Telegram route takes no query parameters."}', True)
             return
@@ -528,10 +538,23 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, RecursionError):
             self.send_any(400, b'{"error":"Invalid Telegram request."}', True)
             return
-        writes = request["op"] in TELEGRAM_WRITES
+        op = request["op"]
+        writes = op in TELEGRAM_WRITES
         bridge = self.server.console["bridge"]
-        status, body = self.server.console["telegramWrites" if writes else "telegram"].run(request)
-        if writes or request["op"] in ("refresh", "remove", "check"):
+        name = "telegramWrites" if writes else "telegramReads" if op in TELEGRAM_READS else "telegram"
+        status, body = self.server.console[name].run(request)
+        if op in ("code", "password") and status == 200:
+            try:
+                authorized = json.loads(body).get("step") == "authorized"
+            except (ValueError, AttributeError):
+                authorized = False
+            if authorized:
+                finish = {"op": "finish", "line": request.get("line")}
+                if isinstance(request.get("actor"), str):
+                    finish["actor"] = request["actor"]
+                status, body = self.server.console["telegramWrites"].run(finish)
+                writes = True
+        if writes or op in ("refresh", "remove", "check"):
             # A new line, a new inventory or a lost session changes the roster.
             bridge.invalidate(config=writes)
         self.send_any(status, body, True)
@@ -1144,6 +1167,8 @@ def build_server(bind, port, token, bridge_path, write_path=None,
                                               label=lambda request: "telegram/%s" % request.get("op")),
                       "telegramWrites": WriteBridge(_volume_bin("console-telegram"), timeout=TELEGRAM_WRITE_TIMEOUT_SECONDS,
                                                     label=lambda request: "telegram/%s" % request.get("op")),
+                      "telegramReads": WriteBridge(_volume_bin("console-telegram"), timeout=TELEGRAM_READ_TIMEOUT_SECONDS,
+                                                   label=lambda request: "telegram/%s" % request.get("op")),
                       "actions": WriteBridge(
                           action_path or default_action_bridge(),
                           label=lambda request: "groups/%s" % request.get("jid"))}

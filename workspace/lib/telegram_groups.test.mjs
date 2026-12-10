@@ -36,7 +36,8 @@ function fakeLib(behaviour = {}) {
     TelegramClient,
     MemoryStorage: class {},
     Long: { fromString: (value) => ({ long: value }) },
-    html: (text) => ({ html: text }),
+    // thtml keeps whitespace; the fake parses just enough to measure the text.
+    thtml: (html) => ({ html, text: html.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&") }),
     InputMedia: { photo: (file, params = {}) => ({ photo: file, ...params }) },
   };
 }
@@ -91,6 +92,7 @@ test("only chats the account may post in are listed", () => {
   assert.equal(chatEntry(channel({ megagroup: true, accessHash: undefined }), -1, now), null);
   assert.equal(chatEntry({ _: "chat", id: 5, title: "Old", migratedTo: {} }, -5, now), null);
   assert.equal(chatEntry({ _: "channelForbidden", id: 5 }, -5, now), null);
+  assert.equal(chatEntry(channel({ megagroup: true, monoforum: true }), -1, now), null);
   assert.deepEqual(chatEntry({ _: "chat", id: 5, title: "Family" }, -5, now).peer, { type: "chat", id: "5" });
 });
 
@@ -101,6 +103,7 @@ test("errors are sorted into what the caller does next", () => {
   assert.deepEqual([wait.kind, wait.seconds], ["blocked", 30]);
   assert.equal(classify(rpc("CHAT_WRITE_FORBIDDEN")).kind, "chat");
   assert.equal(classify(rpc("SLOWMODE_WAIT_%d", { seconds: 60 })).kind, "chat");
+  assert.equal(classify(rpc("PHOTO_EXT_INVALID")).kind, "media");
   assert.equal(classify(rpc("CHAT_SEND_PHOTOS_FORBIDDEN")).kind, "media");
   assert.equal(classify(rpc("PHONE_CODE_INVALID")).message, "That code is not right.");
   assert.equal(classify(rpc("API_ID_PUBLISHED_FLOOD")).kind, "usage");
@@ -149,7 +152,7 @@ test("a post with one picture carries its caption; several go as an album", asyn
   let result = await post(new lib.TelegramClient({}), lib, request({ images: [image(1)] }));
   const media = lib.calls.find(([name]) => name === "sendMedia");
   assert.deepEqual(media[1], { _: "inputPeerChannel", channelId: 1111, accessHash: { long: "-9" } });
-  assert.deepEqual(media[2], { photo: "file:/pics/1.jpg", caption: { html: "<b>Sale</b> {link}" } });
+  assert.deepEqual(media[2], { photo: "file:/pics/1.jpg", caption: { html: "<b>Sale</b> {link}", text: "Sale {link}" } });
   assert.deepEqual([result.status, result.pictures], ["posted", 1]);
 
   lib = fakeLib({ sendMediaGroup: [{ id: 1 }, { id: 2 }] });
@@ -189,4 +192,33 @@ test("a short FLOOD_WAIT is waited out once; a long one or a broken send is neve
   lib = fakeLib({ sendText: new Error("connection reset") });
   await assert.rejects(post(new lib.TelegramClient({}), lib, request()), (e) => e.kind === "uncertain");
   assert.equal(lib.calls.filter(([n]) => n === "sendText").length, 1);
+});
+
+test("captions keep their lines, and markup is measured as Telegram will count it", async () => {
+  const lib = fakeLib();
+  await post(new lib.TelegramClient({}), lib, request({ text: "*Sale*\n\nCall   us\nhttps://x.test" }));
+  const sent = lib.calls.find(([n]) => n === "sendText")[2];
+  assert.equal(sent.text, "Sale\n\nCall   us\nhttps://x.test");
+  // 1020 characters inside bold markers: the markers are not counted, so it is a caption.
+  const other = fakeLib();
+  const plain = await post(new other.TelegramClient({}), other, request({ text: `*${"x".repeat(1020)}*`, images: [image(1)] }));
+  assert.equal(plain.pictures, 1);
+  await assert.rejects(post(new lib.TelegramClient({}), lib, request({ text: "y".repeat(5000) })), (e) => e.kind === "chat");
+});
+
+test("slow mode: a long caption goes as text only, and a short wait is sat out once", async () => {
+  let lib = fakeLib();
+  const result = await post(new lib.TelegramClient({}), lib, request({ text: "x".repeat(CAPTION_LIMIT + 1), images: [image(1)], slowMode: true }));
+  assert.deepEqual(lib.calls.filter(([n]) => n.startsWith("send")).map(([n]) => n), ["sendText"]);
+  assert.match(result.note, /Slow mode/);
+
+  let tries = 0;
+  const slept = [];
+  lib = fakeLib({ sendText: () => { if (tries++ === 0) throw rpc("SLOWMODE_WAIT_%d", { seconds: 10 }); return { id: 6 }; } });
+  assert.equal((await post(new lib.TelegramClient({}), lib, request(), { sleep: async (ms) => slept.push(ms) })).status, "posted");
+  assert.deepEqual(slept, [11_000]);
+
+  lib = fakeLib({ sendMedia: rpc("PHOTO_EXT_INVALID") });
+  const fallback = await post(new lib.TelegramClient({}), lib, request({ images: [image(1)] }));
+  assert.deepEqual([fallback.pictures, /refused the picture/.test(fallback.note)], [0, true]);
 });

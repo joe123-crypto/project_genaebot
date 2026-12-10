@@ -1323,9 +1323,12 @@ because the driver keeps its session in memory and never loads better-sqlite3,
 so no native build happens.
 
 The route is `POST /internal/console/telegram` (console token, at most 16 KB).
-The steps that finish a sign-in (`code`, `password`) write the line's Firestore
-document, so they need the write key and are serialized with config writes.
-Checks and refreshes run on their own bridge with a four-minute limit.
+Only `finish`, which completes a sign-in, writes Firestore: it needs the write
+key, is serialized with config writes and never talks to Telegram. The API runs
+it itself after a `code` or `password` that answers `authorized`. Requests that
+talk to Telegram run one at a time on their own bridge with a four-minute limit,
+and `lines` / `groups` reads on a third, so a slow refresh never holds up the
+console's pages.
 
 Sessions, inventories and per-line ledgers are under
 `/home/joseph/.openclaw/runtime/telegram/<line>/` (mode 700). Keep that
