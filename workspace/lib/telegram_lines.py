@@ -28,7 +28,6 @@ Std-lib only.
 import os
 from pathlib import Path
 import re
-import shutil
 import time
 
 from facebook_lines import DEFAULT_STATE_DIR, _read, _write_private, parse_stamp, stamp  # noqa: F401  (shared file helpers)
@@ -163,8 +162,10 @@ def read_pending(line, env=None, now=None):
     except (OSError, ValueError):
         return None
     now = time.time() if now is None else now
-    if (not isinstance(doc, dict) or not _valid_session(doc.get("session"))
-            or now - float(doc.get("startedAt") or 0) > PENDING_MAX_AGE_SECONDS):
+    if not isinstance(doc, dict) or not _valid_session(doc.get("session")):
+        return None
+    started = doc.get("startedAt")
+    if type(started) not in (int, float) or not 0 <= now - started <= PENDING_MAX_AGE_SECONDS:
         return None
     return doc
 
@@ -280,7 +281,10 @@ def clear_inventory(line, env=None):
 
 
 def remove(line, env=None):
-    shutil.rmtree(line_dir(line, env), ignore_errors=True)
+    # Keep the lock inode and posting history across disconnects.
+    directory = line_dir(line, env)
+    for filename in ("session.json", "pending.json", "status.json", "groups.json"):
+        (directory / filename).unlink(missing_ok=True)
 
 
 def configured_lines(membership):

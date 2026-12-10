@@ -540,6 +540,15 @@ executes the upstream lifecycle fixture, and tests discovery and persistence
 offline. A changed discovery hook disables only discovery with a warning; it
 does not prevent a healthy account from connecting.
 
+### Telegram campaign delivery
+
+Deploy the bot before deploying the paired console. Telegram stays disabled
+until the target Railway service has `GENAIE_TELEGRAM_GROUPS=1` and valid
+`TELEGRAM_API_ID` and `TELEGRAM_API_HASH` settings. Verify sign-in and a private
+test-chat post on a designated test service before enabling it elsewhere.
+See [Telegram groups](workspace/docs/telegram-groups.md) for the runtime and
+operator workflow.
+
 ### Discovering WhatsApp group IDs and names live
 
 For a manual probe, verified on 2026-11-08 with OpenClaw 2026.9.9, use **`conversations.list` through

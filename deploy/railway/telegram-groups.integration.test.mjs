@@ -20,7 +20,7 @@ try {
 }
 if (process.env.GENAIE_REQUIRE_INTEGRATION === '1' && !lib) throw new Error(`@mtcute/node is required at ${CLIENT}.`);
 const skip = lib ? false : '@mtcute/node is not installed';
-const ENV = { TELEGRAM_API_ID: '12345', TELEGRAM_API_HASH: '0123456789abcdef0123456789abcdef' };
+const ENV = { TELEGRAM_API_ID: '12345', TELEGRAM_API_HASH: '0'.repeat(32) };
 
 function drive(request, env = {}) {
   return new Promise((resolve, reject) => {

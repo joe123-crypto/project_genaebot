@@ -11,6 +11,8 @@ Operations (``"op"``):
     Starts connecting the Telegram account with that phone as line ``tg-shop1``:
     Telegram sends a code to the account's Telegram app (or by SMS). Nothing is
     written to Firestore yet; the sign-in in progress waits on the volume.
+    Replacing an existing line requires reconnect=true. The initiating actor
+    must complete the code, password and finish steps.
 ``code``      ``{"line": "tg-shop1", "code": "12345", "actor": "..."}``
     Gives Telegram the code. Answers ``"step": "authorized"`` when Telegram
     accepts the account, or ``"step": "password_needed"`` when the account has
@@ -47,6 +49,7 @@ during a campaign post is refused (409) rather than run alongside.
 
 Needs ``GENAIE_TELEGRAM_GROUPS=1``; ``finish`` also needs the write key.
 """
+from contextlib import contextmanager, nullcontext
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -66,7 +69,7 @@ import telegram_delivery  # noqa: E402
 import telegram_lines  # noqa: E402
 
 MAX_REQUEST_BYTES = 16 * 1024
-OPS = {"login": {"name", "phone", "actor"}, "code": {"line", "code", "actor"},
+OPS = {"login": {"name", "phone", "actor", "reconnect"}, "code": {"line", "code", "actor"},
        "password": {"line", "password", "actor"}, "finish": {"line", "actor"}, "lines": set(),
        "check": {"line"}, "refresh": {"line"}, "groups": {"line"}, "remove": {"line"}}
 # The op that writes Firestore; console-api sends it through its write bridge.
@@ -107,8 +110,10 @@ def parse(raw):
     if "line" in OPS[request["op"]] and not telegram_lines.is_line_id(request.get("line")):
         raise Refused("line must be a Telegram line id (tg-<name>).")
     actor = request.get("actor")
-    if actor is not None and not isinstance(actor, str):
-        raise Refused("actor must be a string.")
+    if "actor" in OPS[request["op"]] and (not isinstance(actor, str) or not actor.strip() or len(actor) > 120):
+        raise Refused("A valid sign-in actor is required.")
+    if "reconnect" in request and not isinstance(request["reconnect"], bool):
+        raise Refused("reconnect must be a boolean.")
     return request
 
 
@@ -128,8 +133,9 @@ def require_line(line, env):
     return session
 
 
-def talk(line, request, env, driver=None, timeout=QUICK_TIMEOUT_SECONDS):
-    """Run one driver operation under the line's posting lock."""
+@contextmanager
+def line_lock(line, env):
+    """Serialize the entire operation with posting and other line operations."""
     directory = telegram_lines.line_dir(line, env)
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
@@ -138,27 +144,42 @@ def talk(line, request, env, driver=None, timeout=QUICK_TIMEOUT_SECONDS):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused("%s is busy posting or being checked; try again in a few minutes." % line, status=409)
-        if driver is not None:
-            return driver(request, env)
-        return telegram_delivery.call_driver(request, env, timeout=timeout)
+        yield
+
+
+def talk(line, request, env, driver=None, timeout=QUICK_TIMEOUT_SECONDS):
+    if driver is not None:
+        return driver(request, env)
+    return telegram_delivery.call_driver(request, env, timeout=timeout)
 
 
 def refused(answer, doing):
     """The Refused for a driver answer that was not ok."""
     kind = answer.get("kind")
     if kind == "login":
-        return Refused(answer.get("error") or "Telegram refused the sign-in.", status=400)
+        return Refused("Telegram refused the sign-in. Check your details or start again.", status=400)
     if kind == "blocked":
-        return Refused("Telegram is limiting this account: %s" % answer.get("error"), status=429)
-    return Refused("%s could not run: %s" % (doing, answer.get("error")), status=503)
+        return Refused("Telegram is limiting this account. Try again later.", status=429)
+    return Refused("%s could not run. Try again later." % doing, status=503)
 
 
-def login(request, env, driver=None):
+def login(line, request, env, driver=None):
     try:
-        line = telegram_lines.line_id_for(request.get("name"))
         phone = telegram_lines.normalise_phone(request.get("phone"))
     except ValueError as exc:
         raise Refused(str(exc))
+    exists = line in configured(env)[0] or telegram_lines.has_session(line, env)
+    if exists and not request.get("reconnect"):
+        raise Refused("This Telegram line already exists. Use Reconnect.", status=409)
+    if request.get("reconnect") and not exists:
+        raise Refused("This Telegram line does not exist. Use Connect.", status=404)
+    pending = telegram_lines.read_pending(line, env)
+    if pending is not None:
+        if pending.get("actor") != request["actor"]:
+            raise Refused("Another operator is signing in to this Telegram line.", status=409)
+        if pending.get("stage") == "authorized":
+            raise Refused("This sign-in is already authorized. Retry the last step.", status=409)
+    telegram_lines.clear_pending(line, env)
     answer = talk(line, {"op": "send_code", "phone": phone}, env, driver)
     if not answer.get("ok"):
         raise refused(answer, "The sign-in")
@@ -170,10 +191,14 @@ def login(request, env, driver=None):
             "delivery": result.get("delivery")}
 
 
-def pending_for(line, env, password=False):
+def pending_for(request, env, password=False):
+    line = request["line"]
     pending = telegram_lines.read_pending(line, env)
     if pending is None:
+        telegram_lines.clear_pending(line, env)
         raise Refused("There is no sign-in in progress for %s (or it expired); start again." % line, status=409)
+    if pending.get("actor") != request["actor"]:
+        raise Refused("Another operator is signing in to this Telegram line.", status=409)
     if password and not pending.get("needsPassword") and pending.get("stage") != "authorized":
         raise Refused("This sign-in has not asked for a password; enter the code first.", status=409)
     return pending
@@ -184,7 +209,7 @@ AUTHORIZED = lambda line: {"line": line, "step": "authorized"}  # noqa: E731
 
 def sign_in(request, env, driver=None):
     line = request["line"]
-    pending = pending_for(line, env)
+    pending = pending_for(request, env)
     if pending.get("stage") == "authorized":
         return AUTHORIZED(line)  # Telegram already said yes; only the write is left
     answer = talk(line, {"op": "sign_in", "session": pending["session"], "phone": pending["phone"],
@@ -194,7 +219,7 @@ def sign_in(request, env, driver=None):
 
 def password(request, env, driver=None):
     line = request["line"]
-    pending = pending_for(line, env, password=True)
+    pending = pending_for(request, env, password=True)
     if pending.get("stage") == "authorized":
         return AUTHORIZED(line)
     answer = talk(line, {"op": "password", "session": pending["session"],
@@ -250,8 +275,8 @@ def finish(request, env):
     """Write the line for an authorized sign-in, then keep its session. Makes no
     Telegram request: this runs under the console's config-write lock."""
     line = request["line"]
-    pending = telegram_lines.read_pending(line, env)
-    if pending is None or pending.get("stage") != "authorized":
+    pending = pending_for(request, env)
+    if pending.get("stage") != "authorized":
         raise Refused("There is no finished sign-in for %s (or it expired); start again." % line, status=409)
     user = str(pending.get("userId") or "")
     if not user.isdigit():
@@ -267,9 +292,8 @@ def finish(request, env):
     writer = console_write()
     fields = {"channel": telegram_lines.CHANNEL, "name": pending.get("name") or line[len(telegram_lines.LINE_PREFIX):],
               "telegramUserId": user, "phone": pending["phone"]}
-    actor = request.get("actor")
     with writer.console_config.mutation(env):
-        written = operator_writer.write("lines", line, fields, actor if actor is not None else pending.get("actor"),
+        written = operator_writer.write("lines", line, fields, request["actor"],
                                         env=writer.write_env(env))
     if previous and previous != user:
         # Another Telegram account now: the old one's chats and access hashes
@@ -353,24 +377,32 @@ def main(stdin=None, stdout=None, env=None, driver=None):
             raise Refused("Telegram groups are not enabled on this bot.", status=503)
         request = parse(stdin.read(MAX_REQUEST_BYTES + 1))
         op = request["op"]
+        line = request.get("line")
         if op == "login":
-            result = login(request, env, driver)
-        elif op == "code":
-            result = sign_in(request, env, driver)
-        elif op == "password":
-            result = password(request, env, driver)
-        elif op == "finish":
-            result = finish(request, env)
-        elif op == "lines":
-            result = lines(env)
-        elif op == "check":
-            result = check(request["line"], env, driver)
-        elif op == "refresh":
-            result = refresh(request["line"], env, driver)
-        elif op == "groups":
-            result = groups(request["line"], env)
-        else:
-            result = remove(request["line"], env, driver)
+            try:
+                line = telegram_lines.line_id_for(request.get("name"))
+            except ValueError as exc:
+                raise Refused(str(exc)) from exc
+        lock = line_lock(line, env) if line and op != "groups" else nullcontext()
+        with lock:
+            if op == "login":
+                result = login(line, request, env, driver)
+            elif op == "code":
+                result = sign_in(request, env, driver)
+            elif op == "password":
+                result = password(request, env, driver)
+            elif op == "finish":
+                result = finish(request, env)
+            elif op == "lines":
+                result = lines(env)
+            elif op == "check":
+                result = check(request["line"], env, driver)
+            elif op == "refresh":
+                result = refresh(request["line"], env, driver)
+            elif op == "groups":
+                result = groups(request["line"], env)
+            else:
+                result = remove(request["line"], env, driver)
         payload = dict(result, ok=True, status=200)
     except Refused as exc:
         payload = {"ok": False, "status": exc.status, "error": str(exc)}

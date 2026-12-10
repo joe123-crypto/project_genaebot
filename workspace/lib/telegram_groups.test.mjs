@@ -5,7 +5,7 @@ import {
   CAPTION_LIMIT, DriverError, chatEntry, classify, parseRequest, post, run, whatsappToHtml,
 } from "./telegram_groups.mjs";
 
-const ENV = { TELEGRAM_API_ID: "12345", TELEGRAM_API_HASH: "0123456789abcdef0123456789abcdef" };
+const ENV = { TELEGRAM_API_ID: "12345", TELEGRAM_API_HASH: "0".repeat(32) };
 const rpc = (text, extra = {}) => Object.assign(new Error(text), { text, code: 400, ...extra });
 
 /** Just enough of @mtcute/node for the driver: the client records every call. */

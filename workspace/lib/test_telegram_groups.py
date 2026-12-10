@@ -79,8 +79,14 @@ class TelegramLinesTests(Volume):
             telegram_lines.save_session("tg-shop", "", 777, self.env)
         telegram_lines.update_session("tg-shop", SESSION + "y", self.env)
         self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SESSION + "y")
+        lock = path.parent / "post.lock"
+        lock.touch()
+        ledger = path.parent / "ledger.json"
+        ledger.write_text('{"posts": 1}')
         telegram_lines.remove("tg-shop", self.env)
         self.assertIsNone(telegram_lines.read_session("tg-shop", self.env))
+        self.assertTrue(lock.exists())
+        self.assertEqual(ledger.read_text(), '{"posts": 1}')
 
     def test_pending_sign_in_expires(self):
         telegram_lines.save_pending("tg-shop", self.env, now=1000, phone="+263771111111", phoneCodeHash="h", session=SESSION)

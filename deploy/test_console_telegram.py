@@ -73,6 +73,8 @@ class ConsoleTelegramTests(unittest.TestCase):
 
     def call(self, request, env=None, driver=None):
         out = io.StringIO()
+        if isinstance(request, dict) and request.get("op") in {"login", "code", "password", "finish"}:
+            request = {"actor": "joe", **request}
         raw = request if isinstance(request, bytes) else json.dumps(request).encode()
         code = CT.main(io.BytesIO(raw), out, env or self.env, driver)
         payload = json.loads(out.getvalue())
@@ -103,6 +105,29 @@ class ConsoleTelegramTests(unittest.TestCase):
         with patch.object(CT.operator_config, "load", return_value=config()):
             self.assertEqual(self.call({"op": "check", "line": "tg-shop"})["status"], 409)  # no session yet
 
+    def test_connect_cannot_replace_an_existing_line(self):
+        driver = Driver()
+        with self.writer(config(lines=("tg-shop",))):
+            result = self.call({"op": "login", "name": "Shop", "phone": "+263771111111"}, driver=driver)
+        self.assertEqual(result["status"], 409)
+        self.assertEqual(driver.requests, [])
+
+    def test_other_operator_cannot_take_over_pending_sign_in(self):
+        driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "fake", "session": PENDING}},
+                        sign_in={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED}})
+        login = {"op": "login", "name": "shop", "phone": "+263771111111"}
+        code = {"op": "code", "line": "tg-shop", "code": "12345"}
+        with self.writer():
+            self.assertEqual(self.call(login, driver=driver)["step"], "code_sent")
+            self.assertEqual(self.call({**login, "actor": "other"}, driver=driver)["status"], 409)
+            self.assertEqual(self.call({**code, "actor": "other"}, driver=driver)["status"], 409)
+            self.assertEqual(self.call({"op": "password", "line": "tg-shop", "password": "fixture",
+                                        "actor": "other"}, driver=driver)["status"], 409)
+            self.assertEqual(self.call(code, driver=driver)["step"], "authorized")
+            self.assertEqual(self.call({"op": "finish", "line": "tg-shop", "actor": "other"})["status"], 409)
+            self.assertEqual(self.call({"op": "finish", "line": "tg-shop"})["step"], "signed_in")
+        self.assertEqual([request["op"] for request in driver.requests], ["send_code", "sign_in"])
+
     def test_code_sign_in_writes_the_line_then_stores_the_session(self):
         driver = Driver(send_code={"ok": True, "result": {"status": "code_sent", "phoneCodeHash": "h1", "codeLength": 5,
                                                           "delivery": "app", "session": PENDING}},
@@ -131,7 +156,7 @@ class ConsoleTelegramTests(unittest.TestCase):
 
     def test_two_step_password_and_a_wrong_code(self):
         driver = Driver(send_code={"ok": True, "result": {"phoneCodeHash": "h1", "session": PENDING}},
-                        sign_in=lambda r: ({"ok": False, "kind": "login", "error": "That code is not right."} if r["code"] == "11111"
+                        sign_in=lambda r: ({"ok": False, "kind": "login", "error": "Code 11111 is not right."} if r["code"] == "11111"
                                            else {"ok": True, "result": {"status": "password_needed", "hint": "pet",
                                                                         "session": PENDING + "2"}}),
                         password={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED}})
@@ -139,7 +164,8 @@ class ConsoleTelegramTests(unittest.TestCase):
             self.call({"op": "login", "name": "shop", "phone": "+263771111111"}, driver=driver)
             self.assertEqual(self.call({"op": "password", "line": "tg-shop", "password": "x"}, driver=driver)["status"], 409)
             wrong = self.call({"op": "code", "line": "tg-shop", "code": "11111"}, driver=driver)
-            self.assertEqual((wrong["status"], wrong["error"]), (400, "That code is not right."))
+            self.assertEqual(wrong["status"], 400)
+            self.assertNotIn("11111", wrong["error"])
             asked = self.call({"op": "code", "line": "tg-shop", "code": "22222"}, driver=driver)
             self.assertEqual((asked["status"], asked["step"], asked["hint"]), (200, "password_needed", "pet"))
             self.assertEqual(self.writes, [])
@@ -190,7 +216,7 @@ class ConsoleTelegramTests(unittest.TestCase):
                         sign_in={"ok": True, "result": {"status": "signed_in", "userId": "888", "session": SIGNED + "2"}},
                         log_out={"ok": True, "result": {"status": "logged_out"}})
         with self.writer(load=config(users={"tg-shop": "777"})):
-            self.call({"op": "login", "name": "shop", "phone": "+263772222222"}, driver=driver)
+            self.call({"op": "login", "name": "shop", "phone": "+263772222222", "reconnect": True}, driver=driver)
             self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)
             self.assertEqual(driver.requests[-1], {"op": "log_out", "session": SIGNED})
             self.assertEqual(self.call({"op": "finish", "line": "tg-shop"})["telegramUserId"], "888")
@@ -206,7 +232,7 @@ class ConsoleTelegramTests(unittest.TestCase):
                         sign_in={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED + "2"}},
                         log_out={"ok": True, "result": {"status": "logged_out"}})
         with self.writer(load=config(users={"tg-shop": "777"})):
-            self.call({"op": "login", "name": "shop", "phone": "+263771111111"}, driver=driver)
+            self.call({"op": "login", "name": "shop", "phone": "+263771111111", "reconnect": True}, driver=driver)
             self.call({"op": "code", "line": "tg-shop", "code": "12345"}, driver=driver)
             self.call({"op": "finish", "line": "tg-shop"})
         self.assertEqual(list(telegram_lines.read_inventory("tg-shop", self.env)), ["-1001111@telegram"])
