@@ -102,14 +102,21 @@ succeeds. The console API runs `finish` itself straight after an `authorized` an
 console sees one `signed_in`. If the write fails, the authorized sign-in waits (15 minutes from
 the code being sent), and sending the code again retries the write without asking Telegram.
 
-**Codes that never arrive.** Telegram can answer `delivery: "app"` (the code is in the account's
-"Telegram" chat) and then deliver nothing: its anti-spam holds codes back for a new api_id used from
-a server, and after repeated requests. The console's "Send the code another way" calls `resend`,
-which usually moves the code to SMS or a call. console-api logs every `login` and `resend` as
-`telegram/<op> tg-<name>: code sent via '<delivery>', next '<nextDelivery>'` (never the phone),
-the only record of where Telegram said it sent a code. Telegram reserves SMS for third-party apps
-it has enabled (email sms@telegram.org with `#enableSMS` in the subject), so a resend can also be
-refused or silent; then wait a few hours before trying again.
+**QR sign-in (default).** The console calls `qr_start` with a name, actor and reconnect intent,
+then `qr_poll` with the returned line and attempt ID. The driver exchanges short
+`auth.exportLoginToken` requests, imports migration tokens on the target DC, initializes the
+logged-in client, and exports its session. The QR URL and expiry go only to the initiating
+console; the session stays in private pending storage. Polling preserves the original 15-minute
+expiry. `qr_cancel` clears only the actor's matching attempt. QR password and finish requests must
+carry the same attempt ID; an old tab cannot change a newer attempt. The account phone and user ID
+come from Telegram after approval, rather than from a form. `qr_poll` authorization uses the same
+write-bridge `finish` as a code or password. A failed write can be retried by polling again.
+
+**Codes that never arrive.** Telegram can report `delivery: "app"` without a code arriving.
+This does not establish why delivery failed. `nextDelivery: "none"` means Telegram offered no
+alternate delivery route; in that case use QR sign-in. When another route is provided, the console
+can call `resend` after Telegram's timeout. Logs record Telegram's reported route, not proof of
+receipt. QR logs contain only the operation, status and outcome, never tokens, sessions or phones.
 
 - Signing in an account that is already connected as another line is refused, and the new session
   is signed out again. Two lines on one account would post twice and split its limits.
@@ -177,7 +184,7 @@ How each outcome is handled:
 ## The driver
 
 `workspace/lib/telegram_groups.mjs` reads one JSON request on stdin and writes one JSON answer on
-stdout. Its ops are `send_code`, `resend_code`, `sign_in`, `password`, `status`, `groups`, `post` and `log_out`.
+stdout. Its ops are `send_code`, `resend_code`, `qr_start`, `qr_poll`, `sign_in`, `password`, `status`, `groups`, `post` and `log_out`.
 It is handed the session and hands back any refreshed session. `telegram_lines.py` owns the files.
 
 It loads `@mtcute/node` from `GENAIE_TELEGRAM_CLIENT`. The image pins 0.32.9 under

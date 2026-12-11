@@ -7,6 +7,14 @@ console-write's shape: ``{"ok": true, "status": 200, ...}`` or
 
 Operations (``"op"``):
 
+``qr_start`` ``{"name": "shop1", "actor": "...", "reconnect": false}``
+    Returns ``qr_ready`` with a private login URL, expiry and attemptId.
+``qr_poll`` ``{"line": "tg-shop1", "actor": "...", "attemptId": "..."}``
+    Renews the QR or returns password_needed/authorized. Polling never extends
+    the 15-minute attempt. Password and finish must carry the same attemptId.
+``qr_cancel`` ``{"line": "tg-shop1", "actor": "...", "attemptId": "..."}``
+    Cancels only this actor's matching pending QR sign-in.
+
 ``login``     ``{"name": "shop1", "phone": "+263...", "actor": "..."}``
     Starts connecting the Telegram account with that phone as line ``tg-shop1``:
     Telegram sends a code to the account's Telegram app (or by SMS). Nothing is
@@ -63,6 +71,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import secrets
 from pathlib import Path
 import sys
 
@@ -79,7 +89,9 @@ import telegram_lines  # noqa: E402
 MAX_REQUEST_BYTES = 16 * 1024
 OPS = {"login": {"name", "phone", "actor", "reconnect"}, "resend": {"line", "actor"},
        "code": {"line", "code", "actor"},
-       "password": {"line", "password", "actor"}, "finish": {"line", "actor"}, "lines": set(),
+       "qr_start": {"name", "actor", "reconnect"},
+       "qr_poll": {"line", "actor", "attemptId"}, "qr_cancel": {"line", "actor", "attemptId"},
+       "password": {"line", "password", "actor", "attemptId"}, "finish": {"line", "actor", "attemptId"}, "lines": set(),
        "check": {"line"}, "refresh": {"line"}, "groups": {"line"}, "remove": {"line"}}
 # The op that writes Firestore; console-api sends it through its write bridge.
 WRITES = ("finish",)
@@ -123,6 +135,8 @@ def parse(raw):
         raise Refused("A valid sign-in actor is required.")
     if "reconnect" in request and not isinstance(request["reconnect"], bool):
         raise Refused("reconnect must be a boolean.")
+    if (request["op"] in ("qr_poll", "qr_cancel") or "attemptId" in request) and not re.fullmatch(r"[0-9a-f]{32}", str(request.get("attemptId") or "")):
+        raise Refused("A valid QR sign-in attempt is required.")
     return request
 
 
@@ -202,6 +216,60 @@ def login(line, request, env, driver=None):
     return code_sent(line, result)
 
 
+def qr_start(line, request, env, driver=None):
+    exists = line in configured(env)[0] or telegram_lines.has_session(line, env)
+    if exists and not request.get("reconnect"):
+        raise Refused("This Telegram line already exists. Use Reconnect.", status=409)
+    if request.get("reconnect") and not exists:
+        raise Refused("This Telegram line does not exist. Use Connect.", status=404)
+    pending = telegram_lines.read_pending(line, env)
+    if pending is not None:
+        if pending.get("actor") != request["actor"]:
+            raise Refused("Another operator is signing in to this Telegram line.", status=409)
+        if pending.get("stage") == "authorized":
+            raise Refused("This sign-in is already authorized. Retry the last step.", status=409)
+    telegram_lines.clear_pending(line, env)
+    answer = talk(line, {"op": "qr_start"}, env, driver)
+    if not answer.get("ok"):
+        raise refused(answer, "QR sign-in")
+    result = answer["result"]
+    if result.get("status") != "qr_ready":
+        raise Refused("Telegram did not return a QR code. Try again.", status=503)
+    telegram_lines.save_pending(line, env, name=request["name"].strip(), session=result["session"],
+                                method="qr", attemptId=secrets.token_hex(16), needsPassword=False, actor=request["actor"])
+    return qr_ready(line, telegram_lines.read_pending(line, env), result)
+
+
+def qr_ready(line, pending, result):
+    return {"line": line, "step": "qr_ready", "attemptId": pending["attemptId"],
+            "url": result["url"], "expiresAt": result["expiresAt"]}
+
+
+def qr_poll(request, env, driver=None):
+    line = request["line"]
+    pending = pending_for(request, env)
+    if pending.get("stage") == "authorized":
+        return AUTHORIZED(line)
+    if pending.get("needsPassword"):
+        return {"line": line, "step": "password_needed", "hint": None}
+    answer = talk(line, {"op": "qr_poll", "session": pending["session"]}, env, driver)
+    if answer.get("ok") and answer["result"].get("status") == "qr_ready":
+        result = answer["result"]
+        telegram_lines.save_pending(line, env, now=pending["startedAt"], **kept(pending, session=result["session"]))
+        return qr_ready(line, pending, result)
+    return after_step(line, pending, answer, env, driver)
+
+
+def qr_cancel(request, env, driver=None):
+    line = request["line"]
+    pending = pending_for(request, env)
+    # Cancel only this pending attempt. Never sign out the connected account.
+    telegram_lines.clear_pending(line, env)
+    if pending.get("stage") == "authorized":
+        talk(line, {"op": "log_out", "session": pending["session"]}, env, driver)
+    return {"line": line, "cancelled": True}
+
+
 def code_sent(line, result):
     return {"line": line, "step": "code_sent", "codeLength": result.get("codeLength"),
             "delivery": result.get("delivery"), "nextDelivery": result.get("nextDelivery"),
@@ -213,6 +281,8 @@ def resend(request, env, driver=None):
     code gets the full 15 minutes; the earlier one stops working."""
     line = request["line"]
     pending = pending_for(request, env)
+    if pending.get("method") == "qr":
+        raise Refused("Use the QR code for this sign-in.", status=409)
     if pending.get("stage") == "authorized":
         raise Refused("This sign-in is already authorized. Retry the last step.", status=409)
     if pending.get("needsPassword"):
@@ -237,6 +307,10 @@ def pending_for(request, env, password=False):
         raise Refused("There is no sign-in in progress for %s (or it expired); start again." % line, status=409)
     if pending.get("actor") != request["actor"]:
         raise Refused("Another operator is signing in to this Telegram line.", status=409)
+    if pending.get("method") == "qr" and pending.get("attemptId") != request.get("attemptId"):
+        raise Refused("This QR sign-in is no longer current. Show a new QR code.", status=409)
+    if request.get("attemptId") and pending.get("method") != "qr":
+        raise Refused("This QR sign-in is no longer current. Show a new QR code.", status=409)
     if password and not pending.get("needsPassword") and pending.get("stage") != "authorized":
         raise Refused("This sign-in has not asked for a password; enter the code first.", status=409)
     return pending
@@ -250,6 +324,8 @@ def sign_in(request, env, driver=None):
     pending = pending_for(request, env)
     if pending.get("stage") == "authorized":
         return AUTHORIZED(line)  # Telegram already said yes; only the write is left
+    if pending.get("method") == "qr":
+        raise Refused("Use the QR code for this sign-in.", status=409)
     answer = talk(line, {"op": "sign_in", "session": pending["session"], "phone": pending["phone"],
                          "phoneCodeHash": pending["phoneCodeHash"], "code": str(request.get("code") or "")}, env, driver)
     return after_step(line, pending, answer, env, driver)
@@ -298,6 +374,8 @@ def authorize(line, pending, result, env, driver=None):
             talk(line, {"op": "log_out", "session": result["session"]}, env, driver)
             telegram_lines.clear_pending(line, env)
             raise Refused("This Telegram account is already connected as %s." % other, status=409)
+    if pending.get("method") == "qr":
+        pending = dict(pending, phone=result.get("phone"))
     previous = telegram_lines.read_session(line, env)
     if previous is not None and previous != result["session"]:
         # Reconnecting: the old sign-in is replaced, so end it on Telegram
@@ -416,7 +494,7 @@ def main(stdin=None, stdout=None, env=None, driver=None):
         request = parse(stdin.read(MAX_REQUEST_BYTES + 1))
         op = request["op"]
         line = request.get("line")
-        if op == "login":
+        if op in ("login", "qr_start"):
             try:
                 line = telegram_lines.line_id_for(request.get("name"))
             except ValueError as exc:
@@ -425,6 +503,12 @@ def main(stdin=None, stdout=None, env=None, driver=None):
         with lock:
             if op == "login":
                 result = login(line, request, env, driver)
+            elif op == "qr_start":
+                result = qr_start(line, request, env, driver)
+            elif op == "qr_poll":
+                result = qr_poll(request, env, driver)
+            elif op == "qr_cancel":
+                result = qr_cancel(request, env, driver)
             elif op == "resend":
                 result = resend(request, env, driver)
             elif op == "code":

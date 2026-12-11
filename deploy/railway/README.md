@@ -1335,8 +1335,8 @@ Each `login` and `resend` leaves one line in the service log, the only record
 of where Telegram said it sent a code:
 `[console-api] telegram/login tg-shop: code sent via 'app', next 'sms', resend after 60 s`
 (or the status and refusal). It never includes the phone number or the code.
-`via 'app'` with no code in the account's Telegram chat means Telegram held the
-code back: use the console's "Send it by SMS instead".
+`via 'app'` records Telegram's report, not confirmation of receipt. Use the default
+QR sign-in when a code does not arrive; resends need an offered next route.
 
 Sessions, inventories and per-line ledgers are under
 `/home/joseph/.openclaw/runtime/telegram/<line>/` (mode 700). Keep that

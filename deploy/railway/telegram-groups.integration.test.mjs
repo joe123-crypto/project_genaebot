@@ -54,7 +54,7 @@ test('the library has everything the driver calls', { skip }, async () => {
   const client = new lib.TelegramClient({ apiId: 12345, apiHash: ENV.TELEGRAM_API_HASH, storage: new lib.MemoryStorage(),
     logLevel: 0, disableUpdates: true });
   try {
-    for (const method of ['importSession', 'exportSession', 'connect', 'destroy', 'sendCode', 'resendCode', 'signIn', 'checkPassword',
+    for (const method of ['importSession', 'exportSession', 'connect', 'destroy', 'sendCode', 'resendCode', 'call', 'changePrimaryDc', 'notifyLoggedIn', 'signIn', 'checkPassword',
       'getPasswordHint', 'getMe', 'logOut', 'iterDialogs', 'sendText', 'sendMedia', 'sendMediaGroup']) {
       assert.equal(typeof client[method], 'function', method);
     }
@@ -66,7 +66,7 @@ test('the library has everything the driver calls', { skip }, async () => {
 });
 
 test('the driver answers in its contract without reaching Telegram', { skip }, async () => {
-  assert.deepEqual(await drive({ op: 'nope' }, ENV), { ok: false, kind: 'usage', error: 'op must be one of send_code, resend_code, sign_in, password, status, groups, post, log_out.' });
+  assert.deepEqual(await drive({ op: 'nope' }, ENV), { ok: false, kind: 'usage', error: 'op must be one of send_code, resend_code, qr_start, qr_poll, sign_in, password, status, groups, post, log_out.' });
   const missing = await drive({ op: 'send_code', phone: '+263771111111' }, { TELEGRAM_API_ID: '', TELEGRAM_API_HASH: '' });
   assert.equal(missing.kind, 'usage');
   assert.match(missing.error, /TELEGRAM_API_ID/);
