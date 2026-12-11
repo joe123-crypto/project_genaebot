@@ -1807,6 +1807,11 @@ at 30-second intervals. Expired leases stop the stream; returning viewers resume
 it. A bootstrap or required reset may read the indexed collections once. List,
 search, pagination and schedule requests use SQLite. Discovery and selected-group
 metrics use local inventory/telemetry, without a configuration collection fetch.
+The metrics endpoint accepts up to 100 unique valid WhatsApp, Facebook or Telegram
+group IDs, preserving request order. Only requested WhatsApp IDs reach activity
+telemetry queries; other channels return unavailable metrics and null counts.
+Malformed IDs still reject the selection with 400. The console polls metrics only
+for visible WhatsApp rows and skips side-channel-only viewports.
 Caption-editor requests load text/capabilities only; gallery requests are explicit.
 Line configuration summaries and cap settings also use the index, while actual
 WhatsApp connection status retains the independent gateway account API.

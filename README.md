@@ -2217,7 +2217,9 @@ positions. Bootstrap and reset generations publish only at consistent boundaries
 
 Visible console resources poll every 30 seconds and renew a 90-second activity
 lease. When the lease expires, the stream disconnects and the index stays on disk.
-Group DMC/member requests read only local telemetry for requested IDs. Discovery
+Group DMC/member requests read only local WhatsApp telemetry for requested IDs.
+Mixed WhatsApp, Facebook and Telegram selections are accepted; Facebook and Telegram
+rows return unavailable metrics with null counts, never fabricated zero activity. Discovery
 requests read local inventories and indexed membership without invoking config
 loaders. Metrics keep their own observation timestamps. Stale config remains
 viewable with synchronization status; saves still validate live Firestore state.
