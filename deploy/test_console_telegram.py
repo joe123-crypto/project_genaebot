@@ -329,6 +329,7 @@ class ConsoleTelegramTests(unittest.TestCase):
             self.assertEqual(waiting["status"], 200)
             self.assertTrue(waiting["recovering"])
             self.assertEqual(waiting["url"], start["url"])
+            self.assertLess(waiting["expiresAt"], before["qrExpiresAt"])
             self.assertEqual(after["session"], PENDING + "migrated")
             self.assertEqual(after["startedAt"], before["startedAt"])
             driver.answers["qr_poll"] = {"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED,

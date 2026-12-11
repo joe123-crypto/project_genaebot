@@ -75,6 +75,7 @@ import re
 import secrets
 from pathlib import Path
 import sys
+import time
 
 WORKSPACE = Path(__file__).resolve().parents[1]
 LIB_DIR = str(WORKSPACE / "lib")
@@ -261,7 +262,7 @@ def qr_poll(request, env, driver=None):
     if answer.get("ok") and answer["result"].get("status") == "qr_wait":
         telegram_lines.save_pending(line, env, now=pending["startedAt"], **kept(pending, session=answer["result"]["session"]))
         if pending.get("qrUrl") and pending.get("qrExpiresAt"):
-            return dict(qr_ready(line, pending, {"url": pending["qrUrl"], "expiresAt": pending["qrExpiresAt"]}), recovering=True)
+            return dict(qr_ready(line, pending, {"url": pending["qrUrl"], "expiresAt": min(pending["qrExpiresAt"], int(time.time() * 1000) - 1)}), recovering=True)
         raise Refused("Telegram is completing this sign-in. Try Check sign-in again.", status=503)
     return after_step(line, pending, answer, env, driver)
 
