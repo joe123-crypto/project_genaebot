@@ -441,9 +441,9 @@ class TelegramRouteTests(unittest.TestCase):
         logged = []
         with patch.object(API, "log", side_effect=logged.append):
             API.log_qr_outcome({"op": "qr_start"}, 200, json.dumps({"step": "qr_ready", "url": "tg://login?token=secret",
-                              "session": "private-session", "phone": "+263771111111"}).encode())
+                              "session": "private-session", "phone": "+263771111111", "expiresAt": 2000000000000}).encode())
             API.log_qr_outcome({"op": "qr_poll"}, 400, b'{"error":"secret-private-session"}')
-        self.assertEqual(logged, ["telegram/qr_start: status 200, outcome qr_ready", "telegram/qr_poll: status 400, outcome refused"])
+        self.assertEqual(logged, ["telegram/qr_start: status 200, outcome qr_ready, expiresAt 2000000000000", "telegram/qr_poll: status 400, outcome refused"])
 
     def test_code_requests_log_the_route_but_never_the_phone(self):
         logged = []
