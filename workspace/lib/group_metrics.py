@@ -95,11 +95,23 @@ def attach(payload, membership, env=None, now=None, group_ids=None):
     env = os.environ if env is None else env
     now = int(time.time() * 1000) if now is None else int(now)
     root = Path(env.get("OPENCLAW_STATE_DIR") or "/home/joseph/.openclaw")
-    members = member_observations(root, now)
-    counts, intervals = activity_observations(root, membership, now, env.get("GENAIE_GROUP_ACTIVITY") != "0", group_ids)
+    rows = payload.get("groups", []) + payload.get("discoveredGroups", [])
+    # The observations belong to WhatsApp. A mixed selection must not reject
+    # other channels or accidentally present their missing observations as zero.
+    selected = None if group_ids is None else [jid for jid in group_ids if group_discovery.GROUP.fullmatch(jid)]
+    has_whatsapp = any(group_discovery.GROUP.fullmatch(row["jid"]) for row in rows)
+    if has_whatsapp and (selected is None or selected):
+        members = member_observations(root, now)
+        counts, intervals = activity_observations(root, membership, now, env.get("GENAIE_GROUP_ACTIVITY") != "0", selected)
+    else:
+        members, counts, intervals = {}, {}, {}
     start = now - WINDOW_MS
-    for row in payload.get("groups", []) + payload.get("discoveredGroups", []):
+    for row in rows:
         jid = row["jid"]
+        if not group_discovery.GROUP.fullmatch(jid):
+            row["metrics"] = {"dailyMessageCount": None, "windowStart": iso(start), "asOf": iso(now),
+                              "coverage": "unavailable", "memberCount": None, "memberCountObservedAt": None}
+            continue
         observed = intervals.get(jid, [])
         covered_through = start
         for first, last in observed:

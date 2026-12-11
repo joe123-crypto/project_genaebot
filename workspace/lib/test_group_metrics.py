@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import group_metrics as metrics
@@ -130,6 +131,41 @@ messageTimestamp:%s,message:{conversation:'PRIVATE CONTENT'}}]});a.stop();''' % 
         self.assertEqual(known["memberCount"], 42)
         self.assertEqual(known["coverage"], "unavailable")
         self.assertNotIn("PRIVATE", json.dumps(known))
+
+    def test_mixed_selection_reads_only_whatsapp_and_keeps_other_channels_unavailable(self):
+        self.initialize()
+        self.inventory("ads", 42)
+        ids = ["1@g.us", "-100123@telegram", "shop@facebook"]
+        payload = {"groups": [{"jid": jid} for jid in ids]}
+        with patch.object(metrics, "activity_observations", wraps=metrics.activity_observations) as activity:
+            metrics.attach(payload, self.membership, self.env, NOW, group_ids=ids)
+        self.assertEqual(activity.call_args.args[-1], ["1@g.us"])
+        self.assertEqual(payload["groups"][0]["metrics"]["dailyMessageCount"], 1)
+        self.assertEqual(payload["groups"][0]["metrics"]["memberCount"], 42)
+        for row in payload["groups"][1:]:
+            self.assertEqual(row["metrics"], {"dailyMessageCount": None, "windowStart": metrics.iso(NOW - metrics.WINDOW_MS),
+                "asOf": metrics.iso(NOW), "coverage": "unavailable", "memberCount": None, "memberCountObservedAt": None})
+
+    def test_side_channel_only_and_empty_selections_never_read_or_create_telemetry(self):
+        for ids in ([], ["-100123@telegram"], ["shop@facebook"], ["-100123@telegram", "shop@facebook"]):
+            with self.subTest(ids=ids), patch.object(metrics, "member_observations", side_effect=AssertionError("inventory read")), \
+                    patch.object(metrics, "activity_observations", side_effect=AssertionError("SQLite read")):
+                payload = {"groups": [{"jid": jid} for jid in ids]}
+                metrics.attach(payload, self.membership, self.env, NOW, group_ids=ids)
+                self.assertTrue(all(row["metrics"]["coverage"] == "unavailable" for row in payload["groups"]))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_side_channels_never_inherit_whatsapp_telemetry_even_if_storage_contains_them(self):
+        ids = ["1@g.us", "-100123@telegram", "shop@facebook"]
+        payload = {"groups": [{"jid": jid} for jid in ids]}
+        with patch.object(metrics, "member_observations", return_value={jid: (99, NOW) for jid in ids}), \
+                patch.object(metrics, "activity_observations", return_value=({jid: 5 for jid in ids}, {jid: [(NOW - metrics.WINDOW_MS, NOW)] for jid in ids})):
+            metrics.attach(payload, self.membership, self.env, NOW, group_ids=ids)
+        self.assertEqual(payload["groups"][0]["metrics"]["coverage"], "complete")
+        for row in payload["groups"][1:]:
+            self.assertIsNone(row["metrics"]["dailyMessageCount"])
+            self.assertIsNone(row["metrics"]["memberCount"])
+            self.assertEqual(row["metrics"]["coverage"], "unavailable")
 
 
 if __name__ == "__main__":

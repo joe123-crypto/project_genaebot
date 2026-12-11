@@ -446,6 +446,58 @@ class LiveIndexTests(Harness):
                 reader.join()
                 metric_reader.join()
 
+    def test_metrics_accept_mixed_channels_in_order_without_firestore_reads(self):
+        from urllib.parse import urlencode
+        view = self.service()
+        ids = [JID_A, "-100123@telegram", "shop@facebook", JID_A]
+        with patch.object(config, "fetch", side_effect=AssertionError("Firestore fetch")), \
+                patch.object(config, "get_document", side_effect=AssertionError("Firestore point read")), \
+                patch.object(config, "list_documents", side_effect=AssertionError("Firestore scan")):
+            response = view.handle("metrics", urlencode({"ids": ",".join(ids)}))
+            self.assertEqual([row["jid"] for row in response["rows"]], ids[:3])
+            self.assertIn("roster", response)
+            self.assertIn("sync", response)
+            for row in response["rows"][1:]:
+                self.assertEqual(row["metrics"]["coverage"], "unavailable")
+                self.assertIsNone(row["metrics"]["dailyMessageCount"])
+                self.assertIsNone(row["metrics"]["memberCount"])
+            for selected in ([], [JID_A], ["-100123@telegram"], ["shop@facebook"], [JID_A] * 101):
+                reply = view.handle("metrics", urlencode({"ids": ",".join(selected)}))
+                self.assertEqual([row["jid"] for row in reply["rows"]], list(dict.fromkeys(selected)))
+            self.assertEqual(len(view.handle("metrics", urlencode({"ids": ",".join(f"{n}@g.us" for n in range(100))}))["rows"]), 100)
+        for invalid in ("1@telegram", "../x@facebook", "1@unknown", ",".join(f"{n}@g.us" for n in range(101)), JID_A + ",bad"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                view.handle("metrics", urlencode({"ids": invalid}))
+
+    def test_metrics_http_route_returns_200_for_mixed_ids_and_400_for_malformed_ids(self):
+        import importlib.util
+        from urllib.parse import urlencode
+        from urllib.request import Request, urlopen
+        from urllib.error import HTTPError
+        spec = importlib.util.spec_from_file_location("console_api_metrics", Path(__file__).resolve().parents[2] / "deploy/railway/console-api.py")
+        server_api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server_api)
+        token = "t" * 32
+        server = server_api.build_server("127.0.0.1", 0, token, "/no-bridge")
+        server.console["live"] = self.service()
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:%s/internal/console/live/metrics?" % server.server_port
+        with patch.object(server_api, "log"):
+            for ids in ([JID_A, "-100123@telegram", "shop@facebook"], ["-100123@telegram"], ["shop@facebook"], []):
+                request = Request(url + urlencode({"ids": ",".join(ids)}), headers={"Authorization": "Bearer " + token})
+                with urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual([row["jid"] for row in json.load(response)["rows"]], ids)
+            request = Request(url + urlencode({"ids": JID_A + ",not-a-group"}), headers={"Authorization": "Bearer " + token})
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request, timeout=3)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+
     def test_request_validation_and_telemetry_are_bounded(self):
         view = self.service()
         for query in ("unknown=1", "q=a&q=b", "cursor=invalid", "ids=not-a-group"):

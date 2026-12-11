@@ -315,7 +315,8 @@ class LiveViews:
 
     def metrics(self, params):
         ids = list(dict.fromkeys(params.get("ids", "").split(","))) if params.get("ids") else []
-        if len(ids) > 100 or any(not group_discovery.GROUP.fullmatch(jid) for jid in ids):
+        if len(ids) > 100 or any(not (group_discovery.GROUP.fullmatch(jid) or facebook_lines.is_group_key(jid)
+                                     or telegram_lines.is_group_key(jid)) for jid in ids):
             raise ValueError("Invalid telemetry group selection.")
         try:
             membership = self.index.observation_membership()
