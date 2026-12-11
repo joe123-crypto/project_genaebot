@@ -80,7 +80,7 @@ test('QR authorization initializes the pinned client and exposes Telegram accoun
     logLevel: 0, disableUpdates: true });
   const raw = { _: 'user', id: 777, accessHash: lib.Long.fromString('0'), self: true, firstName: 'Shop', phone: '263771111111' };
   try {
-    const loggedIn = await client.notifyLoggedIn({ _: 'auth.authorization', user: raw });
+    const loggedIn = await client.notifyLoggedIn(raw);
     const user = new lib.User(loggedIn);
     assert.equal(user.id, 777);
     assert.equal(user.phoneNumber, '263771111111');

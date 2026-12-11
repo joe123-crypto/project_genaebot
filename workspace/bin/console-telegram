@@ -236,7 +236,8 @@ def qr_start(line, request, env, driver=None):
     if result.get("status") != "qr_ready":
         raise Refused("Telegram did not return a QR code. Try again.", status=503)
     telegram_lines.save_pending(line, env, name=str(request["name"]).strip(), session=result["session"],
-                                method="qr", attemptId=secrets.token_hex(16), needsPassword=False, actor=request["actor"])
+                                method="qr", attemptId=secrets.token_hex(16), needsPassword=False, actor=request["actor"],
+                                qrUrl=result["url"], qrExpiresAt=result["expiresAt"])
     return qr_ready(line, telegram_lines.read_pending(line, env), result)
 
 
@@ -255,8 +256,13 @@ def qr_poll(request, env, driver=None):
     answer = talk(line, {"op": "qr_poll", "session": pending["session"]}, env, driver)
     if answer.get("ok") and answer["result"].get("status") == "qr_ready":
         result = answer["result"]
-        telegram_lines.save_pending(line, env, now=pending["startedAt"], **kept(pending, session=result["session"]))
+        telegram_lines.save_pending(line, env, now=pending["startedAt"], **kept(pending, session=result["session"], qrUrl=result["url"], qrExpiresAt=result["expiresAt"]))
         return qr_ready(line, pending, result)
+    if answer.get("ok") and answer["result"].get("status") == "qr_wait":
+        telegram_lines.save_pending(line, env, now=pending["startedAt"], **kept(pending, session=answer["result"]["session"]))
+        if pending.get("qrUrl") and pending.get("qrExpiresAt"):
+            return dict(qr_ready(line, pending, {"url": pending["qrUrl"], "expiresAt": pending["qrExpiresAt"]}), recovering=True)
+        raise Refused("Telegram is completing this sign-in. Try Check sign-in again.", status=503)
     return after_step(line, pending, answer, env, driver)
 
 

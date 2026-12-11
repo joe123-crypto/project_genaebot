@@ -110,7 +110,9 @@ then `qr_poll` with the returned line and attempt ID. The driver exchanges short
 `auth.exportLoginToken` requests, imports migration tokens on the target DC, initializes the
 logged-in client, and exports its session. The QR URL and expiry go only to the initiating
 console; the session stays in private pending storage. Polling preserves the original 15-minute
-expiry. `qr_cancel` clears only the actor's matching attempt. QR password and finish requests must
+expiry. Each poll first checks whether the stored key is already authorized. Expiry of a
+short-lived QR/import token renews only that token and preserves the current DC/key and original
+attempt deadline, including when approval succeeded before an import response expired. `qr_cancel` clears only the actor's matching attempt. QR password and finish requests must
 carry the same attempt ID; an old tab cannot change a newer attempt. The account phone and user ID
 come from Telegram after approval, rather than from a form. `qr_poll` authorization uses the same
 write-bridge `finish` as a code or password. A failed write can be retried by polling again.
