@@ -549,6 +549,8 @@ test-chat post on a designated test service before enabling it elsewhere.
 The console defaults to QR sign-in: approve it in Telegram under Settings → Devices.
 Phone-code sign-in remains available; its delivery route is Telegram's report,
 not proof that a code arrived. QR tokens and sessions are never logged.
+A QR token expiring during approval renews the token while preserving the
+pending session; an already-approved session is completed without another scan.
 See [Telegram groups](workspace/docs/telegram-groups.md) for the runtime and
 operator workflow.
 

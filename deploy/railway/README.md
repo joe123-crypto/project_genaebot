@@ -1338,6 +1338,12 @@ of where Telegram said it sent a code:
 `via 'app'` records Telegram's report, not confirmation of receipt. Use the default
 QR sign-in when a code does not arrive; resends need an offered next route.
 
+QR polls check the saved key for an existing authorization before exchanging
+another login token. A token expiring during DC migration preserves the current
+DC/key and the original 15-minute deadline. The log outcome `qr_recovering`
+means the expired QR image is hidden while the next poll renews or completes
+the sign-in; no token or session is included in this log.
+
 Sessions, inventories and per-line ledgers are under
 `/home/joseph/.openclaw/runtime/telegram/<line>/` (mode 700). Keep that
 directory during runtime cleanup: deleting it signs every Telegram line out.
