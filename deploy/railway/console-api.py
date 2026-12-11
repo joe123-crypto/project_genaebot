@@ -181,6 +181,26 @@ def log(message):
     sys.stdout.flush()
 
 
+def log_code_route(request, status, body):
+    """One line per Telegram code request: where Telegram says it sent the code
+    (app, sms, call, email, ...) and where a resend would go, or why it was
+    refused. Telegram can claim "app" and deliver nothing, and this is the only
+    record of it. Never the phone number or the code."""
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        answer = {}
+    if not isinstance(answer, dict):
+        answer = {}
+    line = str(request.get("line") or "tg-%s" % request.get("name"))
+    line = re.sub(r"[^A-Za-z0-9_-]", "?", line)[:44]  # the console's text, so nothing that breaks a log line
+    if status == 200:
+        log("telegram/%s %s: code sent via %r, next %r, resend after %r s" % (
+            request.get("op"), line, answer.get("delivery"), answer.get("nextDelivery"), answer.get("timeout")))
+    else:
+        log("telegram/%s %s: %s %r" % (request.get("op"), line, status, str(answer.get("error") or "")[:200]))
+
+
 def default_bridge():
     return _volume_bin("console-read")
 
@@ -543,6 +563,8 @@ class Handler(BaseHTTPRequestHandler):
         bridge = self.server.console["bridge"]
         name = "telegramWrites" if writes else "telegramReads" if op in TELEGRAM_READS else "telegram"
         status, body = self.server.console[name].run(request)
+        if op in ("login", "resend"):
+            log_code_route(request, status, body)
         if op in ("code", "password") and status == 200:
             try:
                 authorized = json.loads(body).get("step") == "authorized"

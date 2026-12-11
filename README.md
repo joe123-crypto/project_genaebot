@@ -546,6 +546,9 @@ Deploy the bot before deploying the paired console. Telegram stays disabled
 until the target Railway service has `GENAIE_TELEGRAM_GROUPS=1` and valid
 `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` settings. Verify sign-in and a private
 test-chat post on a designated test service before enabling it elsewhere.
+Telegram can say a sign-in code went to the account's Telegram app and then not
+deliver it; the console's "Send it by SMS instead" asks again another way, and
+the service log records where Telegram said each code went.
 See [Telegram groups](workspace/docs/telegram-groups.md) for the runtime and
 operator workflow.
 

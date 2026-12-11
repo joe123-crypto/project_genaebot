@@ -18,7 +18,7 @@ function fakeLib(behaviour = {}) {
     async destroy() { calls.push(["destroy"]); }
     async exportSession() { return behaviour.exported ?? "exported-session"; }
   }
-  for (const name of ["sendCode", "signIn", "checkPassword", "getPasswordHint", "getMe", "logOut", "sendText", "sendMedia", "sendMediaGroup"]) {
+  for (const name of ["sendCode", "resendCode", "signIn", "checkPassword", "getPasswordHint", "getMe", "logOut", "sendText", "sendMedia", "sendMediaGroup"]) {
     TelegramClient.prototype[name] = async function (...args) {
       calls.push([name, ...args]);
       const answer = behaviour[name];
@@ -112,10 +112,11 @@ test("errors are sorted into what the caller does next", () => {
 });
 
 test("sign-in: code, then a two-step password when the account has one", async () => {
-  const lib = fakeLib({ sendCode: { phoneCodeHash: "h1", length: 5, type: "app" }, signIn: rpc("SESSION_PASSWORD_NEEDED"),
+  const lib = fakeLib({ sendCode: { phoneCodeHash: "h1", length: 5, type: "app", nextType: "sms", timeout: 60 }, signIn: rpc("SESSION_PASSWORD_NEEDED"),
                         getPasswordHint: "pet", checkPassword: { id: 777, firstName: "Shop", username: "shop" } });
   const sent = await run({ op: "send_code", phone: "+263771111111" }, { lib, env: ENV });
-  assert.deepEqual(sent, { status: "code_sent", phoneCodeHash: "h1", codeLength: 5, delivery: "app", session: "exported-session" });
+  assert.deepEqual(sent, { status: "code_sent", phoneCodeHash: "h1", codeLength: 5, delivery: "app", nextDelivery: "sms",
+                           timeout: 60, session: "exported-session" });
   assert.equal(lib.calls[0][1].apiId, 12345);
   const asked = await run({ op: "sign_in", session: "p", phone: "+263771111111", phoneCodeHash: "h1", code: "12345" }, { lib, env: ENV });
   assert.deepEqual(asked, { status: "password_needed", hint: "pet", session: "exported-session" });
@@ -123,6 +124,19 @@ test("sign-in: code, then a two-step password when the account has one", async (
   const done = await run({ op: "password", session: "p2", password: "hunter2" }, { lib, env: ENV });
   assert.deepEqual(done, { status: "signed_in", userId: "777", name: "Shop", username: "shop", session: "exported-session" });
   assert.ok(lib.calls.filter(([name]) => name === "destroy").length >= 3);
+});
+
+test("resend_code asks Telegram for the next way, from the pending session", async () => {
+  assert.throws(() => parseRequest({ op: "resend_code", session: "p", phone: "+263771111111" }), /phoneCodeHash/);
+  const lib = fakeLib({ resendCode: { phoneCodeHash: "h2", length: 5, type: "sms", nextType: "call", timeout: 120 } });
+  const sent = await run({ op: "resend_code", session: "p", phone: "+263771111111", phoneCodeHash: "h1" }, { lib, env: ENV });
+  assert.deepEqual(sent, { status: "code_sent", phoneCodeHash: "h2", codeLength: 5, delivery: "sms", nextDelivery: "call",
+                           timeout: 120, session: "exported-session" });
+  assert.ok(lib.calls.some(([name, session]) => name === "importSession" && session === "p"));
+  assert.deepEqual(lib.calls.find(([name]) => name === "resendCode")[1], { phone: "+263771111111", phoneCodeHash: "h1" });
+  const spent = fakeLib({ resendCode: rpc("SEND_CODE_UNAVAILABLE") });
+  await assert.rejects(run({ op: "resend_code", session: "p", phone: "+263771111111", phoneCodeHash: "h1" }, { lib: spent, env: ENV }),
+    (e) => e.kind === "login" && /no other way/.test(e.message));
 });
 
 test("missing API credentials and refused codes are reported, not thrown raw", async () => {

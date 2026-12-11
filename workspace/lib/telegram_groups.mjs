@@ -3,6 +3,8 @@
 //   node telegram_groups.mjs < request.json > result.json
 //
 // Request: {"op": "send_code", "phone": "+263..."}
+//          {"op": "resend_code", "session": "...", "phone": "...", "phoneCodeHash": "..."}
+//                                                    (sends the code the next way Telegram offers)
 //          {"op": "sign_in", "session": "...", "phone": "...", "phoneCodeHash": "...", "code": "12345"}
 //          {"op": "password", "session": "...", "password": "..."}
 //          {"op": "status", "session": "..."}
@@ -35,7 +37,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const DEFAULT_CLIENT = "/usr/local/lib/genaie/telegram/node_modules/@mtcute/node/index.js";
-const OPS = ["send_code", "sign_in", "password", "status", "groups", "post", "log_out"];
+const OPS = ["send_code", "resend_code", "sign_in", "password", "status", "groups", "post", "log_out"];
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 // Telegram's limit for a caption on a picture (4096 for a text message).
 export const CAPTION_LIMIT = 1024;
@@ -69,10 +71,14 @@ export function parseRequest(request) {
   if (op === "send_code") {
     if (typeof request.phone !== "string" || !PHONE.test(request.phone)) throw usage("phone must be in international format, +<country code><number>.");
     parsed.phone = request.phone;
-  } else if (op === "sign_in") {
+  } else if (op === "sign_in" || op === "resend_code") {
     session();
     if (typeof request.phone !== "string" || !PHONE.test(request.phone)) throw usage("phone is required.");
     if (typeof request.phoneCodeHash !== "string" || !request.phoneCodeHash || request.phoneCodeHash.length > 200) throw usage("phoneCodeHash is required.");
+    if (op === "resend_code") {
+      Object.assign(parsed, { phone: request.phone, phoneCodeHash: request.phoneCodeHash });
+      return parsed;
+    }
     if (typeof request.code !== "string" || !/^[0-9]{4,8}$/.test(request.code.replace(/[\s-]/g, ""))) throw usage("The code is 4-8 digits.");
     Object.assign(parsed, { phone: request.phone, phoneCodeHash: request.phoneCodeHash, code: request.code.replace(/[\s-]/g, "") });
   } else if (op === "password") {
@@ -205,7 +211,7 @@ export function classify(error, { sending = false } = {}) {
   if (/^(AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|USER_DEACTIVATED_BAN)$/.test(text) || code === 401) {
     return new DriverError("session", `Telegram signed this account out (${text}). Connect it again.`);
   }
-  if (/^(PHONE_CODE_INVALID|PHONE_CODE_EXPIRED|PHONE_CODE_EMPTY|PASSWORD_HASH_INVALID|PHONE_NUMBER_INVALID|PHONE_NUMBER_BANNED|PHONE_NUMBER_FLOOD|PHONE_NUMBER_UNOCCUPIED|PHONE_PASSWORD_FLOOD|SEND_CODE_UNAVAILABLE)$/.test(text)) {
+  if (/^(PHONE_CODE_INVALID|PHONE_CODE_EXPIRED|PHONE_CODE_EMPTY|PASSWORD_HASH_INVALID|PHONE_NUMBER_INVALID|PHONE_NUMBER_BANNED|PHONE_NUMBER_FLOOD|PHONE_NUMBER_UNOCCUPIED|PHONE_PASSWORD_FLOOD|SEND_CODE_UNAVAILABLE|PHONE_CODE_HASH_EMPTY)$/.test(text)) {
     const words = {
       PHONE_CODE_INVALID: "That code is not right.",
       PHONE_CODE_EXPIRED: "That code has expired. Start again to get a new one.",
@@ -214,9 +220,10 @@ export function classify(error, { sending = false } = {}) {
       PHONE_NUMBER_INVALID: "Telegram does not recognise that phone number.",
       PHONE_NUMBER_BANNED: "Telegram has banned that phone number.",
       PHONE_NUMBER_FLOOD: "Telegram has had too many sign-in attempts for this number. Try again later.",
+      PHONE_CODE_HASH_EMPTY: "That sign-in has expired. Start again.",
       PHONE_NUMBER_UNOCCUPIED: "That phone number has no Telegram account.",
       PHONE_PASSWORD_FLOOD: "Too many password attempts. Try again later.",
-      SEND_CODE_UNAVAILABLE: "Telegram will not send another code right now. Try again later.",
+      SEND_CODE_UNAVAILABLE: "Telegram has no other way left to send the code. Start again later.",
     };
     return new DriverError("login", words[text] || text);
   }
@@ -274,6 +281,18 @@ export async function openClient(lib, env, session = null) {
   if (session) await client.importSession(session, true);
   await client.connect();
   return client;
+}
+
+/**
+ * What a sent code says: where it went ("app", "sms", "call", "email",
+ * "email_required", ...), where a resend would send it ("none" when there is
+ * no other way), and how many seconds Telegram wants before a resend.
+ */
+async function codeSent(client, sent) {
+  if (!sent?.phoneCodeHash) throw new DriverError("login", "Telegram did not send a code for that number.");
+  return { status: "code_sent", phoneCodeHash: sent.phoneCodeHash, codeLength: sent.length || null,
+           delivery: sent.type ?? null, nextDelivery: sent.nextType ?? null, timeout: sent.timeout || null,
+           session: await client.exportSession() };
 }
 
 function describeUser(user) {
@@ -368,12 +387,12 @@ export async function run(request, { lib, env = process.env, sleep } = {}) {
   try {
     if (parsed.op === "send_code") {
       client = await openClient(lib, env);
-      const sent = await client.sendCode({ phone: parsed.phone });
-      if (!sent.phoneCodeHash) throw new DriverError("login", "Telegram did not send a code for that number.");
-      return { status: "code_sent", phoneCodeHash: sent.phoneCodeHash, codeLength: sent.length ?? null,
-               delivery: sent.type ?? null, session: await client.exportSession() };
+      return await codeSent(client, await client.sendCode({ phone: parsed.phone }));
     }
     client = await openClient(lib, env, parsed.session);
+    if (parsed.op === "resend_code") {
+      return await codeSent(client, await client.resendCode({ phone: parsed.phone, phoneCodeHash: parsed.phoneCodeHash }));
+    }
     if (parsed.op === "sign_in" || parsed.op === "password") {
       let user;
       try {
