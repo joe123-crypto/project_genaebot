@@ -18,7 +18,7 @@ function fakeLib(behaviour = {}) {
     async destroy() { calls.push(["destroy"]); }
     async exportSession() { return behaviour.exported ?? "exported-session"; }
   }
-  for (const name of ["sendCode", "resendCode", "signIn", "checkPassword", "getPasswordHint", "getMe", "logOut", "sendText", "sendMedia", "sendMediaGroup"]) {
+  for (const name of ["call", "changePrimaryDc", "notifyLoggedIn", "sendCode", "resendCode", "signIn", "checkPassword", "getPasswordHint", "getMe", "logOut", "sendText", "sendMedia", "sendMediaGroup"]) {
     TelegramClient.prototype[name] = async function (...args) {
       calls.push([name, ...args]);
       const answer = behaviour[name];
@@ -235,4 +235,37 @@ test("slow mode: a long caption goes as text only, and a short wait is sat out o
   lib = fakeLib({ sendMedia: rpc("PHOTO_EXT_INVALID") });
   const fallback = await post(new lib.TelegramClient({}), lib, request({ images: [image(1)] }));
   assert.deepEqual([fallback.pictures, /refused the picture/.test(fallback.note)], [0, true]);
+});
+
+
+test("QR tokens renew from the same session and complete with server-provided identity", async () => {
+  const pending = fakeLib({ call: { _: "auth.loginToken", token: Buffer.from("qr-token"), expires: 2000000000 } });
+  const started = await run({ op: "qr_start" }, { lib: pending, env: ENV });
+  assert.equal(started.url, "tg://login?token=cXItdG9rZW4");
+  assert.equal(started.expiresAt, 2000000000000);
+  const polled = await run({ op: "qr_poll", session: started.session }, { lib: pending, env: ENV });
+  assert.equal(polled.status, "qr_ready");
+  assert.ok(pending.calls.some(([name, session]) => name === "importSession" && session === started.session));
+  const lib = fakeLib({ call: { _: "auth.loginTokenSuccess", authorization: { _: "auth.authorization", user: {} } },
+    getMe: { id: 777, firstName: "Shop", phoneNumber: "263771111111" } });
+  const signed = await run({ op: "qr_poll", session: "p" }, { lib, env: ENV });
+  assert.equal(signed.userId, "777");
+  assert.equal(signed.phone, "+263771111111");
+  assert.ok(lib.calls.findIndex(([name]) => name === "notifyLoggedIn") < lib.calls.findIndex(([name]) => name === "getMe"));
+});
+
+test("QR migration imports the token on its target DC and preserves a password challenge", async () => {
+  let calls = 0;
+  const lib = fakeLib({ call: () => ++calls === 1
+    ? { _: "auth.loginTokenMigrateTo", dcId: 4, token: Buffer.from("migrate") }
+    : { _: "auth.loginTokenSuccess", authorization: { _: "auth.authorization", user: {} } },
+    getMe: { id: 777, phoneNumber: "263771111111" } });
+  assert.equal((await run({ op: "qr_poll", session: "p" }, { lib, env: ENV })).status, "signed_in");
+  assert.deepEqual(lib.calls.find(([name]) => name === "changePrimaryDc"), ["changePrimaryDc", 4]);
+  assert.deepEqual(lib.calls.filter(([name]) => name === "call")[1][1], { _: "auth.importLoginToken", token: Buffer.from("migrate") });
+  const challenge = fakeLib({ call: rpc("SESSION_PASSWORD_NEEDED"), getPasswordHint: "pet" });
+  const asked = await run({ op: "qr_poll", session: "p" }, { lib: challenge, env: ENV });
+  assert.deepEqual(asked, { status: "password_needed", hint: "pet", session: "exported-session" });
+  const expired = fakeLib({ call: rpc("AUTH_TOKEN_EXPIRED") });
+  await assert.rejects(run({ op: "qr_poll", session: "p" }, { lib: expired, env: ENV }), /QR code expired/);
 });

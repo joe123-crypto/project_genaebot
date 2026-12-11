@@ -68,7 +68,7 @@ directory with mode 700 whose files are mode 600.
 | File | What it holds |
 |---|---|
 | `session.json` | the MTProto session string; it *is* the login |
-| `pending.json` | a sign-in in progress (phone, Telegram's code hash, the unauthorised session), dropped after 15 min |
+| `pending.json` | a sign-in in progress (method, actor, attempt ID for QR, phone/code hash for code sign-in, session), dropped after 15 min |
 | `status.json` | whether the session still works, when it was checked, the last error |
 | `groups.json` | the postable chats from the last refresh, with each chat's peer and access hash |
 | `ledger.json` | this line's posts today, for its daily limit and the gap between posts |
@@ -84,6 +84,9 @@ body of at most 16 KB. `workspace/bin/console-telegram` handles it.
 
 | `op` | Body | What it does |
 |---|---|---|
+| `qr_start` | `name`, `actor`, optional `reconnect` | starts QR sign-in; returns `qr_ready`, `url`, `expiresAt`, `attemptId` |
+| `qr_poll` | `line`, `actor`, `attemptId` | renews the QR, asks for the password, or authorizes sign-in |
+| `qr_cancel` | `line`, `actor`, `attemptId` | cancels only the matching pending QR attempt |
 | `login` | `name`, `phone`, `actor` | asks Telegram to send a code (usually to the account's Telegram app); answers `"step": "code_sent"` with `delivery` (where it went), `nextDelivery` (where `resend` would send it, `none` when nowhere) and `timeout` |
 | `resend` | `line`, `actor` | sends the pending code the next way Telegram offers (SMS, a call); answers like `login`, and the earlier code stops working |
 | `code` | `line`, `code`, `actor` | gives Telegram the code: `"step": "authorized"`, or `"step": "password_needed"` with the account's hint |
@@ -102,14 +105,21 @@ succeeds. The console API runs `finish` itself straight after an `authorized` an
 console sees one `signed_in`. If the write fails, the authorized sign-in waits (15 minutes from
 the code being sent), and sending the code again retries the write without asking Telegram.
 
-**Codes that never arrive.** Telegram can answer `delivery: "app"` (the code is in the account's
-"Telegram" chat) and then deliver nothing: its anti-spam holds codes back for a new api_id used from
-a server, and after repeated requests. The console's "Send the code another way" calls `resend`,
-which usually moves the code to SMS or a call. console-api logs every `login` and `resend` as
-`telegram/<op> tg-<name>: code sent via '<delivery>', next '<nextDelivery>'` (never the phone),
-the only record of where Telegram said it sent a code. Telegram reserves SMS for third-party apps
-it has enabled (email sms@telegram.org with `#enableSMS` in the subject), so a resend can also be
-refused or silent; then wait a few hours before trying again.
+**QR sign-in (default).** The console calls `qr_start` with a name, actor and reconnect intent,
+then `qr_poll` with the returned line and attempt ID. The driver exchanges short
+`auth.exportLoginToken` requests, imports migration tokens on the target DC, initializes the
+logged-in client, and exports its session. The QR URL and expiry go only to the initiating
+console; the session stays in private pending storage. Polling preserves the original 15-minute
+expiry. `qr_cancel` clears only the actor's matching attempt. QR password and finish requests must
+carry the same attempt ID; an old tab cannot change a newer attempt. The account phone and user ID
+come from Telegram after approval, rather than from a form. `qr_poll` authorization uses the same
+write-bridge `finish` as a code or password. A failed write can be retried by polling again.
+
+**Codes that never arrive.** Telegram can report `delivery: "app"` without a code arriving.
+This does not establish why delivery failed. `nextDelivery: "none"` means Telegram offered no
+alternate delivery route; in that case use QR sign-in. When another route is provided, the console
+can call `resend` after Telegram's timeout. Logs record Telegram's reported route, not proof of
+receipt. QR logs contain only the operation, status and outcome, never tokens, sessions or phones.
 
 - Signing in an account that is already connected as another line is refused, and the new session
   is signed out again. Two lines on one account would post twice and split its limits.
@@ -177,7 +187,7 @@ How each outcome is handled:
 ## The driver
 
 `workspace/lib/telegram_groups.mjs` reads one JSON request on stdin and writes one JSON answer on
-stdout. Its ops are `send_code`, `resend_code`, `sign_in`, `password`, `status`, `groups`, `post` and `log_out`.
+stdout. Its ops are `send_code`, `resend_code`, `qr_start`, `qr_poll`, `sign_in`, `password`, `status`, `groups`, `post` and `log_out`.
 It is handed the session and hands back any refreshed session. `telegram_lines.py` owns the files.
 
 It loads `@mtcute/node` from `GENAIE_TELEGRAM_CLIENT`. The image pins 0.32.9 under
@@ -193,7 +203,5 @@ The tests:
 
 ## Not done yet
 
-- **QR sign-in** (scan from Telegram → Devices). It needs a process that stays up while the code
-  rotates every 30 s.
 - **A real sign-in and post.** Only the fakes above have been run.
 - **Forum topics.** A post to a forum supergroup goes to its General topic.

@@ -37,7 +37,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const DEFAULT_CLIENT = "/usr/local/lib/genaie/telegram/node_modules/@mtcute/node/index.js";
-const OPS = ["send_code", "resend_code", "sign_in", "password", "status", "groups", "post", "log_out"];
+const OPS = ["send_code", "resend_code", "qr_start", "qr_poll", "sign_in", "password", "status", "groups", "post", "log_out"];
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 // Telegram's limit for a caption on a picture (4096 for a text message).
 export const CAPTION_LIMIT = 1024;
@@ -68,7 +68,9 @@ export function parseRequest(request) {
     if (typeof request.session !== "string" || !request.session || request.session.length > 8192) throw usage("session is required.");
     parsed.session = request.session;
   };
-  if (op === "send_code") {
+  if (op === "qr_start") {
+    // QR sign-in has no phone number until Telegram identifies the account.
+  } else if (op === "send_code") {
     if (typeof request.phone !== "string" || !PHONE.test(request.phone)) throw usage("phone must be in international format, +<country code><number>.");
     parsed.phone = request.phone;
   } else if (op === "sign_in" || op === "resend_code") {
@@ -295,6 +297,35 @@ async function codeSent(client, sent) {
            session: await client.exportSession() };
 }
 
+/** One bounded QR exchange. The session, not the login token, identifies the attempt. */
+async function qrStep(client, env) {
+  try {
+    const { apiId, apiHash } = apiCredentials(env);
+    let answer = await client.call({ _: "auth.exportLoginToken", apiId, apiHash, exceptIds: [] });
+    if (answer._ === "auth.loginTokenMigrateTo") {
+      await client.changePrimaryDc(answer.dcId);
+      answer = await client.call({ _: "auth.importLoginToken", token: answer.token });
+    }
+    if (answer._ === "auth.loginToken") {
+      return { status: "qr_ready", url: `tg://login?token=${Buffer.from(answer.token).toString("base64url")}`,
+        expiresAt: answer.expires * 1000, session: await client.exportSession() };
+    }
+    if (answer._ !== "auth.loginTokenSuccess") throw new DriverError("usage", "Telegram returned an invalid QR sign-in response.");
+    await client.notifyLoggedIn(answer.authorization);
+    const user = await client.getMe();
+    return { status: "signed_in", ...describeUser(user), phone: user.phoneNumber ? `+${user.phoneNumber.replace(/^\+/, "")}` : null,
+      session: await client.exportSession() };
+  } catch (error) {
+    if (error?.text === "SESSION_PASSWORD_NEEDED") {
+      let hint = null;
+      try { hint = await client.getPasswordHint(); } catch { /* optional */ }
+      return { status: "password_needed", hint, session: await client.exportSession() };
+    }
+    if (error?.text === "AUTH_TOKEN_EXPIRED") throw new DriverError("login", "The QR code expired. Show a new QR code and try again.");
+    throw error;
+  }
+}
+
 function describeUser(user) {
   return {
     userId: String(user.id),
@@ -385,11 +416,16 @@ export async function run(request, { lib, env = process.env, sleep } = {}) {
   lib = lib || (await loadClientLibrary(env));
   let client;
   try {
+    if (parsed.op === "qr_start") {
+      client = await openClient(lib, env);
+      return await qrStep(client, env);
+    }
     if (parsed.op === "send_code") {
       client = await openClient(lib, env);
       return await codeSent(client, await client.sendCode({ phone: parsed.phone }));
     }
     client = await openClient(lib, env, parsed.session);
+    if (parsed.op === "qr_poll") return await qrStep(client, env);
     if (parsed.op === "resend_code") {
       return await codeSent(client, await client.resendCode({ phone: parsed.phone, phoneCodeHash: parsed.phoneCodeHash }));
     }
@@ -407,7 +443,8 @@ export async function run(request, { lib, env = process.env, sleep } = {}) {
         }
         throw error;
       }
-      return { status: "signed_in", ...describeUser(user), session: await client.exportSession() };
+      return { status: "signed_in", ...describeUser(user),
+        ...(user.phoneNumber ? { phone: `+${user.phoneNumber.replace(/^\+/, "")}` } : {}), session: await client.exportSession() };
     }
     if (parsed.op === "status") {
       return { status: "signed_in", ...describeUser(await client.getMe()) };

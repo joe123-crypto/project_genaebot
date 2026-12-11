@@ -201,6 +201,21 @@ def log_code_route(request, status, body):
         log("telegram/%s %s: %s %r" % (request.get("op"), line, status, str(answer.get("error") or "")[:200]))
 
 
+def log_qr_outcome(request, status, body):
+    """No QR URLs, tokens, phone numbers, sessions or raw refusal text."""
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        answer = {}
+    if not isinstance(answer, dict):
+        answer = {}
+    step = answer.get("step")
+    outcome = step if step in ("qr_ready", "password_needed", "authorized", "signed_in") else "cancelled" if answer.get("cancelled") is True else "refused"
+    expires = answer.get("expiresAt")
+    expiry = ", expiresAt %s" % expires if outcome == "qr_ready" and type(expires) is int and 0 < expires < 9007199254740992 else ""
+    log("telegram/%s: status %s, outcome %s%s" % (request["op"], status, outcome, expiry))
+
+
 def default_bridge():
     return _volume_bin("console-read")
 
@@ -565,7 +580,9 @@ class Handler(BaseHTTPRequestHandler):
         status, body = self.server.console[name].run(request)
         if op in ("login", "resend"):
             log_code_route(request, status, body)
-        if op in ("code", "password") and status == 200:
+        if op in ("qr_start", "qr_poll", "qr_cancel"):
+            log_qr_outcome(request, status, body)
+        if op in ("code", "password", "qr_poll") and status == 200:
             try:
                 authorized = json.loads(body).get("step") == "authorized"
             except (ValueError, AttributeError):
@@ -574,6 +591,8 @@ class Handler(BaseHTTPRequestHandler):
                 finish = {"op": "finish", "line": request.get("line")}
                 if isinstance(request.get("actor"), str):
                     finish["actor"] = request["actor"]
+                if "attemptId" in request:
+                    finish["attemptId"] = request["attemptId"]
                 status, body = self.server.console["telegramWrites"].run(finish)
                 writes = True
         if writes or op in ("refresh", "remove", "check"):

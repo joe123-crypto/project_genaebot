@@ -1325,7 +1325,7 @@ so no native build happens.
 The route is `POST /internal/console/telegram` (console token, at most 16 KB).
 Only `finish`, which completes a sign-in, writes Firestore: it needs the write
 key, is serialized with config writes and never talks to Telegram. The API runs
-it itself after a `code` or `password` that answers `authorized`. Requests that
+it itself after a `code`, `password` or `qr_poll` that answers `authorized`. Requests that
 talk to Telegram run one at a time on their own bridge with a four-minute limit,
 and `lines` / `groups` reads on a third, so a slow refresh never holds up the
 console's pages. `resend` (a code that never arrived, sent again by SMS or a
@@ -1335,8 +1335,8 @@ Each `login` and `resend` leaves one line in the service log, the only record
 of where Telegram said it sent a code:
 `[console-api] telegram/login tg-shop: code sent via 'app', next 'sms', resend after 60 s`
 (or the status and refusal). It never includes the phone number or the code.
-`via 'app'` with no code in the account's Telegram chat means Telegram held the
-code back: use the console's "Send it by SMS instead".
+`via 'app'` records Telegram's report, not confirmation of receipt. Use the default
+QR sign-in when a code does not arrive; resends need an offered next route.
 
 Sessions, inventories and per-line ledgers are under
 `/home/joseph/.openclaw/runtime/telegram/<line>/` (mode 700). Keep that

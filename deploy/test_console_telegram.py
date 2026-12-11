@@ -73,7 +73,7 @@ class ConsoleTelegramTests(unittest.TestCase):
 
     def call(self, request, env=None, driver=None):
         out = io.StringIO()
-        if isinstance(request, dict) and request.get("op") in {"login", "resend", "code", "password", "finish"}:
+        if isinstance(request, dict) and request.get("op") in {"login", "resend", "qr_start", "qr_poll", "qr_cancel", "code", "password", "finish"}:
             request = {"actor": "joe", **request}
         raw = request if isinstance(request, bytes) else json.dumps(request).encode()
         code = CT.main(io.BytesIO(raw), out, env or self.env, driver)
@@ -292,6 +292,70 @@ class ConsoleTelegramTests(unittest.TestCase):
         self.assertEqual((removed["removed"], removed["signedOutOnTelegram"]), (True, True))
         self.assertFalse(telegram_lines.has_session("tg-shop", self.env))
 
+    def qr_driver(self, **extra):
+        return Driver(qr_start={"ok": True, "result": {"status": "qr_ready", "session": PENDING,
+                      "url": "tg://login?token=dGVzdA", "expiresAt": 2000000000000}}, **extra)
+
+    def test_qr_renews_without_extending_attempt_and_finishes_from_verified_identity(self):
+        driver = self.qr_driver(qr_poll={"ok": True, "result": {"status": "qr_ready", "session": PENDING + "2",
+                                "url": "tg://login?token=bmV3", "expiresAt": 2000000001000}})
+        with self.writer():
+            start = self.call({"op": "qr_start", "name": "shop"}, driver=driver)
+            attempt = start["attemptId"]
+            req = {"line": "tg-shop", "attemptId": attempt}
+            pending = telegram_lines.read_pending("tg-shop", self.env)
+            again = self.call({"op": "qr_poll", **req}, driver=driver)
+            saved = telegram_lines.read_pending("tg-shop", self.env)
+            self.assertEqual(saved["startedAt"], pending["startedAt"])
+            self.assertEqual(saved["session"], PENDING + "2")
+            self.assertEqual(again["attemptId"], attempt)
+            self.assertNotIn("session", again)
+            driver.answers["qr_poll"] = {"ok": True, "result": {"status": "signed_in", "userId": "777",
+                                        "phone": "+263772222222", "session": SIGNED}}
+            self.assertEqual(self.call({"op": "qr_poll", **req}, driver=driver)["step"], "authorized")
+            self.assertEqual(self.call({"op": "qr_poll", **req}, driver=driver)["step"], "authorized")
+            self.assertEqual(self.call({"op": "finish", **req})["step"], "signed_in")
+            self.assertEqual(self.writes[0][2]["phone"], "+263772222222")
+            self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SIGNED)
+
+    def test_qr_wrong_actor_stale_attempt_cancellation_and_password(self):
+        driver = self.qr_driver(qr_poll={"ok": True, "result": {"status": "password_needed", "hint": "pet", "session": PENDING}},
+                                password={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED,
+                                                                "phone": "+263771111111"}})
+        with self.writer():
+            start = self.call({"op": "qr_start", "name": "shop"}, driver=driver)
+            req = {"line": "tg-shop", "attemptId": start["attemptId"]}
+            self.assertEqual(self.call({"op": "qr_poll", **req, "actor": "other"}, driver=driver)["status"], 409)
+            self.assertEqual(self.call({"op": "qr_poll", **req, "attemptId": "0" * 32}, driver=driver)["status"], 409)
+            self.assertEqual(self.call({"op": "qr_poll", **req}, driver=driver)["step"], "password_needed")
+            self.assertEqual(self.call({"op": "password", "line": "tg-shop", "password": "secret"}, driver=driver)["status"], 409)
+            self.assertEqual(self.call({"op": "password", **req, "password": "secret"}, driver=driver)["step"], "authorized")
+            self.assertEqual(self.call({"op": "finish", **req, "attemptId": "0" * 32})["status"], 409)
+            self.assertEqual(self.call({"op": "finish", **req})["step"], "signed_in")
+        with self.writer():
+            start = self.call({"op": "qr_start", "name": "shop2"}, driver=driver)
+            req = {"line": "tg-shop2", "attemptId": start["attemptId"]}
+            newer = self.call({"op": "qr_start", "name": "shop2"}, driver=driver)
+            self.assertEqual(self.call({"op": "qr_cancel", **req}, driver=driver)["status"], 409)
+            self.assertTrue(self.call({"op": "qr_cancel", **req, "attemptId": newer["attemptId"]}, driver=driver)["cancelled"])
+            self.assertEqual(self.call({"op": "qr_poll", **req}, driver=driver)["status"], 409)
+
+    def test_qr_expiry_duplicate_and_reconnect_guards(self):
+        driver = self.qr_driver(qr_poll={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED}},
+                                log_out={"ok": True, "result": {"status": "logged_out"}})
+        with self.writer(config(users={"tg-shop": "777"})):
+            self.assertEqual(self.call({"op": "qr_start", "name": "shop"}, driver=driver)["status"], 409)
+            self.assertEqual(self.call({"op": "qr_start", "name": "missing", "reconnect": True}, driver=driver)["status"], 404)
+            start = self.call({"op": "qr_start", "name": "shop", "reconnect": True}, driver=driver)
+            req = {"line": "tg-shop", "attemptId": start["attemptId"]}
+            pending = telegram_lines.read_pending("tg-shop", self.env)
+            telegram_lines.save_pending("tg-shop", self.env, now=pending["startedAt"] - 901, **CT.kept(pending))
+            self.assertEqual(self.call({"op": "qr_poll", **req}, driver=driver)["status"], 409)
+            start = self.call({"op": "qr_start", "name": "other"}, driver=driver)
+            result = self.call({"op": "qr_poll", "line": "tg-other", "attemptId": start["attemptId"]}, driver=driver)
+            self.assertEqual(result["status"], 409)
+            self.assertIsNone(telegram_lines.read_pending("tg-other", self.env))
+
     def test_a_busy_line_is_refused(self):
         import fcntl
         telegram_lines.save_session("tg-shop", SIGNED, 777, self.env)
@@ -316,7 +380,7 @@ class TelegramRouteTests(unittest.TestCase):
 
             def run(stub, request):
                 self.seen.append((stub.name, request))
-                if request.get("op") in ("code", "password") and request.get("line") == "tg-shop":
+                if request.get("op") in ("code", "password", "qr_poll") and request.get("line") == "tg-shop":
                     return 200, b'{"ok": true, "status": 200, "step": "authorized", "line": "tg-shop"}'
                 return 200, b'{"ok": true, "status": 200}'
         server.console["telegram"] = Stub("telegram")
@@ -367,6 +431,19 @@ class TelegramRouteTests(unittest.TestCase):
                          ["telegram", "telegram", "telegramWrites", "telegram", "telegram", "telegramReads", "telegramReads"])
         # An authorized code is finished under the write lock, with the actor and no code.
         self.assertEqual(self.seen[2][1], {"op": "finish", "line": "tg-shop", "actor": "joe"})
+
+    def test_qr_approval_finishes_under_the_write_bridge_with_the_attempt_id(self):
+        self.assertEqual(self.post({"op": "qr_poll", "line": "tg-shop", "actor": "joe", "attemptId": "a" * 32}), 200)
+        self.assertEqual(self.seen, [("telegram", {"op": "qr_poll", "line": "tg-shop", "actor": "joe", "attemptId": "a" * 32}),
+                                     ("telegramWrites", {"op": "finish", "line": "tg-shop", "actor": "joe", "attemptId": "a" * 32})])
+
+    def test_qr_logs_do_not_echo_token_session_phone_or_raw_error(self):
+        logged = []
+        with patch.object(API, "log", side_effect=logged.append):
+            API.log_qr_outcome({"op": "qr_start"}, 200, json.dumps({"step": "qr_ready", "url": "tg://login?token=secret",
+                              "session": "private-session", "phone": "+263771111111", "expiresAt": 2000000000000}).encode())
+            API.log_qr_outcome({"op": "qr_poll"}, 400, b'{"error":"secret-private-session"}')
+        self.assertEqual(logged, ["telegram/qr_start: status 200, outcome qr_ready, expiresAt 2000000000000", "telegram/qr_poll: status 400, outcome refused"])
 
     def test_code_requests_log_the_route_but_never_the_phone(self):
         logged = []
