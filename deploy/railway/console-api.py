@@ -211,6 +211,8 @@ def log_qr_outcome(request, status, body):
         answer = {}
     step = answer.get("step")
     outcome = step if step in ("qr_ready", "password_needed", "authorized", "signed_in") else "cancelled" if answer.get("cancelled") is True else "refused"
+    if outcome == "qr_ready" and answer.get("recovering") is True:
+        outcome = "qr_recovering"
     expires = answer.get("expiresAt")
     expiry = ", expiresAt %s" % expires if outcome == "qr_ready" and type(expires) is int and 0 < expires < 9007199254740992 else ""
     log("telegram/%s: status %s, outcome %s%s" % (request["op"], status, outcome, expiry))

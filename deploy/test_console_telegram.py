@@ -318,6 +318,27 @@ class ConsoleTelegramTests(unittest.TestCase):
             self.assertEqual(self.writes[0][2]["phone"], "+263772222222")
             self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SIGNED)
 
+    def test_qr_token_expiry_keeps_the_attempt_session_and_original_deadline(self):
+        driver = self.qr_driver(qr_poll={"ok": True, "result": {"status": "qr_wait", "session": PENDING + "migrated"}})
+        with self.writer():
+            start = self.call({"op": "qr_start", "name": "shop"}, driver=driver)
+            req = {"line": "tg-shop", "attemptId": start["attemptId"]}
+            before = telegram_lines.read_pending("tg-shop", self.env)
+            waiting = self.call({"op": "qr_poll", **req}, driver=driver)
+            after = telegram_lines.read_pending("tg-shop", self.env)
+            self.assertEqual(waiting["status"], 200)
+            self.assertTrue(waiting["recovering"])
+            self.assertEqual(waiting["url"], start["url"])
+            self.assertLess(waiting["expiresAt"], before["qrExpiresAt"])
+            self.assertEqual(after["session"], PENDING + "migrated")
+            self.assertEqual(after["startedAt"], before["startedAt"])
+            driver.answers["qr_poll"] = {"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED,
+                                                                "phone": "+263771111111"}}
+            self.assertEqual(self.call({"op": "qr_poll", **req}, driver=driver)["step"], "authorized")
+            self.assertEqual(driver.requests[-1]["session"], PENDING + "migrated")
+            self.assertEqual(self.call({"op": "finish", **req})["step"], "signed_in")
+            self.assertEqual(telegram_lines.read_session("tg-shop", self.env), SIGNED)
+
     def test_qr_wrong_actor_stale_attempt_cancellation_and_password(self):
         driver = self.qr_driver(qr_poll={"ok": True, "result": {"status": "password_needed", "hint": "pet", "session": PENDING}},
                                 password={"ok": True, "result": {"status": "signed_in", "userId": "777", "session": SIGNED,

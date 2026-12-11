@@ -297,32 +297,57 @@ async function codeSent(client, sent) {
            session: await client.exportSession() };
 }
 
-/** One bounded QR exchange. The session, not the login token, identifies the attempt. */
-async function qrStep(client, env) {
-  try {
-    const { apiId, apiHash } = apiCredentials(env);
-    let answer = await client.call({ _: "auth.exportLoginToken", apiId, apiHash, exceptIds: [] });
-    if (answer._ === "auth.loginTokenMigrateTo") {
-      await client.changePrimaryDc(answer.dcId);
-      answer = await client.call({ _: "auth.importLoginToken", token: answer.token });
-    }
-    if (answer._ === "auth.loginToken") {
-      return { status: "qr_ready", url: `tg://login?token=${Buffer.from(answer.token).toString("base64url")}`,
-        expiresAt: answer.expires * 1000, session: await client.exportSession() };
-    }
-    if (answer._ !== "auth.loginTokenSuccess") throw new DriverError("usage", "Telegram returned an invalid QR sign-in response.");
-    await client.notifyLoggedIn(answer.authorization);
-    const user = await client.getMe();
-    return { status: "signed_in", ...describeUser(user), phone: user.phoneNumber ? `+${user.phoneNumber.replace(/^\+/, "")}` : null,
-      session: await client.exportSession() };
-  } catch (error) {
-    if (error?.text === "SESSION_PASSWORD_NEEDED") {
-      let hint = null;
-      try { hint = await client.getPasswordHint(); } catch { /* optional */ }
-      return { status: "password_needed", hint, session: await client.exportSession() };
-    }
-    if (error?.text === "AUTH_TOKEN_EXPIRED") throw new DriverError("login", "The QR code expired. Show a new QR code and try again.");
+/** A poll can resume after Telegram authorized the key but before we saved the result. */
+async function qrIdentity(client) {
+  try { return await client.getMe(); }
+  catch (error) {
+    if (error?.text === "AUTH_KEY_UNREGISTERED") return null;
     throw error;
+  }
+}
+
+async function qrSignedIn(client, user) {
+  // Match mtcute's own QR flow: initialize from the verified raw user, not
+  // auth.authorization (which resets network sessions with disableUpdates).
+  await client.notifyLoggedIn(user.raw);
+  return { status: "signed_in", ...describeUser(user), phone: user.phoneNumber ? `+${user.phoneNumber.replace(/^\+/, "")}` : null,
+    session: await client.exportSession() };
+}
+
+/** Bounded QR exchanges. A short-lived token expiring never discards the auth key. */
+async function qrStep(client, env, poll = false) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (poll || attempt > 0) {
+        const user = await qrIdentity(client);
+        if (user) return await qrSignedIn(client, user);
+      }
+      const { apiId, apiHash } = apiCredentials(env);
+      let answer = await client.call({ _: "auth.exportLoginToken", apiId, apiHash, exceptIds: [] });
+      if (answer._ === "auth.loginTokenMigrateTo") {
+        await client.changePrimaryDc(answer.dcId);
+        answer = await client.call({ _: "auth.importLoginToken", token: answer.token });
+      }
+      if (answer._ === "auth.loginToken") {
+        return { status: "qr_ready", url: `tg://login?token=${Buffer.from(answer.token).toString("base64url")}`,
+          expiresAt: answer.expires * 1000, session: await client.exportSession() };
+      }
+      if (answer._ !== "auth.loginTokenSuccess") throw new DriverError("usage", "Telegram returned an invalid QR sign-in response.");
+      return await qrSignedIn(client, await client.getMe());
+    } catch (error) {
+      if (error?.text === "SESSION_PASSWORD_NEEDED") {
+        let hint = null;
+        try { hint = await client.getPasswordHint(); } catch { /* optional */ }
+        return { status: "password_needed", hint, session: await client.exportSession() };
+      }
+      if (error?.text === "AUTH_TOKEN_EXPIRED") {
+        // The import may already have authorized this key. Re-probe before
+        // renewing, and always export the current DC/key for the next poll.
+        if (attempt === 0) continue;
+        return { status: "qr_wait", session: await client.exportSession() };
+      }
+      throw error;
+    }
   }
 }
 
@@ -425,7 +450,7 @@ export async function run(request, { lib, env = process.env, sleep } = {}) {
       return await codeSent(client, await client.sendCode({ phone: parsed.phone }));
     }
     client = await openClient(lib, env, parsed.session);
-    if (parsed.op === "qr_poll") return await qrStep(client, env);
+    if (parsed.op === "qr_poll") return await qrStep(client, env, true);
     if (parsed.op === "resend_code") {
       return await codeSent(client, await client.resendCode({ phone: parsed.phone, phoneCodeHash: parsed.phoneCodeHash }));
     }

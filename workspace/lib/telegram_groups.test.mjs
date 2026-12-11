@@ -238,34 +238,81 @@ test("slow mode: a long caption goes as text only, and a short wait is sat out o
 });
 
 
+const unsignedQr = () => rpc("AUTH_KEY_UNREGISTERED", { code: 401 });
+const qrUser = { id: 777, firstName: "Shop", phoneNumber: "263771111111", raw: { _: "user", id: 777, self: true, phone: "263771111111" } };
+
 test("QR tokens renew from the same session and complete with server-provided identity", async () => {
-  const pending = fakeLib({ call: { _: "auth.loginToken", token: Buffer.from("qr-token"), expires: 2000000000 } });
+  const pending = fakeLib({ getMe: unsignedQr(), call: { _: "auth.loginToken", token: Buffer.from("qr-token"), expires: 2000000000 } });
   const started = await run({ op: "qr_start" }, { lib: pending, env: ENV });
   assert.equal(started.url, "tg://login?token=cXItdG9rZW4");
   assert.equal(started.expiresAt, 2000000000000);
   const polled = await run({ op: "qr_poll", session: started.session }, { lib: pending, env: ENV });
   assert.equal(polled.status, "qr_ready");
   assert.ok(pending.calls.some(([name, session]) => name === "importSession" && session === started.session));
-  const lib = fakeLib({ call: { _: "auth.loginTokenSuccess", authorization: { _: "auth.authorization", user: {} } },
-    getMe: { id: 777, firstName: "Shop", phoneNumber: "263771111111" } });
-  const signed = await run({ op: "qr_poll", session: "p" }, { lib, env: ENV });
+  const lib = fakeLib({ call: { _: "auth.loginTokenSuccess", authorization: { _: "auth.authorization", user: qrUser.raw } }, getMe: qrUser });
+  const signed = await run({ op: "qr_start" }, { lib, env: ENV });
   assert.equal(signed.userId, "777");
   assert.equal(signed.phone, "+263771111111");
-  assert.ok(lib.calls.findIndex(([name]) => name === "notifyLoggedIn") < lib.calls.findIndex(([name]) => name === "getMe"));
+  assert.deepEqual(lib.calls.find(([name]) => name === "notifyLoggedIn"), ["notifyLoggedIn", qrUser.raw]);
 });
 
 test("QR migration imports the token on its target DC and preserves a password challenge", async () => {
   let calls = 0;
   const lib = fakeLib({ call: () => ++calls === 1
     ? { _: "auth.loginTokenMigrateTo", dcId: 4, token: Buffer.from("migrate") }
-    : { _: "auth.loginTokenSuccess", authorization: { _: "auth.authorization", user: {} } },
-    getMe: { id: 777, phoneNumber: "263771111111" } });
+    : { _: "auth.loginTokenSuccess", authorization: { _: "auth.authorization", user: qrUser.raw } },
+    getMe: () => { if (!calls) throw unsignedQr(); return qrUser; } });
   assert.equal((await run({ op: "qr_poll", session: "p" }, { lib, env: ENV })).status, "signed_in");
   assert.deepEqual(lib.calls.find(([name]) => name === "changePrimaryDc"), ["changePrimaryDc", 4]);
   assert.deepEqual(lib.calls.filter(([name]) => name === "call")[1][1], { _: "auth.importLoginToken", token: Buffer.from("migrate") });
-  const challenge = fakeLib({ call: rpc("SESSION_PASSWORD_NEEDED"), getPasswordHint: "pet" });
+  const challenge = fakeLib({ getMe: unsignedQr(), call: rpc("SESSION_PASSWORD_NEEDED"), getPasswordHint: "pet" });
   const asked = await run({ op: "qr_poll", session: "p" }, { lib: challenge, env: ENV });
   assert.deepEqual(asked, { status: "password_needed", hint: "pet", session: "exported-session" });
-  const expired = fakeLib({ call: rpc("AUTH_TOKEN_EXPIRED") });
-  await assert.rejects(run({ op: "qr_poll", session: "p" }, { lib: expired, env: ENV }), /QR code expired/);
+});
+
+test("an already-approved session finishes without exporting a fresh QR token", async () => {
+  const lib = fakeLib({ getMe: qrUser });
+  const done = await run({ op: "qr_poll", session: "approved-key" }, { lib, env: ENV });
+  assert.equal(done.status, "signed_in");
+  assert.ok(!lib.calls.some(([name]) => name === "call"));
+  assert.deepEqual(lib.calls.find(([name]) => name === "notifyLoggedIn"), ["notifyLoggedIn", qrUser.raw]);
+});
+
+test("an import that expires after approval recovers the authorized key", async () => {
+  let approved = false;
+  const lib = fakeLib({ getMe: () => { if (!approved) throw unsignedQr(); return qrUser; },
+    call: (request) => {
+      if (request._ === "auth.exportLoginToken") return { _: "auth.loginTokenMigrateTo", dcId: 4, token: Buffer.from("migrate") };
+      approved = true;
+      throw rpc("AUTH_TOKEN_EXPIRED");
+    } });
+  const done = await run({ op: "qr_poll", session: "pending-key" }, { lib, env: ENV });
+  assert.equal(done.status, "signed_in");
+  assert.equal(lib.calls.filter(([name]) => name === "call").length, 2);
+  assert.equal(lib.calls.filter(([name]) => name === "changePrimaryDc").length, 1);
+});
+
+test("an expired migration renews on the current DC and repeated expiry preserves the key", async () => {
+  let calls = 0;
+  const lib = fakeLib({ getMe: unsignedQr(), exported: "migrated-session", call: () => {
+    calls++;
+    if (calls === 1) return { _: "auth.loginTokenMigrateTo", dcId: 4, token: Buffer.from("migrate") };
+    if (calls === 2) throw rpc("AUTH_TOKEN_EXPIRED");
+    return { _: "auth.loginToken", token: Buffer.from("new"), expires: 2000000000 };
+  } });
+  const renewed = await run({ op: "qr_poll", session: "pending-key" }, { lib, env: ENV });
+  assert.equal(renewed.status, "qr_ready");
+  assert.equal(renewed.session, "migrated-session");
+  assert.equal(calls, 3);
+  const expiring = fakeLib({ getMe: unsignedQr(), call: rpc("AUTH_TOKEN_EXPIRED"), exported: "keep-this-key" });
+  assert.deepEqual(await run({ op: "qr_poll", session: "pending-key" }, { lib: expiring, env: ENV }),
+    { status: "qr_wait", session: "keep-this-key" });
+});
+
+test("a QR identity probe preserves password challenges and does not hide other failures", async () => {
+  const challenge = fakeLib({ getMe: rpc("SESSION_PASSWORD_NEEDED"), getPasswordHint: "pet" });
+  assert.equal((await run({ op: "qr_poll", session: "p" }, { lib: challenge, env: ENV })).status, "password_needed");
+  const failed = fakeLib({ getMe: new Error("network down") });
+  await assert.rejects(run({ op: "qr_poll", session: "p" }, { lib: failed, env: ENV }), /network down/);
+  assert.ok(!failed.calls.some(([name]) => name === "call"));
 });
