@@ -1325,7 +1325,7 @@ so no native build happens.
 The route is `POST /internal/console/telegram` (console token, at most 16 KB).
 Only `finish`, which completes a sign-in, writes Firestore: it needs the write
 key, is serialized with config writes and never talks to Telegram. The API runs
-it itself after a `code` or `password` that answers `authorized`. Requests that
+it itself after a `code`, `password` or `qr_poll` that answers `authorized`. Requests that
 talk to Telegram run one at a time on their own bridge with a four-minute limit,
 and `lines` / `groups` reads on a third, so a slow refresh never holds up the
 console's pages. `resend` (a code that never arrived, sent again by SMS or a

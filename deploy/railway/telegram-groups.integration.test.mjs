@@ -74,3 +74,17 @@ test('the driver answers in its contract without reaching Telegram', { skip }, a
   assert.equal(badSession.ok, false);
   assert.notEqual(badSession.kind, 'uncertain');
 });
+
+test('QR authorization initializes the pinned client and exposes Telegram account identity', { skip }, async () => {
+  const client = new lib.TelegramClient({ apiId: 12345, apiHash: ENV.TELEGRAM_API_HASH, storage: new lib.MemoryStorage(),
+    logLevel: 0, disableUpdates: true });
+  const raw = { _: 'user', id: 777, accessHash: lib.Long.fromString('0'), self: true, firstName: 'Shop', phone: '263771111111' };
+  try {
+    const loggedIn = await client.notifyLoggedIn({ _: 'auth.authorization', user: raw });
+    const user = new lib.User(loggedIn);
+    assert.equal(user.id, 777);
+    assert.equal(user.phoneNumber, '263771111111');
+  } finally {
+    await client.destroy();
+  }
+});

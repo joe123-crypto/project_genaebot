@@ -235,7 +235,7 @@ def qr_start(line, request, env, driver=None):
     result = answer["result"]
     if result.get("status") != "qr_ready":
         raise Refused("Telegram did not return a QR code. Try again.", status=503)
-    telegram_lines.save_pending(line, env, name=request["name"].strip(), session=result["session"],
+    telegram_lines.save_pending(line, env, name=str(request["name"]).strip(), session=result["session"],
                                 method="qr", attemptId=secrets.token_hex(16), needsPassword=False, actor=request["actor"])
     return qr_ready(line, telegram_lines.read_pending(line, env), result)
 

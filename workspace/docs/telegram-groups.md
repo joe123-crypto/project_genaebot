@@ -68,7 +68,7 @@ directory with mode 700 whose files are mode 600.
 | File | What it holds |
 |---|---|
 | `session.json` | the MTProto session string; it *is* the login |
-| `pending.json` | a sign-in in progress (phone, Telegram's code hash, the unauthorised session), dropped after 15 min |
+| `pending.json` | a sign-in in progress (method, actor, attempt ID for QR, phone/code hash for code sign-in, session), dropped after 15 min |
 | `status.json` | whether the session still works, when it was checked, the last error |
 | `groups.json` | the postable chats from the last refresh, with each chat's peer and access hash |
 | `ledger.json` | this line's posts today, for its daily limit and the gap between posts |
@@ -84,6 +84,9 @@ body of at most 16 KB. `workspace/bin/console-telegram` handles it.
 
 | `op` | Body | What it does |
 |---|---|---|
+| `qr_start` | `name`, `actor`, optional `reconnect` | starts QR sign-in; returns `qr_ready`, `url`, `expiresAt`, `attemptId` |
+| `qr_poll` | `line`, `actor`, `attemptId` | renews the QR, asks for the password, or authorizes sign-in |
+| `qr_cancel` | `line`, `actor`, `attemptId` | cancels only the matching pending QR attempt |
 | `login` | `name`, `phone`, `actor` | asks Telegram to send a code (usually to the account's Telegram app); answers `"step": "code_sent"` with `delivery` (where it went), `nextDelivery` (where `resend` would send it, `none` when nowhere) and `timeout` |
 | `resend` | `line`, `actor` | sends the pending code the next way Telegram offers (SMS, a call); answers like `login`, and the earlier code stops working |
 | `code` | `line`, `code`, `actor` | gives Telegram the code: `"step": "authorized"`, or `"step": "password_needed"` with the account's hint |
@@ -200,7 +203,5 @@ The tests:
 
 ## Not done yet
 
-- **QR sign-in** (scan from Telegram → Devices). It needs a process that stays up while the code
-  rotates every 30 s.
 - **A real sign-in and post.** Only the fakes above have been run.
 - **Forum topics.** A post to a forum supergroup goes to its General topic.
