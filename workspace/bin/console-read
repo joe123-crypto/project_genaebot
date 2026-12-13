@@ -419,9 +419,12 @@ def preview(slug, day):
     # goes" list, and a paused group missing from it could never be resumed.
     # Each row says whether it is paused; sendsToday is what actually happens.
     daily_jids, weekly_jids = promo_membership.groups_for_promo(
-        m, slug, include_paused=True)
+        m, slug, include_paused=True, channel=promo_membership.ALL)
     all_jids = list(daily_jids) + list(weekly_jids)
-    decisions = promo_caps.plan(m, list(promo_membership.groups(m)), day=day, record=False,
+    # Side channels do not use WhatsApp caps or its post ledger.
+    whatsapp_jids = [jid for jid in promo_membership.groups(m)
+                     if promo_membership.channel_of_group(jid) == promo_membership.WHATSAPP]
+    decisions = promo_caps.plan(m, whatsapp_jids, day=day, record=False,
                                 disabled=disabled_promos(day),
                                 occurrences=console_campaigns.occurrences_by_campaign(m, day))
     rotate = promo_membership.rotation_enabled(m)
@@ -435,10 +438,15 @@ def preview(slug, day):
         decision = decisions.get(jid) or {}
         allowed = decision.get("allowed")
         account = promo_membership.account_of(group)
+        channel = promo_membership.channel_of_group(jid)
         # The advertised number is the configured contact line when one is set,
         # otherwise whichever line actually posts to this group.
         bot_number = numbers.get(contact_account) if contact_account else None
         bot_number = tracking.get("number") or bot_number or numbers.get(account)
+        if channel != promo_membership.WHATSAPP:
+            # Both side-channel senders share this reply-number policy.
+            import facebook_delivery
+            bot_number = facebook_delivery.contact_number(m, tracking)
 
         # caption_for's ``allowed`` is the group's posting WEEKDAYS, so a weekly
         # group's variants still step by one per actual post. It is not the caps
@@ -455,6 +463,8 @@ def preview(slug, day):
                 jid, captions, day=caption_day, allowed=weekdays,
                 tracking=tracking, bot_number=bot_number,
             )
+            if channel == promo_membership.FACEBOOK:
+                rendered = facebook_delivery.strip_whatsapp_markup(rendered)
 
         paused = slug in promo_membership.paused_of(group)
         rows.append(
@@ -462,7 +472,7 @@ def preview(slug, day):
                 "jid": jid,
                 "name": group.get("name"),
                 "account": account,
-                "contactNumber": tracking.get("number") or bot_number,
+                "contactNumber": bot_number,
                 "ref": ref,
                 "variant": variant,
                 "caption": rendered,
