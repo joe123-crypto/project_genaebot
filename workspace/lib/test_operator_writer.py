@@ -189,6 +189,15 @@ class AppliedChanges(Harness):
         self.write("campaigns", "cv", {"enabled": False})
         self.assertIs(self.stored("campaigns", "cv")["enabled"], False)
 
+    def test_failure_alert_destination_is_validated_and_audited_without_schedule_changes(self):
+        before = self.stored("campaigns", "cv")
+        result = self.write("campaigns", "cv", {"failureAlertTo": "+263785632943"})
+        self.assertEqual(self.stored("campaigns", "cv"), dict(before, failureAlertTo="+263785632943"))
+        self.assertIsNotNone(result["audit"])
+        for invalid in (None, "", "0771234567", "@someone", 123):
+            with self.assertRaises(ow.WriteRefused):
+                self.write("campaigns", "cv", {"failureAlertTo": invalid})
+
     def test_a_group_can_be_added_beside_one_that_cannot_be_read(self):
         # The Firebase Console has no schema, so a document that will not decode
         # is a real state. It is quarantined for the run and must not stop an
