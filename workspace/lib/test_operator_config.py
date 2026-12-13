@@ -565,11 +565,17 @@ class FirestoreErrorsTest(unittest.TestCase):
         self.assertNotIn("CANARY", str(error))
         self.assertNotIn("secret", json.dumps(error.metadata))
 
-    def test_retry_after_is_preserved_but_sleep_is_bounded(self):
+    def test_long_retry_after_is_preserved_without_retrying_early(self):
         error, calls, delays = self.request_failure(b"{}", {"Retry-After": "40"})
         self.assertEqual(error.metadata["retryAfterSeconds"], 40)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(delays, [])
+
+    def test_short_retry_after_is_respected_once(self):
+        error, calls, delays = self.request_failure(b"{}", {"Retry-After": "3"})
+        self.assertEqual(error.metadata["retryAfterSeconds"], 3)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(delays, [5])
+        self.assertEqual(delays, [3])
 
     def test_malformed_or_large_bodies_and_invalid_delays_remain_curated(self):
         for body in (b"not JSON", b"[1]", b"x" * 20000):

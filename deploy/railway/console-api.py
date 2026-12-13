@@ -1318,8 +1318,8 @@ def main():
                             log("campaign schedule reconciliation pending: %s" % problem)
                         reported = problem
                         details = [item for item in problems if isinstance(item, dict)] + [result]
-                        daily = next((item for item in details if item.get("quota") == "daily"), None)
-                        delay = max(60, daily.get("retryAfterSeconds", 300)) if daily else 60
+                        delay = max([60] + [item.get("retryAfterSeconds", 300 if item.get("quota") == "daily" else 60)
+                                            for item in details])
                         retry_at = now + delay
                     else:
                         reported = None

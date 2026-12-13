@@ -314,7 +314,7 @@ class Index:
                         self.error = None
                         delay = 1
                     else:
-                        self.condition.wait(delay)
+                        self.condition.wait(max(delay, (metadata or {}).get("retryAfterSeconds", 0)))
                         delay = min(delay * 2, 300)
             finally:
                 self.counters["activeStreams"] = 0
