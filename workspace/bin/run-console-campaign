@@ -7,4 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from console_campaigns import run_campaign
 
 if __name__ == "__main__":
-    sys.exit(run_campaign(sys.argv[1], sys.argv[2:]))
+    import os
+    import delivery_receipts
+    sys.exit(delivery_receipts.execute(sys.argv[1], os.environ.get("GENAIE_SCHEDULE_ENTRY", "primary"),
+             lambda: run_campaign(sys.argv[1], sys.argv[2:]), argv=sys.argv[2:]))

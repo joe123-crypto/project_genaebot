@@ -43,6 +43,7 @@ import time
 
 import facebook_lines
 import promo_membership
+import facebook_target_holds
 
 DRIVER = Path(__file__).resolve().parent / "facebook_groups.mjs"
 DRIVER_TIMEOUT_SECONDS = 300
@@ -256,6 +257,8 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
     failures = []
 
     def log(entry):
+        import delivery_receipts
+        delivery_receipts.target("facebook", entry["group"], entry["outcome"], env=env)
         with state_lock:
             with (Path(state_dir) / LOG_FILE).open("a") as handle:
                 handle.write(json.dumps(dict(entry, at=facebook_lines.stamp(now()), campaign=slug)) + "\n")
@@ -276,6 +279,11 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
         for key in keys:
             if sent.get(key) == str(day):
                 continue
+            hold = facebook_target_holds.held(line, key, env)
+            if hold:
+                log({"line": line, "group": key, "outcome": "held", "error": hold["reason"]})
+                failures.append(key)
+                continue
             with LineLedger(line, env, now=now, sleep=sleep) as ledger:
                 if ledger.read(day)["posts"] >= daily_limit(env):
                     out.write("[facebook] %s: %s reached its %d posts today; stopping.\n" % (slug, line, daily_limit(env)))
@@ -285,6 +293,8 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                                  "screenshotDir": str(facebook_lines.line_dir(line, env) / "screenshots"),
                                  "groupId": facebook_lines.group_id(key), "text": caption(key), "images": images}, env)
                 outcome = answer["result"]["status"] if answer.get("ok") else answer.get("kind", "page")
+                if outcome == "page" and "No post box" in (answer.get("error") or ""):
+                    facebook_target_holds.update(line, key, reason="No post box was found. Verify the group address, membership and posting permissions before resuming.", env=env)
                 if outcome in SENT:
                     ledger.record(day)
                     mark_sent(key)

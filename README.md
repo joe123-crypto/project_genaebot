@@ -371,9 +371,8 @@ release back.
   each campaign's `timeoutSeconds` there and carries it to the primary job and
   every schedule entry job. It re-derives them when a group or campaign write
   wakes it, on its first pass after the gateway starts (which brings existing
-  campaigns into line after a deploy) and otherwise hourly, not on every
-  five-minute pass: it lists every group, and the project's Firestore read
-  quota has run out before (`TIMEOUT_SYNC_SECONDS` in
+  campaigns into line after a deploy) and otherwise hourly: it reuses each pass's authoritative snapshot instead of
+  fetching campaigns again. The project's Firestore read quota has run out before (`TIMEOUT_SYNC_SECONDS` in
   `deploy/railway/console-api.py`). A timeout the gate finds short is one that has not caught up yet;
   meanwhile the engine still reaches every group by tightening the gaps. This
   used to be an error that **failed the release**, and from 2026-11-20 it held
@@ -1366,11 +1365,16 @@ per-group audits together. A refusal, conflict or dry run writes nothing;
 unchanged groups have no audit/write. An uncertain commit is reported as unknown
 and must be read back before manually retrying.
 
-Schedule reconciliation queries only `kind=console` campaigns every five
-minutes, increasing the delay after failures up to one hour. Campaign edits wake
-it immediately. Already-current schedule statuses are not rewritten. Broad
-configuration reads remain for complete list/overview screens, creation rank
-allocation, and validation of shared changes that can affect other groups.
+Schedule reconciliation consumes a durable queue of campaign IDs from the shared
+Firestore stream. Campaign edits queue that campaign; targeting, line and settings
+changes queue affected campaigns and timeout work. Queue acknowledgements are
+revision-checked, so concurrent changes survive a pass and a restart. The scheduler
+pins the shared stream while it runs, retaining resume tokens across deployments.
+Every five minutes it compares indexed intent with local gateway jobs; only startup
+and hourly safety passes read the authoritative collections. Each pass reuses its
+documents, checks for drift before opening transactions, and leaves unchanged
+confirmations and completed deletion tombstones alone. Send-time authorization and
+live revision/deletion checks still apply before any job change.
 
 ## Operator Console API
 
@@ -2216,7 +2220,8 @@ can require a complete bootstrap. Restart and idle reconnects resume from durabl
 positions. Bootstrap and reset generations publish only at consistent boundaries.
 
 Visible console resources poll every 30 seconds and renew a 90-second activity
-lease. When the lease expires, the stream disconnects and the index stays on disk.
+lease. The scheduler keeps this same stream pinned while running; without a
+scheduler or visible-page lease it disconnects and retains the index on disk.
 Group DMC/member requests read only local WhatsApp telemetry for requested IDs.
 Mixed WhatsApp, Facebook and Telegram selections are accepted; Facebook and Telegram
 rows return unavailable metrics with null counts, never fabricated zero activity. Discovery
@@ -2393,3 +2398,41 @@ joining never creates group configuration or campaign assignments. Queued joins
 expire before execution, repeated request IDs reuse receipts, and uncertain
 provider outcomes are not retried automatically. Deploy this support before the
 console's Join group control; see the Railway deployment notes for validation.
+
+## Quota and delivery diagnostics
+
+Local subsystem counters live in private `runtime/firestore/usage.sqlite`; delivery
+receipts live in `runtime/delivery-receipts.sqlite`. No telemetry writes go to
+Firestore. Live status includes operation/collection counts, returned documents,
+empty queries, retries, stream resets and structured quota incidents. These are
+estimates excluding console registry and index-entry charges, not Google's billing
+ledger. Estimated 60%, 80% and 90% warnings link to the project's usage dashboard.
+Daily exhaustion opens a persistent circuit until the Pacific quota reset; transient
+and unknown 429s retain upstream status and retry guidance.
+
+Campaign receipts distinguish complete, partial, failed and skipped runs, with
+confirmed, uncertain and failed channel counts. Partial delivery returns failure to
+the existing scheduler alert/cooldown path. Telegram's legacy `sent` barriers stay
+intact; absent delivery evidence remains uncertain, including across restarts.
+Available Telegram message IDs are retained. Neither an uncertain send nor a failed
+campaign is replayed automatically.
+
+A destination with no Facebook composer is held locally while other destinations
+continue. `workspace/bin/verify-facebook-target --line LINE --group GROUP@facebook`
+uses the existing line session and lock to inspect the actual URL and visible
+posting capability. It never opens a composer or publishes; only a successful
+validation clears the hold. WhatsApp authentication failures remain operator QR
+relink actions. Passive hashed message-key diagnostics correlate decryption failure
+and later recovery without changing transport, credentials or encryption.
+
+Boot creates a separate `public-maintenance` context scoped to the public agent's
+`workshop-skills` directory. Reconciliation moves the existing weekly skill review
+to it without running it or changing its schedule. Public-facing permissions stay
+restricted.
+
+Roll out the bot before console batching/reporting using existing release checks.
+Keep billing disabled and retain volume diagnostics and delivery barriers on code
+rollback. Validate unchanged schedules and connected lines without smoke-test ads.
+The acceptance targets are under 5,000 background reads and under 25,000 project
+reads over a complete Pacific quota day under the observed normal workload; they
+are targets until Google usage and local counters have been compared for that day.

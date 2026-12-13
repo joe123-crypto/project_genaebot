@@ -14,6 +14,7 @@ import secrets
 import time
 
 import operator_config as config
+import firestore_usage
 
 TTL_SECONDS = 180
 FAILURE_TTL_SECONDS = 300
@@ -98,6 +99,7 @@ def _project(result, *, campaign=None, group_ids=None, include_groups=True, incl
     return dict(result, membership=membership, enabled=result["enabled"] if include_campaigns else {})
 
 
+@firestore_usage.scope("console_display")
 def load(env=None, *, fresh=False, now=None, log=None, campaign=None, group_ids=None,
          include_groups=True, include_campaigns=True, **inject):
     env = os.environ if env is None else env

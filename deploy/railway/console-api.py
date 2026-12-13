@@ -1077,11 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_any(404, b'{"error":"Unknown live view."}', with_body)
                 return
             try:
-                with config["liveLock"]:
-                    if config.get("live") is None:
-                        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(config["bridge"].path)), "lib"))
-                        from console_live_api import LiveViews
-                        config["live"] = LiveViews(config["bridge"].path)
+                live_views(config)
                 payload = config["live"].handle(view, split.query)
                 self.send_any(200, json.dumps(payload).encode(), with_body)
             except ValueError:
@@ -1171,6 +1167,15 @@ def authorized_read(header, config, route):
     return bool(gate) and route in GATE_ROUTES and authorized(header, gate)
 
 
+def live_views(config):
+    with config["liveLock"]:
+        if config.get("live") is None:
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(config["bridge"].path)), "lib"))
+            from console_live_api import LiveViews
+            config["live"] = LiveViews(config["bridge"].path)
+        return config["live"]
+
+
 def build_server(bind, port, token, bridge_path, write_path=None,
                  action_path=None, gate_token=None, **kwargs):
     if len(token or "") < MIN_TOKEN_LENGTH:
@@ -1256,44 +1261,77 @@ def main():
     wake_reconcile = threading.Event()
     server.console["reconcileWake"] = wake_reconcile
     def reconcile_campaigns():
-        delay = 300
+        synced_at = drift_at = None
+        retry_at = 0
         reported = None
-        woken, synced_at = False, None
         while not stop_reconcile.is_set():
             wake_reconcile.clear()
-            if (os.environ.get(WRITE_KEY_VAR) or "").strip():
+            delay = 300
+            try:
+                if not (os.environ.get(WRITE_KEY_VAR) or "").strip():
+                    wake_reconcile.wait(delay)
+                    continue
+                live = live_views(server.console)
+                index = live.index
+                index.on_publish = wake_reconcile.set
+                if not index.pinned:
+                    index.pin()
                 now = time.monotonic()
-                sync = timeout_sync_due(woken, synced_at, now)
-                status, body = server.console["campaigns"].run(
-                    {"reconcile": True, **({"syncTimeouts": True} if sync else {})})
-                if sync and status == 200:
-                    synced_at = now
-                deletions_pending = schedule_pending = 0
-                problems = []
-                try:
+                if now < retry_at:
+                    wake_reconcile.wait(min(300, retry_at - now))
+                    continue
+                import console_campaigns
+                import console_schedule_entries
+                if drift_at is None or now - drift_at >= 300:
+                    # Inventory and comparisons are local: an unchanged drift
+                    # pass never contacts Firestore or opens a transaction.
+                    call = console_campaigns.GatewaySnapshot()
+                    jobs = call(["list", "--all", "--json"]).get("jobs", [])
+                    dirty = [slug for slug, doc in index.scheduler_documents().items()
+                             if doc.get("kind") == "console" and not doc.get("deleted")
+                             and "scheduleEntries" in doc
+                             and not console_schedule_entries.jobs_match(slug, doc, jobs)]
+                    dirty += [slug for slug, operation in index.documents("campaign_deletions")
+                              if any(job.get("name") in operation.get("jobNames", []) for job in jobs)]
+                    if dirty:
+                        index.enqueue(dirty)
+                    drift_at = now
+                work = index.work()
+                full = synced_at is None or now - synced_at >= TIMEOUT_SYNC_SECONDS
+                if full or work:
+                    if full:
+                        synced_at = now
+                    status, body = server.console["campaigns"].run({
+                        "reconcile": True, "full": full, "slugs": [item["slug"] for item in work],
+                        "syncTimeouts": full or any(item["timeouts"] for item in work)})
                     result = json.loads(body)
-                    pending = result.get("pending", 0)
-                    schedule_pending = result.get("schedulePending", 0)
-                    deletions_pending = result.get("deletionsPending", 0)
+                    processed = set(result.get("processed", []))
+                    index.acknowledge([item for item in work if item["slug"] in processed])
+                    missing = set(result.get("failed", [])) - {item["slug"] for item in work}
+                    if missing:
+                        index.enqueue(missing)
                     problems = result.get("scheduleProblems") or []
-                    if result.get("deletionsChanged"):
-                        server.console["bridge"].invalidate()
-                except (ValueError, AttributeError):
-                    pending = 1
-                if status == 200 and (deletions_pending or schedule_pending):
-                    # Retrying every minute in silence is how a rejected job
-                    # stays missing for a day. Say why, once per change.
-                    if problems and problems != reported:
-                        log("campaign schedule reconciliation is pending: %s" % "; ".join(problems[:5]))
-                    reported = problems
-                    delay = 60
-                elif status != 200 or pending:
-                    log("campaign schedule reconciliation is pending")
-                    delay = min(delay * 2, 3600)
-                else:
-                    reported = None
-                    delay = 300
-            woken = wake_reconcile.wait(delay)
+                    if status != 200 or result.get("pending"):
+                        problem = json.dumps(problems or {key: result.get(key) for key in
+                            ("error", "code", "quota", "upstreamStatus")}, sort_keys=True)
+                        if problem != reported:
+                            log("campaign schedule reconciliation pending: %s" % problem)
+                        reported = problem
+                        details = [item for item in problems if isinstance(item, dict)] + [result]
+                        daily = next((item for item in details if item.get("quota") == "daily"), None)
+                        delay = max(60, daily.get("retryAfterSeconds", 300)) if daily else 60
+                        retry_at = now + delay
+                    else:
+                        reported = None
+                        retry_at = 0
+            except Exception as exc:
+                problem = type(exc).__name__
+                if problem != reported:
+                    log("campaign scheduler unavailable (%s); preserving queued work" % problem)
+                reported = problem
+                delay = 60
+                retry_at = time.monotonic() + delay
+            wake_reconcile.wait(min(delay, 300))
     threading.Thread(target=reconcile_campaigns, daemon=True).start()
     log("listening on %s:%d, bridge %s" % (bind, port, bridge_path))
     try:

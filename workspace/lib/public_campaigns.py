@@ -18,6 +18,7 @@ import console_schedule as schedule
 import console_schedule_entries as entries
 import operator_config as config
 import operator_writer as writer
+import firestore_usage
 
 MAX_MATCHES = 20
 LIVE = ("enabled", "paused")
@@ -91,6 +92,7 @@ def public_text(text):
     return "\n".join(line.rstrip() for line in text.strip().splitlines())
 
 
+@firestore_usage.scope("customer_lookup")
 def live_documents(env, campaign_id, *, opener, signer, now, sleep):
     creds = config.credentials(env)
     if not creds:

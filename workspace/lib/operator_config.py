@@ -337,30 +337,45 @@ def _failure_metadata(error, host):
 
 
 def _request(url, *, opener, sleep, data=None, headers=None, method=None,
-             missing_ok=False):
+             missing_ok=False, usage_env=None):
     """JSON from ``url``, one retry on a transient failure. Raises
     :class:`ConfigUnavailable` with the host and status only -- never a token,
     and never the request body, which for the token call is a signed assertion."""
     host = urllib.parse.urlsplit(url).netloc
+    import firestore_usage as usage
+    tracked = usage.describe(url, data, method) if usage_env is not None or os.environ.get("GCP_SERVICE_ACCOUNT_B64") else None
+    if tracked and tracked[0] in ("get", "list", "runQuery", "runAggregationQuery", "batchGet"):
+        incident = usage.blocked(usage_env)
+        if incident:
+            raise ConfigUnavailable("Firestore daily read quota is exhausted; waiting for its Pacific reset", **incident)
     for attempt in (0, 1):
         request = urllib.request.Request(url, data=data, headers=dict(headers or {}),
                                          method=method)
         try:
             with opener(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-                return json.loads(response.read().decode("utf-8") or "{}")
+                result = json.loads(response.read().decode("utf-8") or "{}")
+            if tracked:
+                usage.response(url, result, data=data, method=method, retry=attempt, env=usage_env)
+            return result
         except urllib.error.HTTPError as ex:
             metadata = _failure_metadata(ex, host)
             # An HTTPError holds the response; close it now rather than at GC.
             ex.close()
+            if tracked:
+                usage.record(*tracked, retry=attempt, error=int(not (missing_ok and ex.code == 404)),
+                             documents=int(ex.code == 404), metadata=metadata, env=usage_env)
             if missing_ok and ex.code == 404:
                 return None
             if (ex.code in RETRYABLE_STATUS and attempt == 0
-                    and metadata.get("quota") != "daily"):
+                    and metadata.get("quota") != "daily"
+                    and metadata.get("retryAfterSeconds", 0) <= 5):
                 sleep(min(5, metadata.get("retryAfterSeconds", RETRY_BACKOFF_SECONDS)))
                 continue
             raise ConfigUnavailable("%s answered HTTP %d%s"
                                     % (host, ex.code, HTTP_HINTS.get(ex.code, "")), **metadata)
         except (urllib.error.URLError, TimeoutError, OSError) as ex:
+            if tracked:
+                usage.record(*tracked, error=1, retry=attempt, env=usage_env)
             if attempt == 0:
                 sleep(RETRY_BACKOFF_SECONDS)
                 continue
@@ -399,7 +414,7 @@ def list_documents(project, collection, token, *, opener, sleep, env=None):
             query["pageToken"] = page
         reply = _request("%s?%s" % (documents_url(project, collection, env=env),
                                     urllib.parse.urlencode(query)),
-                         opener=opener, sleep=sleep, headers=_auth(token))
+                         opener=opener, sleep=sleep, headers=_auth(token), usage_env=env)
         for doc in reply.get("documents") or []:
             out.append((doc_id_of(doc["name"]), doc.get("fields") or {}))
         page = reply.get("nextPageToken")
@@ -411,7 +426,7 @@ def get_document(project, collection, doc_id, token, *, opener, sleep, raw=False
     """One document's decoded fields, or ``None`` if it does not exist. The send
     loop re-reads a group with this just before posting to it."""
     reply = _request(documents_url(project, collection, doc_id, env), opener=opener,
-                     sleep=sleep, headers=_auth(token), missing_ok=True)
+                     sleep=sleep, headers=_auth(token), missing_ok=True, usage_env=env)
     if reply is None:
         return None
     fields = reply.get("fields") or {}
@@ -429,7 +444,7 @@ def query_documents(project, collection, where, token, *, opener, sleep, env=Non
     body = {"structuredQuery": {"from": [{"collectionId": collection}], "where": where}}
     reply = _request(base + ":runQuery", data=json.dumps(body).encode(), method="POST",
                      headers=dict(_auth(token), **{"Content-Type": "application/json"}),
-                     opener=opener, sleep=sleep)
+                     opener=opener, sleep=sleep, usage_env=env)
     if not isinstance(reply, list):
         raise ConfigUnavailable("Firestore returned an invalid query response")
     return [(doc_id_of(row["document"]["name"]), row["document"].get("fields") or {})
@@ -453,7 +468,7 @@ def count_documents(project, collection, token, *, where=None, opener, sleep, en
     base = documents_url(project, collection, env=env).rsplit("/", 1)[0]
     reply = _request(base + ":runAggregationQuery", data=json.dumps(body).encode(), method="POST",
                      headers=dict(_auth(token), **{"Content-Type": "application/json"}),
-                     opener=opener, sleep=sleep)
+                     opener=opener, sleep=sleep, usage_env=env)
     try:
         return int(reply[0]["result"]["aggregateFields"]["total"]["integerValue"])
     except (KeyError, TypeError, ValueError, IndexError) as ex:

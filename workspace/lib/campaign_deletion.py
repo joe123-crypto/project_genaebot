@@ -81,7 +81,7 @@ def live_campaign(slug, env=None):
                                 now=time.time, sleep=time.sleep)
     row = config._request(config.documents_url(creds["project_id"], "campaigns", valid_slug(slug), env),
                           headers=config._auth(token), opener=urllib.request.urlopen,
-                          sleep=time.sleep, missing_ok=True)
+                          sleep=time.sleep, missing_ok=True, usage_env=env)
     return config.decode_fields(row.get("fields", {})) if row else {}
 
 

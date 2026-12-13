@@ -22,6 +22,10 @@ import telegram_lines
 import group_discovery
 import group_metrics
 import group_roster
+import firestore_usage
+import delivery_receipts
+import facebook_target_holds
+import bot_health
 
 PAGE_SIZE = 10
 
@@ -172,7 +176,14 @@ class LiveViews:
             if route == "metrics":
                 return self._with_roster(self.metrics(params))
             if route == "status":
-                return self._with_roster({"sync": self.index.status(), "counters": dict(self.index.counters)})
+                usage = firestore_usage.report(self.env)
+                creds = console_live_index.config.credentials(self.env) or {}
+                if creds.get("project_id"):
+                    usage["usageUrl"] = "https://console.firebase.google.com/project/%s/firestore/usage" % creds["project_id"]
+                return self._with_roster({"sync": self.index.status(), "counters": dict(self.index.counters),
+                                          "firestoreUsage": usage, "recentRuns": delivery_receipts.recent(self.env),
+                                          "deliveryReviews": delivery_receipts.reviews(self.env),
+                                          "targetHolds": facebook_target_holds.all_holds(self.env), **bot_health.read(self.env)})
             if route == "discoveries":
                 membership = self.index.observation_membership(include_ids=True)
                 result = {"discoveredGroups": [], "groupDiscovery": {"enabled": True, "accounts": []}}

@@ -1,4 +1,4 @@
-"""Durable, display-only Firestore index. Never imported by writers or sends.
+"""Durable display index and scheduler change hints, never send/write authority.
 
 The single API process owns the leased stream. Readers open independent SQLite
 snapshots. Documents and resume positions publish together, never mid-bootstrap.
@@ -8,16 +8,34 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
 
 import ad_assets
 import operator_config as config
+import firestore_usage
 
 SCHEMA = 3
 COLLECTIONS = ("settings", "lines", "campaigns", "groups", "campaign_deletions", "assets")
 LEASE_SECONDS = 90
+
+
+def scheduling_fields(fields):
+    doc = config.decode_fields(fields) if fields is not None else {}
+    entries = doc.get("scheduleEntries")
+    entries = entries if isinstance(entries, dict) else {}
+    return {key: doc.get(key) for key in ("kind", "enabled", "deleted", "jobName", "schedule",
+            "timeoutSeconds", "failureAlertTo", "deliveryMode")} | {
+        "scheduleEntries": {key: {name: value for name, value in entry.items() if name != "confirmed"}
+                            for key, entry in entries.items() if isinstance(entry, dict)}}
+
+
+def assigned_campaigns(fields):
+    doc = config.decode_fields(fields) if fields is not None else {}
+    promos, weekly = doc.get("promos"), doc.get("weekly")
+    return {slug for slug in (promos if isinstance(promos, list) else []) if isinstance(slug, str)} | set(weekly if isinstance(weekly, dict) else {})
 
 
 class NotReady(Exception):
@@ -44,6 +62,8 @@ class Index:
         self.lock = threading.RLock()
         self.condition = threading.Condition(self.lock)
         self.lease_until = 0
+        self.pinned = False
+        self.on_publish = None
         self.stopped = False
         self.thread = None
         self.cancel = None
@@ -67,10 +87,13 @@ class Index:
                 generation INTEGER, revision INTEGER, read_time TEXT, tokens TEXT);
               CREATE TABLE IF NOT EXISTS docs (generation INTEGER, collection TEXT, id TEXT, body TEXT,
                 PRIMARY KEY(generation, collection, id));
+              CREATE TABLE IF NOT EXISTS scheduler_work (
+                slug TEXT PRIMARY KEY, revision INTEGER NOT NULL, timeouts INTEGER NOT NULL);
             """)
             row = db.execute("SELECT identity FROM meta WHERE id=1").fetchone()
             if row is None or row[0] != self.identity:
                 db.execute("DELETE FROM docs")
+                db.execute("DELETE FROM scheduler_work")
                 db.execute("DELETE FROM meta")
                 db.execute("INSERT INTO meta VALUES(1,?,0,0,NULL,'{}')", (self.identity,))
             db.execute("DELETE FROM docs WHERE generation != (SELECT generation FROM meta WHERE id=1)")
@@ -98,6 +121,33 @@ class Index:
                 self.thread = threading.Thread(target=self._run, name="console-index", daemon=True)
                 self.thread.start()
             self.condition.notify_all()
+
+    def pin(self):
+        """The scheduler and visible pages share this one persistent stream."""
+        self.pinned = True
+        self.touch()
+
+    def work(self):
+        with self.db() as db:
+            return [{"slug": slug, "revision": revision, "timeouts": bool(timeouts)}
+                    for slug, revision, timeouts in db.execute("SELECT slug,revision,timeouts FROM scheduler_work ORDER BY slug")]
+
+    def acknowledge(self, work):
+        # A change published while the scheduler runs must survive its ack.
+        with self.db() as db:
+            for item in work:
+                db.execute("DELETE FROM scheduler_work WHERE slug=? AND revision=?", (item["slug"], item["revision"]))
+
+    def enqueue(self, slugs, timeouts=False):
+        with self.db() as db:
+            for slug in slugs:
+                db.execute("""INSERT INTO scheduler_work VALUES(?,1,?)
+                  ON CONFLICT(slug) DO UPDATE SET revision=revision+1,
+                  timeouts=MAX(timeouts,excluded.timeouts)""", (slug, int(timeouts)))
+
+    def scheduler_documents(self):
+        """Hints for drift detection only; mutations must re-read live."""
+        return dict(self.documents("campaigns"))
 
     def status(self):
         point = self.checkpoint()
@@ -179,6 +229,8 @@ class Index:
         """Called only at a global consistent stream boundary."""
         with self.lock, self.db() as db:
             generation, revision = db.execute("SELECT generation,revision FROM meta WHERE id=1").fetchone()
+            previous_generation = generation
+            affected, timeouts, all_campaigns = set(), set(), reset
             if reset:
                 generation += 1
                 self.counters["rebuilds"] += 1
@@ -187,10 +239,21 @@ class Index:
                 if collection not in COLLECTIONS:
                     raise ValueError("unexpected index collection")
                 previous = db.execute("SELECT body FROM docs WHERE generation=? AND collection=? AND id=?",
-                                      (generation, collection, name)).fetchone()
+                                      (previous_generation, collection, name)).fetchone()
                 body = json.dumps(fields, sort_keys=True) if fields is not None else None
-                if (previous[0] if previous else None) == body:
+                if not reset and (previous[0] if previous else None) == body:
                     continue
+                old_fields = json.loads(previous[0]) if previous else None
+                if collection == "campaigns" and scheduling_fields(old_fields) != scheduling_fields(fields):
+                    affected.add(name)
+                elif collection == "groups" and old_fields != fields:
+                    targets = assigned_campaigns(old_fields) | assigned_campaigns(fields)
+                    affected.update(targets)
+                    timeouts.update(targets)
+                elif collection in ("settings", "lines") and old_fields != fields:
+                    all_campaigns = True
+                elif collection == "campaign_deletions" and old_fields != fields:
+                    affected.add(name)
                 changed = True
                 if fields is None:
                     db.execute("DELETE FROM docs WHERE generation=? AND collection=? AND id=?", (generation, collection, name))
@@ -203,18 +266,30 @@ class Index:
             membership, enabled, undecodable = config.assemble(raw)
             config.quarantine(membership, undecodable)
             config.campaign_switches(enabled)
+            if all_campaigns:
+                all_slugs = {name for name, _ in raw["campaigns"]}
+                affected.update(all_slugs)
+                timeouts.update(all_slugs)
+            for slug in affected:
+                if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", slug) or slug == "new":
+                    continue
+                db.execute("""INSERT INTO scheduler_work VALUES(?,?,?)
+                  ON CONFLICT(slug) DO UPDATE SET revision=MAX(scheduler_work.revision+1,excluded.revision),
+                  timeouts=MAX(timeouts,excluded.timeouts)""", (slug, revision + 1, int(slug in timeouts)))
             db.execute("UPDATE meta SET generation=?,revision=?,read_time=?,tokens=? WHERE id=1",
                        (generation, revision + int(changed), read_time, json.dumps(tokens)))
             db.execute("DELETE FROM docs WHERE generation != ?", (generation,))
         self.error = None
         with self.condition:
             self.condition.notify_all()
+        if affected and self.on_publish:
+            self.on_publish()
 
     def _run(self):
         delay = 1
         while True:
             with self.condition:
-                while not self.stopped and self.clock() >= self.lease_until:
+                while not self.stopped and not self.pinned and self.clock() >= self.lease_until:
                     self.connected = False
                     self.condition.wait(1)
                 if self.stopped:
@@ -222,12 +297,18 @@ class Index:
                 self.restart_requested = False
             try:
                 self.counters["activeStreams"] = 1
+                incident = firestore_usage.blocked(self.env)
+                if incident:
+                    raise config.ConfigUnavailable("Firestore daily quota is exhausted", **incident)
                 self.stream(self)
                 delay = 1
             except Exception as exc:
                 # Curated status only. Exception text may contain credential context.
                 self.error = type(exc).__name__
                 self.connected = False
+                metadata = firestore_usage.quota_metadata(exc)
+                if metadata and not isinstance(exc, config.ConfigUnavailable):
+                    firestore_usage.record("listen", error=1, caller="listener", metadata=metadata, env=self.env)
                 with self.condition:
                     if self.restart_requested:
                         self.error = None
@@ -291,7 +372,7 @@ def firestore_stream(index):
     index.cancel = cancel
     def monitor():
         while not done.wait(0.5):
-            if index.stopped or index.restart_requested or index.clock() >= index.lease_until:
+            if index.stopped or index.restart_requested or (not index.pinned and index.clock() >= index.lease_until):
                 cancel()
                 return
     threading.Thread(target=monitor, daemon=True).start()
@@ -309,6 +390,7 @@ def firestore_stream(index):
                 known[collection].add(name)
                 pending.append((collection, name, MessageToDict(doc._pb).get("fields", {})))
                 index.counters["syncDocuments"] += 1
+                firestore_usage.record("listen", collection, documents=1, caller="listener", env=index.env)
             elif kind in ("document_delete", "document_remove"):
                 # An unfiltered collection target has no legitimate remove-only
                 # event except a reset; a reset rebuilds the entire generation.
@@ -346,9 +428,10 @@ def firestore_stream(index):
         # until a replacement has reached CURRENT for every collection.
         with index.db() as db:
             db.execute("UPDATE meta SET tokens=? WHERE id=1", (json.dumps({"reset": True}),))
+        firestore_usage.record("reset", caller="listener", env=index.env)
         raise
     except Exception:
-        if not index.stopped and index.clock() < index.lease_until:
+        if not index.stopped and (index.pinned or index.clock() < index.lease_until):
             raise
     finally:
         done.set()

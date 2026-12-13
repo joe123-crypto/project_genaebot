@@ -48,7 +48,7 @@ export function parseRequest(request) {
   const usage = (message) => new DriverError("usage", message);
   if (!request || typeof request !== "object" || Array.isArray(request)) throw usage("The request must be an object.");
   const { op, statePath } = request;
-  if (!["status", "groups", "post"].includes(op)) throw usage("op must be status, groups or post.");
+  if (!["status", "groups", "post", "verify"].includes(op)) throw usage("op must be status, groups, verify or post.");
   if (typeof statePath !== "string" || !path.isAbsolute(statePath)) throw usage("statePath must be an absolute path.");
   const parsed = {
     op,
@@ -60,6 +60,10 @@ export function parseRequest(request) {
     const limit = request.limit ?? 500;
     if (!Number.isInteger(limit) || limit < 1 || limit > 2000) throw usage("limit must be 1-2000.");
     parsed.limit = limit;
+  }
+  if (op === "verify") {
+    if (typeof request.groupId !== "string" || !GROUP_ID.test(request.groupId)) throw usage("groupId is not a Facebook group id.");
+    parsed.groupId = request.groupId;
   }
   if (op === "post") {
     if (typeof request.groupId !== "string" || !GROUP_ID.test(request.groupId)) throw usage("groupId is not a Facebook group id.");
@@ -148,6 +152,22 @@ export async function run(rawRequest) {
       result = { signedIn: true, userId: await userId() };
     } else if (request.op === "groups") {
       result = { groups: await listGroups(page, request, checkSession) };
+    } else if (request.op === "verify") {
+      const groupUrl = `${request.facebookUrl}/groups/${encodeURIComponent(request.groupId)}/`;
+      await page.goto(groupUrl, { waitUntil: "domcontentloaded" });
+      await checkSession();
+      const opener = page.getByRole("button", { name: /^(write something|what.s on your mind|create a public post)/i })
+        .or(page.locator('[role="button"]:has-text("Write something")')).first();
+      const composer = await opener.waitFor({ state: "visible", timeout: 20000 }).then(() => true, () => false);
+      const joined = await page.getByRole("button", { name: /^joined$/i }).first().isVisible().catch(() => false);
+      const actualUrl = new URL(page.url());
+      const sameGroup = actualUrl.pathname.replace(/\/$/, "") === `/groups/${request.groupId}`;
+      const validated = composer && joined && sameGroup;
+      // No opener click, draft, upload or publication occurs during preflight.
+      result = { validated, groupUrl, actualUrl: actualUrl.href, membershipConfirmed: joined,
+        reason: validated ? null : !sameGroup ? "The group URL redirected; verify the destination identity before posting."
+          : !joined ? "Group membership could not be confirmed. Verify membership before posting."
+          : "No post box was found. Check posting permissions." };
     } else {
       result = await post(page, request, checkSession);
     }

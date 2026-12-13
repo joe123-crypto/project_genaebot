@@ -1721,10 +1721,12 @@ write token. The gateway needs no R2 write credentials. `console-campaign-create
 checks uploaded bytes before saving; `run-console-campaign` uses the shared
 broadcast engine and the runtime read key. Caption overrides are also supported.
 
-Desired schedules reconcile when the console API starts, after a campaign or
-group config change, and every five minutes after a successful pass. Pending or
-failed passes back off up to one hour. Reconciliation queries only campaigns with
-`kind=console` and skips writes when `scheduleStatus` is unchanged.
+Desired schedules reconcile from a durable campaign-ID queue fed by the shared
+Firestore stream. The scheduler pins that stream, preserving resume tokens and
+queued work across restarts. Every five minutes it checks local gateway drift;
+startup and hourly safety passes read authoritative collections once. Live documents
+are reused within a pass; unchanged confirmations open no transactions. Group,
+line and settings changes also queue affected targeting and timeout work.
 
 Each campaign's run timeout follows its group count, so a campaign that gains
 groups gets a longer run rather than tightened gaps or a refused release
@@ -1803,8 +1805,8 @@ It publishes only complete, consistent generations and persists resume positions
 with document changes. Existing legacy routes remain available during rollout.
 
 Visible console resources renew a 90-second lease and poll compact responses
-at 30-second intervals. Expired leases stop the stream; returning viewers resume
-it. A bootstrap or required reset may read the indexed collections once. List,
+at 30-second intervals. The scheduler pins this same stream while running;
+without a scheduler or active lease it stops, and returning viewers resume it. A bootstrap or required reset may read the indexed collections once. List,
 search, pagination and schedule requests use SQLite. Discovery and selected-group
 metrics use local inventory/telemetry, without a configuration collection fetch.
 The metrics endpoint accepts up to 100 unique valid WhatsApp, Facebook or Telegram
@@ -1928,3 +1930,18 @@ suites. Installed-runtime CI now downloads the Baileys version declared by the
 pinned WhatsApp adapter and checks its invite APIs alongside monitor injection;
 the runtime compatibility run remains offline. Use an authorized test group for
 any live smoke test, and verify pending approval does not create a roster row.
+
+## Free-tier quota and delivery rollout
+
+See the repository README's quota and delivery diagnostics for the durable queue,
+local usage counters, daily quota circuit, per-channel receipts, Telegram uncertainty,
+Facebook holds and maintenance context. Status exposes these via the existing
+authenticated live route; no diagnostic Firestore writes are introduced.
+
+Deploy through the verified production workflow before the matching console.
+Configure campaign failure-alert recipients through the audited writer, retaining
+the existing one-hour cooldown. Validate held Facebook destinations with
+`verify-facebook-target` without posting. Relink authentication-required WhatsApp
+lines with the operator's phone. Preserve delivery barriers and diagnostics during
+rollback. Compare Google usage and local counters over a complete Pacific quota day;
+do not claim the read-budget targets are met from unit tests or a partial day.

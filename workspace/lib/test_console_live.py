@@ -38,6 +38,40 @@ class LiveIndexTests(Harness):
         self.addCleanup(view.close)
         return view
 
+    def test_scheduler_work_survives_restart_and_old_ack_does_not_drop_new_changes(self):
+        self.seed()
+        first = self.index.work()
+        self.assertTrue(first)
+        restarted = live.Index(self.env)
+        self.addCleanup(restarted.close)
+        self.assertEqual(first, restarted.work())
+        fields = dict(self.firestore.store["groups"][JID_A])
+        row = config.decode_fields(fields)
+        row["name"] = "Changed externally"
+        self.index.publish([("groups", JID_A, config.encode_fields(row))], "2026-11-10T10:01:00Z", {"1": "next"})
+        self.index.acknowledge(first)
+        remaining = self.index.work()
+        self.assertTrue(remaining)
+        self.assertTrue(all(item["timeouts"] for item in remaining))
+        self.assertEqual(self.index.checkpoint()["tokens"], {"1": "next"})
+
+    def test_confirmation_only_does_not_create_scheduler_feedback_loop(self):
+        self.seed()
+        self.index.acknowledge(self.index.work())
+        doc = config.decode_fields(self.firestore.store["campaigns"]["cv"])
+        doc["scheduleStatus"] = "ready"
+        doc["scheduleEdit"] = {"pending": False}
+        self.index.publish([("campaigns", "cv", config.encode_fields(doc))], "2026-11-10T10:01:00Z", {})
+        self.assertEqual(self.index.work(), [])
+
+    def test_scheduler_pin_keeps_one_stream_alive_after_display_lease_expires(self):
+        self.index.pin()
+        self.index.lease_until = self.clock[0] - 1
+        stream = Mock(side_effect=lambda index: setattr(index, "stopped", True))
+        self.index.stream = stream
+        self.index._run()
+        stream.assert_called_once_with(self.index)
+
     def test_spread_schedule_has_per_entry_windows_without_firestore_reads(self):
         import campaign_delivery
         self.seed()

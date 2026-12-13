@@ -44,6 +44,7 @@ import time
 import facebook_delivery
 import promo_membership
 import telegram_lines
+import channel_delivery_state
 
 DRIVER = Path(__file__).resolve().parent / "telegram_groups.mjs"
 DRIVER_TIMEOUT_SECONDS = 180
@@ -170,6 +171,8 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
     except (OSError, ValueError):
         state = {}
     sent = state.get("sent") if isinstance(state.get("sent"), dict) else {}
+    if "--dry-run" not in argv and state.get("version") != 2:
+        channel_delivery_state.migrate_file(state_path, Path(state_dir) / LOG_FILE)
     all_groups = promo_membership.groups(membership)
     names = {key: (all_groups.get(key) or {}).get("name") or key for keys in targets.values() for key in keys}
 
@@ -202,17 +205,16 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
     failures = []
 
     def log(entry):
+        import delivery_receipts
+        delivery_receipts.target("telegram", entry["group"], entry["outcome"], message_ids=entry.get("messageIds"), env=env)
         with state_lock:
             with (Path(state_dir) / LOG_FILE).open("a") as handle:
                 handle.write(json.dumps(dict(entry, at=telegram_lines.stamp(now()), campaign=slug)) + "\n")
 
-    def mark_sent(key):
+    def mark_sent(key, outcome, message_ids=None):
         with state_lock:
             sent[key] = str(day)
-            state["sent"] = {k: v for k, v in sent.items() if v == str(day)}
-            tmp = state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state))
-            os.replace(tmp, state_path)
+            channel_delivery_state.record(state_path, Path(state_dir) / LOG_FILE, key, day, outcome, message_ids)
 
     def post_line(line, keys):
         session = telegram_lines.read_session(line, env)
@@ -252,6 +254,8 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                 failures.append(key)
                 continue
             with LineLedger(line, env, now=now, sleep=sleep) as ledger:
+                if channel_delivery_state.suppressed(state_path, key, day):
+                    continue
                 if ledger.read(day)["posts"] >= daily_limit(env):
                     out.write("[telegram] %s: %s reached its %d posts today; stopping.\n" % (slug, line, daily_limit(env)))
                     return
@@ -262,7 +266,7 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                 outcome = answer["result"]["status"] if answer.get("ok") else answer.get("kind", "chat")
                 if outcome in SENT:
                     ledger.record(day)
-                    mark_sent(key)
+                    mark_sent(key, outcome, (answer.get("result") or {}).get("messageIds"))
             result = answer.get("result") or {}
             log({"line": line, "group": key, "outcome": outcome, "error": answer.get("error"),
                  "messageIds": result.get("messageIds"), "note": result.get("note")})

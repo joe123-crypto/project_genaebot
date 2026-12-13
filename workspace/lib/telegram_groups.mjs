@@ -205,6 +205,9 @@ export function classify(error, { sending = false } = {}) {
   const text = typeof error?.text === "string" ? error.text : "";
   const code = typeof error?.code === "number" ? error.code : null;
   const message = text || String(error?.message || error).split("\n")[0];
+  if (sending && /messageEmpty/i.test(message)) {
+    return new DriverError("uncertain", "Telegram returned an empty message response after sending. Delivery is uncertain; check the chat before any manual resend.");
+  }
   if (!text) {
     // Not an answer from Telegram: the connection broke, or the library failed.
     // A send that broke may have arrived.
