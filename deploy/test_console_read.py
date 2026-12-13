@@ -763,6 +763,90 @@ class PausedAssignmentTests(unittest.TestCase):
         self.assertNotIn("alpha", row["allowedToday"])
 
 
+    def add_channel_assignments(self):
+        for jid, account in (("111@facebook", "fb-shop"), ("-1001111@telegram", "tg-shop")):
+            self.config["groups"][jid] = {
+                "name": "Channel market", "account": account, "status": "active",
+                "promos": ["alpha"], "canPost": True, "daily_cap": 0}
+        return ("111@facebook", "-1001111@telegram")
+
+    def test_preview_includes_all_channels_without_changing_whatsapp_caps(self):
+        before = self.console.preview("alpha", self.day)["groups"]
+        sides = self.add_channel_assignments()
+        with patch.object(self.console.promo_caps, "plan", wraps=self.console.promo_caps.plan) as plan:
+            rows = self.console.preview("alpha", self.day)["groups"]
+        self.assertEqual([row for row in rows if row["jid"] not in sides], before)
+        self.assertTrue(set(sides).isdisjoint(plan.call_args.args[1]))
+        for row in rows:
+            self.assertEqual(set(row), PREVIEW_KEYS)
+            if row["jid"] in sides:
+                self.assertTrue(row["sendsToday"])
+                self.assertIsNone(row["cap"])
+                self.assertIsNone(row["capRemaining"])
+                self.assertIsNone(row["nextDay"])
+                self.assertEqual(row["allowedToday"], [])
+
+    def test_a_facebook_only_or_telegram_only_campaign_still_has_preview_rows(self):
+        sides = self.add_channel_assignments()
+        entries = self.config["groups"]
+        for jid in sides:
+            with self.subTest(jid=jid):
+                self.config["groups"] = {jid: entries[jid]}
+                rows = self.console.preview("alpha", self.day)["groups"]
+                self.assertEqual([row["jid"] for row in rows], [jid])
+                self.assertTrue(rows[0]["sendsToday"])
+
+    def test_side_assignments_keep_weekdays_pauses_and_unavailable_accounts(self):
+        sides = self.add_channel_assignments()
+        for jid in sides:
+            with self.subTest(jid=jid):
+                entry = self.config["groups"][jid]
+                entry["weekly"] = {"alpha": ["fri"]}
+                def row(day=self.day):
+                    return next(r for r in self.console.preview("alpha", day)["groups"] if r["jid"] == jid)
+                self.assertTrue(row()["sendsToday"])
+                self.assertEqual(row()["weekly"], ["fri"])
+                self.assertFalse(row(self.day + datetime.timedelta(days=1))["sendsToday"])
+                entry["paused_promos"] = ["alpha"]
+                self.assertTrue(row()["paused"])
+                self.assertFalse(row()["sendsToday"])
+                entry["paused_promos"] = []
+                entry["canPost"] = False
+                self.assertFalse(row()["sendsToday"])
+                self.assertIsNotNone(row()["caption"])
+
+    def test_side_assignments_obey_campaign_switch_and_schedule(self):
+        self.add_channel_assignments()
+        self.console._RESOLVED["config"]["storeSwitches"]["alpha"] = False
+        self.assertFalse(any(r["sendsToday"] for r in self.console.preview("alpha", self.day)["groups"]))
+        self.console._RESOLVED["config"]["storeSwitches"]["alpha"] = True
+        self.config["promos"]["alpha"]["schedule"]["weekdays"] = [0]
+        self.assertFalse(any(r["sendsToday"] for r in self.console.preview("alpha", self.day)["groups"]))
+
+    def test_side_copy_uses_the_senders_reply_number_and_channel_formatting(self):
+        import facebook_delivery
+        sides = self.add_channel_assignments()
+        campaign = self.config["promos"]["alpha"]
+        campaign["captions"] = ["*Sale* {ref} {bot_number} {ref_link}", "*Deal* {ref} {bot_number} {ref_link}"]
+        campaign["tracking"]["number"] = "+26370009999"
+        # A shared contact line takes precedence over tracking.number on both
+        # side-channel senders, unlike the WhatsApp preview's pinned number.
+        for contact in ("ads", None):
+            self.config["defaults"]["contact_account"] = contact
+            number = facebook_delivery.contact_number(self.config, campaign["tracking"])
+            for row in self.console.preview("alpha", self.day)["groups"]:
+                if row["jid"] not in sides:
+                    continue
+                variant, text, ref = self.console.promo_broadcast.caption_for(
+                    row["jid"], campaign["captions"], day=self.day,
+                    tracking=campaign["tracking"], bot_number=number)
+                if row["jid"].endswith("@facebook"):
+                    text = facebook_delivery.strip_whatsapp_markup(text)
+                self.assertEqual((row["variant"], row["caption"], row["ref"]), (variant, text, ref))
+                self.assertEqual(row["contactNumber"], number)
+                self.assertEqual(row["account"], self.config["groups"][row["jid"]]["account"])
+
+
 
 class FacebookLinesStayOffTheLineList(unittest.TestCase):
     """The console reads every ``accounts`` row as a WhatsApp line it can link by

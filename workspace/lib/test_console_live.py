@@ -152,6 +152,55 @@ class LiveIndexTests(Harness):
             self.assertNotIn("groups", captions)
             self.assertNotIn("adAssets", captions)
 
+    def test_campaign_preview_pages_every_channel_and_tracks_account_availability(self):
+        import facebook_lines
+        import telegram_lines
+        from test_facebook_groups import session
+        from test_telegram_groups import SESSION, chat
+        self.env.update(GENAIE_FACEBOOK_GROUPS="1", GENAIE_TELEGRAM_GROUPS="1")
+        facebook_lines.save_session("fb-shop", session(), self.env)
+        telegram_lines.save_session("tg-shop", SESSION, 777, self.env)
+        facebook_lines.write_inventory("fb-shop", [{"id": str(n), "name": "FB market"} for n in range(100, 112)], self.env)
+        telegram_lines.write_inventory("tg-shop", [chat("-100" + str(n), "TG market") for n in range(100, 112)], self.env)
+        view = self.service()
+        changes = [
+            ("lines", "fb-shop", config.encode_fields({"channel": "facebook", "name": "shop", "facebookUserId": "4242"})),
+            ("lines", "tg-shop", config.encode_fields({"channel": "telegram", "name": "shop", "telegramUserId": "777"})),
+        ]
+        side_ids = [str(n) + "@facebook" for n in range(100, 112)] + ["-100" + str(n) + "@telegram" for n in range(100, 112)]
+        changes.extend(("groups", jid, config.encode_fields({"status": "active", "promos": ["cv"]})) for jid in side_ids)
+        campaign = config.decode_fields(self.firestore.store["campaigns"]["cv"])
+        changes.append(("campaigns", "cv", config.encode_fields(dict(campaign, enabled=True))))
+        self.index.publish(changes, "2026-11-10T10:01:00Z", {})
+        with patch.dict(os.environ, self.env), \
+             patch.object(config, "fetch", side_effect=AssertionError("Firestore fetch")), \
+             patch.object(config, "get_document", side_effect=AssertionError("Firestore point read")), \
+             patch.object(config, "list_documents", side_effect=AssertionError("Firestore scan")):
+            first = view.handle("preview", "slug=cv")
+            rows, page = list(first["rows"]), first
+            while page["nextCursor"]:
+                page = view.handle("preview", "slug=cv&cursor=" + page["nextCursor"])
+                rows.extend(page["rows"])
+            ids = [row["jid"] for row in rows]
+            self.assertEqual(len(ids), len(set(ids)))
+            self.assertEqual(set(ids), set(side_ids + [JID_B]))
+            self.assertEqual(first["total"], len(ids))
+            self.assertTrue(all(row["sendsToday"] for row in rows if row["jid"] in side_ids))
+            self.assertTrue(view.handle("preview", "slug=cv&since=" + first["revision"])["unchanged"])
+            # A local account-state change updates preview revisions even with
+            # no configuration writes or Firestore reads.
+            telegram_lines.write_status("tg-shop", self.env, signedIn=False)
+            refreshed = view.handle("preview", "slug=cv&since=" + first["revision"])
+            self.assertNotEqual(refreshed["revision"], first["revision"])
+            self.assertTrue(view.handle("preview", "slug=cv&cursor=" + first["nextCursor"])["reset"])
+            rows, page = list(refreshed["rows"]), refreshed
+            while page["nextCursor"]:
+                page = view.handle("preview", "slug=cv&cursor=" + page["nextCursor"])
+                rows.extend(page["rows"])
+            telegram = [row for row in rows if row["jid"].endswith("@telegram")]
+            self.assertEqual(len(telegram), 12)
+            self.assertFalse(any(row["sendsToday"] for row in telegram))
+
     def picture(self, filename="cv-1.jpg", body=b"first", **overrides):
         from test_ad_assets import entry
         return config.encode_fields(entry("cv", filename, body, **overrides))
