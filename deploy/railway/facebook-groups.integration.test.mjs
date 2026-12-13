@@ -70,6 +70,14 @@ test('status, groups and posts against a fake Facebook', { skip, timeout: 180_00
   assert.equal((await post('111', { dryRun: true })).result.status, 'dry-run');
   assert.deepEqual(await (await fetch(`${facebookUrl}/posts`)).json(), []);
 
+  const verified = await drive({ ...base, op: 'verify', groupId: '111' });
+  assert.equal(verified.result?.validated, true, JSON.stringify(verified));
+  assert.equal(verified.result?.membershipConfirmed, true);
+  assert.deepEqual(await (await fetch(`${facebookUrl}/posts`)).json(), []);
+  const held = await drive({ ...base, op: 'verify', groupId: '444' });
+  assert.equal(held.result?.validated, false, JSON.stringify(held));
+  assert.deepEqual(await (await fetch(`${facebookUrl}/posts`)).json(), []);
+
   const posted = await post('111');
   assert.equal(posted.result?.status, 'posted', JSON.stringify(posted));
   const pending = await post('333');
