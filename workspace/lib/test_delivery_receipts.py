@@ -70,6 +70,19 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual(receipts.execute("demo", "first", send, env=self.env), 0)
         self.assertEqual(receipts.recent(self.env)[0]["status"], "complete")
 
+    def test_driver_output_and_capture_failures_are_not_safe_to_resend(self):
+        import facebook_delivery
+        import telegram_delivery
+        from types import SimpleNamespace
+        for driver in (facebook_delivery, telegram_delivery):
+            with patch.object(driver.subprocess, "run", return_value=SimpleNamespace(stdout=b"private-response-fragment")):
+                self.assertEqual(driver.call_driver({"op": "post"}, self.env)["kind"], "uncertain")
+            with patch.object(driver.subprocess, "run", side_effect=BrokenPipeError("private-response-fragment")):
+                reply = driver.call_driver({"op": "post"}, self.env)
+                self.assertEqual(reply["kind"], "uncertain")
+                self.assertNotIn("private-response-fragment", json.dumps(reply))
+                self.assertEqual(driver.call_driver({"op": "status"}, self.env)["kind"], "usage")
+
     def test_legacy_barriers_remain_uncertain_without_logged_confirmation(self):
         file = Path(self.directory.name) / "telegram-state.json"
         log = file.with_name("telegram-log.jsonl")

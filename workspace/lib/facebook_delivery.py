@@ -152,7 +152,8 @@ def call_driver(request, env=None, timeout=DRIVER_TIMEOUT_SECONDS):
         return {"ok": False, "kind": "uncertain" if request.get("op") == "post" else "usage",
                 "error": "The Facebook driver returned no usable confirmation (%s)." % type(exc).__name__}
     except OSError as exc:
-        return {"ok": False, "kind": "usage", "error": "The Facebook driver could not run (%s)." % type(exc).__name__}
+        return {"ok": False, "kind": "uncertain" if request.get("op") == "post" else "usage",
+                "error": "The Facebook driver could not finish (%s)." % type(exc).__name__}
 
 
 class LineLedger:
