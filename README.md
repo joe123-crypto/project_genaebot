@@ -2435,6 +2435,10 @@ Read-only account polling caches pending-deletion badges for 60 seconds and
 invalidates them on account actions; live connection status and every mutation's
 retirement checks stay fresh. Uncertain Telegram log records remain visible after daily
 duplicate barriers roll over, without changing those barriers or resending.
+Facebook and Telegram persist an atomic uncertain-send barrier before calling the
+transport. Only a definite refusal releases it. A lost process or unusable reply
+cannot make the next normal entry repeat that send. Receipts detect dead process
+owners and preserve confirmed counts alongside unconfirmed targets.
 
 Roll out the bot before console batching/reporting using existing release checks.
 Keep billing disabled and retain volume diagnostics and delivery barriers on code

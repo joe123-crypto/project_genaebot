@@ -133,7 +133,10 @@ def call_driver(request, env=None, timeout=DRIVER_TIMEOUT_SECONDS):
     except subprocess.TimeoutExpired:
         # Killed mid-request: if that request was a send, it may have arrived.
         return {"ok": False, "kind": "uncertain", "error": "Telegram did not answer within %d s." % timeout}
-    except (OSError, ValueError, IndexError) as exc:
+    except (ValueError, IndexError) as exc:
+        return {"ok": False, "kind": "uncertain" if request.get("op") == "post" else "usage",
+                "error": "The Telegram driver returned no usable confirmation (%s)." % type(exc).__name__}
+    except OSError as exc:
         return {"ok": False, "kind": "usage", "error": "The Telegram driver could not run (%s)." % type(exc).__name__}
 
 
@@ -260,16 +263,30 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                     out.write("[telegram] %s: %s reached its %d posts today; stopping.\n" % (slug, line, daily_limit(env)))
                     return
                 ledger.wait_gap(day, rng.uniform(*gap_bounds(env)))
-                answer = driver({"op": "post", "session": session, "peer": chat["peer"], "text": caption(key),
+                request = {"op": "post", "session": session, "peer": chat["peer"], "text": caption(key),
                                  "images": images, "canSendMedia": chat.get("canSendMedia") is not False,
-                                 "slowMode": chat.get("slowMode") is True}, env)
+                                 "slowMode": chat.get("slowMode") is True}
+                # Persist the duplicate barrier before crossing the transport
+                # boundary. A killed process cannot safely repeat this send.
+                if not channel_delivery_state.record(state_path, Path(state_dir) / LOG_FILE, key, day, "uncertain", reserve=True):
+                    continue
+                import delivery_receipts
+                delivery_receipts.target("telegram", key, "uncertain", env=env)
+                try:
+                    answer = driver(request, env)
+                except Exception:
+                    answer = {"ok": False, "kind": "uncertain", "error": "Telegram send stopped without a delivery confirmation."}
                 outcome = answer["result"]["status"] if answer.get("ok") else answer.get("kind", "chat")
+                if outcome not in (*SENT, "session", "blocked", "usage", "chat", "media"):
+                    outcome = "uncertain"
                 if outcome in SENT:
                     ledger.record(day)
-                    mark_sent(key, outcome, (answer.get("result") or {}).get("messageIds"))
+                    mark_sent(key, outcome, (answer.get("result") or {}).get("messageIds") or answer.get("messageIds"))
+                else:
+                    channel_delivery_state.failed(state_path, key, day)
             result = answer.get("result") or {}
             log({"line": line, "group": key, "outcome": outcome, "error": answer.get("error"),
-                 "messageIds": result.get("messageIds"), "note": result.get("note")})
+                 "messageIds": result.get("messageIds") or answer.get("messageIds"), "note": result.get("note")})
             if outcome == "posted":
                 out.write("[telegram] %s: posted %s (%s)%s\n" % (slug, names[key], key,
                           "; " + result["note"] if result.get("note") else ""))

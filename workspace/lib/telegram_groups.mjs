@@ -397,9 +397,15 @@ export async function post(client, lib, request, { sleep = (ms) => new Promise((
   const attempt = async (send) => {
     for (let tries = 0; ; tries++) {
       try {
-        return await send();
+        const result = await send();
+        const messages = Array.isArray(result) ? result : [result];
+        if (!messages.length || messages.some(message => !message || message._ === "messageEmpty" || !Number.isSafeInteger(message.id) || message.id <= 0)) {
+          throw new DriverError("uncertain", "Telegram returned messageEmpty or no confirmed message identifier; check the chat before any manual resend.",
+            { messageIds: messages.filter(message => Number.isSafeInteger(message?.id) && message.id > 0).map(message => message.id) });
+        }
+        return result;
       } catch (error) {
-        const failure = classify(error, { sending: true });
+        const failure = error instanceof DriverError ? error : classify(error, { sending: true });
         const waits = failure.kind === "blocked" || failure.slowMode;
         if (waits && failure.seconds && failure.seconds <= FLOOD_RETRY_SECONDS && tries === 0) {
           await sleep((failure.seconds + 1) * 1000);
@@ -514,7 +520,8 @@ async function main() {
     answer = { ok: true, result: await run(JSON.parse(input)) };
   } catch (error) {
     answer = error instanceof DriverError
-      ? { ok: false, kind: error.kind === "media" ? "chat" : error.kind, error: error.message }
+      ? { ok: false, kind: error.kind === "media" ? "chat" : error.kind, error: error.message,
+          ...(Array.isArray(error.messageIds) ? { messageIds: error.messageIds } : {}) }
       : { ok: false, kind: "usage", error: String(error?.message || error).split("\n")[0] };
   }
   process.stdout.write(`${JSON.stringify(answer)}\n`);

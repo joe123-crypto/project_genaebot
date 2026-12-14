@@ -39,6 +39,37 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(run["metadata"]["quota"], "daily")
         self.assertEqual(run["channels"], {})
 
+    def test_dead_owner_becomes_partial_without_confirming_or_resending_unknown_targets(self):
+        with receipts.database(self.env) as db:
+            db.execute("INSERT INTO runs VALUES('orphan','demo','first',1,NULL,'running',NULL,NULL,?)",
+                       (json.dumps({"_owner": {"pid": os.getpid(), "start": "stale-owner"}}),))
+            db.execute("INSERT INTO targets VALUES('orphan','telegram','chat','uncertain','[12]')")
+            db.execute("INSERT INTO channels VALUES('orphan','whatsapp','{\"confirmed\":2}')")
+        row = receipts.recent(self.env)[0]
+        self.assertEqual(row["status"], "partial")
+        self.assertEqual(row["channels"]["telegram"]["uncertain"], 1)
+        self.assertEqual(row["channels"]["whatsapp"]["confirmed"], 2)
+        self.assertNotIn("_owner", row["metadata"])
+        self.assertTrue(row["metadata"]["interrupted"])
+        self.assertEqual(receipts.recent(self.env)[0]["status"], "partial")
+
+    def test_atomic_reservation_prevents_parallel_attempts(self):
+        file = Path(self.directory.name) / "telegram-state.json"
+        log = file.with_name("telegram-log.jsonl")
+        self.assertTrue(state.record(file, log, "chat", "2026-12-14", "uncertain", reserve=True))
+        self.assertFalse(state.record(file, log, "chat", "2026-12-14", "uncertain", reserve=True))
+        self.assertTrue(state.suppressed(file, "chat", "2026-12-14"))
+        state.failed(file, "chat", "2026-12-14")
+        self.assertFalse(state.suppressed(file, "chat", "2026-12-14"))
+
+    def test_polling_does_not_mark_a_live_run_interrupted(self):
+        def send():
+            self.assertEqual(receipts.recent(self.env)[0]["status"], "running")
+            receipts.channel("whatsapp", confirmed=1, env=self.env)
+        with patch('sys.stdout', io.StringIO()):
+            self.assertEqual(receipts.execute("demo", "first", send, env=self.env), 0)
+        self.assertEqual(receipts.recent(self.env)[0]["status"], "complete")
+
     def test_legacy_barriers_remain_uncertain_without_logged_confirmation(self):
         file = Path(self.directory.name) / "telegram-state.json"
         log = file.with_name("telegram-log.jsonl")

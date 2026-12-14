@@ -1954,3 +1954,7 @@ ordinary cron clients cannot edit it. A pinned, checked runtime patch selects
 `public-maintenance` through the canonical monitor projection, keeping its original
 declaration and schedule and rooting its tools in the public skill directory. It
 also suppresses an extra review monitor for the maintenance context itself.
+Side-channel duplicate barriers are written before transport submission. An
+interrupted run is reconciled locally to partial/failure with confirmed and
+uncertain results retained; it is never replayed. Empty Telegram responses retain
+available message IDs and are not treated as confirmed delivery.

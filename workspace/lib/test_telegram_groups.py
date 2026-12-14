@@ -257,6 +257,19 @@ class DeliveryTests(Volume):
         self.assertEqual([c["peer"]["id"] for c in self.calls], ["1111"])
         self.assertIn("reached its 1 posts today", out)
 
+    def test_barrier_is_durable_before_transport_and_survives_an_interrupted_send(self):
+        m = membership(groups={"-1001111@telegram": {"account": "tg-shop", "promos": ["sale"]}})
+        def interrupted(request, env):
+            row = json.loads((self.state / telegram_delivery.STATE_FILE).read_text())
+            self.assertEqual(row["deliveries"]["-1001111@telegram"]["outcome"], "uncertain")
+            self.calls.append(request)
+            raise RuntimeError("transport disappeared after submission")
+        self.driver = interrupted
+        self.assertEqual(self.deliver(m)[0], 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.deliver(m)[0], 0)
+        self.assertEqual(len(self.calls), 1)
+
     def test_session_error_signs_the_line_out_and_stops(self):
         self.answers["1111"] = {"ok": False, "kind": "session", "error": "AUTH_KEY_UNREGISTERED"}
         code, _ = self.deliver()

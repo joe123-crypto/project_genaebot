@@ -2,10 +2,21 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DriverError, groupsFromLinks, isSignInPage, parseRequest } from './facebook_groups.mjs';
+import { DriverError, groupsFromLinks, isSignInPage, parseRequest, post } from './facebook_groups.mjs';
 
 const DRIVER = fileURLToPath(new URL('./facebook_groups.mjs', import.meta.url));
 const usage = (request) => assert.throws(() => parseRequest(request), (error) => error instanceof DriverError && error.kind === 'usage');
+
+test('an interrupted Post click is uncertain and cannot be treated as a safe refusal', async () => {
+  const opener = { or() { return this; }, first() { return this; }, waitFor: async () => {}, click: async () => {} };
+  const postButton = { ...opener, getAttribute: async () => null, isDisabled: async () => false,
+    click: async () => { throw new Error('connection lost after click'); } };
+  const dialog = { filter() { return this; }, last() { return this; }, getByRole(role) { return role === 'textbox' ? opener : postButton; } };
+  const page = { goto: async () => {}, getByRole: role => role === 'dialog' ? dialog : opener,
+    locator: () => opener, keyboard: { press: async () => {}, insertText: async () => {} } };
+  await assert.rejects(post(page, { facebookUrl: 'https://fb.test', groupId: '111', text: 'sale', images: [] }, async () => {}),
+    error => error.kind === 'uncertain');
+});
 
 test('parseRequest accepts the three operations and refuses everything else', () => {
   assert.deepEqual(parseRequest({ op: 'status', statePath: '/v/state.json' }),
