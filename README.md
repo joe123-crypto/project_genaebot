@@ -2426,14 +2426,14 @@ relink actions. Passive hashed message-key diagnostics correlate decryption fail
 and later recovery without changing transport, credentials or encryption.
 
 Boot creates a separate `public-maintenance` context scoped to the public agent's
-`workshop-skills` directory. Reconciliation moves the existing weekly skill review
-to it without running it or changing its schedule. Public-facing permissions stay
-restricted.
+`workshop-skills` directory. A version-checked runtime patch selects that context
+through the system-owned monitor's canonical projection, preserving its declaration,
+identity and weekly schedule. Its execution root stays the public skill directory.
+No ordinary cron mutation or manual run occurs. Public-facing permissions stay restricted.
 
 Read-only account polling caches pending-deletion badges for 60 seconds and
 invalidates them on account actions; live connection status and every mutation's
-retirement checks stay fresh. Maintenance discovery explicitly queries the public
-agent's job scope. Uncertain Telegram log records remain visible after daily
+retirement checks stay fresh. Uncertain Telegram log records remain visible after daily
 duplicate barriers roll over, without changing those barriers or resending.
 
 Roll out the bot before console batching/reporting using existing release checks.

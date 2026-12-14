@@ -45,7 +45,8 @@ class AccountControls:
                     # badges are cached; every action still reads its barrier.
                     if self.pending_rows is None or time.monotonic() - self.pending_at >= 60:
                         from console_campaigns import Store
-                        self.pending_rows = line_deletion.pending_operations(Store(os.environ))
+                        with __import__("firestore_usage").scope("accounts"):
+                            self.pending_rows = line_deletion.pending_operations(Store(os.environ))
                         self.pending_at = time.monotonic()
                     payload = line_deletion.pending_accounts(self.exchange(request), records=self.pending_rows)
                 else:
