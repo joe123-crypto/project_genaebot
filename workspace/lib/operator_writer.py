@@ -45,6 +45,7 @@ Std-lib only, Python 3.11+.
 import datetime
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -75,7 +76,7 @@ EDITABLE = {
     # channel/name/telegramUserId/phone a Telegram line (telegram_lines);
     # promo_membership.validate keeps a WhatsApp line from claiming them.
     "lines": ("number", "channel", "name", "facebookUserId", "telegramUserId", "phone"),
-    "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks", "deliveryMode"),
+    "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks", "deliveryMode", "failureAlertTo"),
     "settings": ("activity", "caps_enabled", "rotation_enabled", "contact_account",
                  "bands"),
 }
@@ -235,6 +236,9 @@ def reinterpreted(collection, patch, fields):
         if not isinstance(patch["enabled"], bool):
             problems.append("enabled must be true or false, got %r" % (patch["enabled"],))
     if collection == "campaigns":
+        if "failureAlertTo" in patch and (not isinstance(patch["failureAlertTo"], str)
+                or not re.fullmatch(r"\+[1-9][0-9]{6,14}", patch["failureAlertTo"])):
+            problems.append("failureAlertTo must be an international operator number")
         if "deliveryMode" in patch:
             import campaign_delivery
             try:

@@ -467,6 +467,8 @@ runuser -u joseph -- env REPLIES_DISABLED="${REPLIES_DISABLED:-}" \
 runuser -u joseph -- python3 /usr/local/bin/sync-runtime-plugins.py \
   "$LIVE_SOURCE/config/openclaw.template.json" "$OC_DIR/openclaw.json" \
   | while IFS= read -r line; do log "$line"; done || true
+runuser -u joseph -- python3 /usr/local/bin/sync-maintenance-agent.py "$OC_DIR/openclaw.json" \
+  | while IFS= read -r line; do log "$line"; done || true
 
 # Non-fatal on purpose: a fatal validate here would turn a config nit into a
 # crashloop, which is the 2026-10-12 and 2026-10-18 failure mode. The upgrade

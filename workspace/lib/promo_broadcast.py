@@ -1640,4 +1640,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                          % (deferred, ", ".join(sorted(unavailable))))
     print("SENT %d/%d (queued %d, skipped %d, failures %d, deferred %d, capped %d)"
           % (sent, len(pending), queued, skipped, failures, deferred, capped))
+    import delivery_receipts
+    delivery_receipts.channel("whatsapp", confirmed=sent, uncertain=queued, failed=failures,
+                              deferred=deferred, skipped=skipped, capped=capped)
     return 1 if failures else 0

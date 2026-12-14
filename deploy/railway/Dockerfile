@@ -127,6 +127,7 @@ COPY deploy/railway/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY deploy/railway/sync-public-prompt.py /usr/local/bin/sync-public-prompt.py
 COPY deploy/railway/sync-reply-gates.py /usr/local/bin/sync-reply-gates.py
 COPY deploy/railway/sync-runtime-plugins.py /usr/local/bin/sync-runtime-plugins.py
+COPY deploy/railway/sync-maintenance-agent.py /usr/local/bin/sync-maintenance-agent.py
 COPY deploy/railway/report-release-ready.py /usr/local/bin/report-release-ready.py
 COPY deploy/railway/gateway-standby.py /usr/local/bin/gateway-standby.py
 COPY deploy/railway/console-api.py /usr/local/bin/console-api.py
@@ -144,6 +145,7 @@ COPY deploy/r2_sigv4.py /usr/local/lib/genaie/r2_sigv4.py
 RUN python3 -c 'from zoneinfo import ZoneInfo; ZoneInfo("Africa/Algiers")'
 COPY deploy/railway/wait-gateway-lease.py /usr/local/bin/wait-gateway-lease.py
 COPY deploy/railway/whatsapp-lid-loader.mjs deploy/railway/whatsapp-lid-recovery.mjs deploy/railway/whatsapp-cache-cleanup.mjs deploy/railway/whatsapp-health-audit.mjs /usr/local/lib/genaie/
+COPY deploy/railway/whatsapp-decryption-audit.mjs /usr/local/lib/genaie/
 COPY deploy/railway/whatsapp-group-discovery.mjs deploy/railway/whatsapp-group-activity.mjs deploy/railway/whatsapp-group-actions.mjs /usr/local/lib/genaie/
 COPY deploy/railway/whatsapp-human-takeover.mjs deploy/railway/whatsapp-web-version.mjs /usr/local/lib/genaie/
 COPY deploy/railway/whatsapp-security.mjs /usr/local/lib/genaie/

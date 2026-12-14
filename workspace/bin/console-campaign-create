@@ -11,8 +11,10 @@ import console_campaigns as campaigns
 import operator_config
 import operator_writer
 import console_config
+import firestore_usage
 
 
+@firestore_usage.scope("writer")
 def main():
     try:
         raw = sys.stdin.buffer.read(campaigns.MAX_REQUEST + 1)
@@ -23,18 +25,15 @@ def main():
         bridge = importlib.util.module_from_spec(spec)
         loader.exec_module(bridge)
         store = campaigns.Store(bridge.write_env())
-        if data in ({"reconcile": True}, {"reconcile": True, "syncTimeouts": True}):
-            import campaign_deletion
-            epoch = console_config._epoch(operator_config.state_dir())
-            retired_pending = campaign_deletion.reconcile_all(store) if campaign_deletion.enabled() else 0
-            import console_schedule
-            problems = []
-            pending = campaigns.reconcile_all(store, problems, sync_timeouts=data.get("syncTimeouts") is True)
-            schedule_pending = console_schedule.reconcile_all(store, problems=problems)
-            changed = epoch != console_config._epoch(operator_config.state_dir())
-            result = {"pending": pending, "schedulePending": schedule_pending,
-                      "deletionsPending": retired_pending, "deletionsChanged": changed,
-                      "scheduleProblems": problems}
+        if isinstance(data, dict) and data.get("reconcile") is True:
+            campaigns.need(not set(data) - {"reconcile", "syncTimeouts", "slugs", "full"}, "invalid reconciliation request")
+            campaigns.need(isinstance(data.get("slugs", []), list) and len(data.get("slugs", [])) <= 1000, "invalid reconciliation campaigns")
+            for slug in data.get("slugs", []):
+                __import__("campaign_deletion").valid_slug(slug)
+            import campaign_scheduler
+            result = campaign_scheduler.run(store, slugs=data.get("slugs"),
+                                            full=data.get("full", "slugs" not in data) is True,
+                                            timeouts=data.get("syncTimeouts") is True)
         elif isinstance(data, dict) and "delete" in data:
             campaigns.need(not set(data) - {"delete", "actor"}, "invalid deletion request")
             import campaign_deletion

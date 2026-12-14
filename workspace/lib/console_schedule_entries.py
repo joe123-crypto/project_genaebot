@@ -209,6 +209,38 @@ def job_name(slug, key, doc):
     return "console-entry-%s-%s" % (slug, key)
 
 
+def jobs_match(slug, doc, jobs):
+    """Local drift check. No Firestore or gateway mutations."""
+    for key, entry in entries(doc).items():
+        found = [job for job in jobs if job.get("name") == job_name(slug, key, doc)]
+        if entry.get("deleted"):
+            if found:
+                return False
+            continue
+        if len(found) != 1:
+            return False
+        job, argv = found[0], command(slug, key)
+        if (job.get("enabled") != (doc.get("enabled", True) and not entry.get("paused", False))
+                or job.get("schedule", {}).get("expr") != entry["cron"]
+                or job.get("schedule", {}).get("tz") != entry["timezone"]
+                or job.get("payload", {}).get("argv") != argv
+                or job.get("payload", {}).get("cwd") != str(Path(argv[1]).parents[1])
+                or job.get("payload", {}).get("timeoutSeconds") != doc.get("timeoutSeconds", 7200)
+                or (doc.get("failureAlertTo") and job.get("failureAlert", {}).get("to") != doc["failureAlertTo"])):
+            return False
+    return True
+
+
+def confirmed(doc):
+    changed = copy.deepcopy(doc)
+    for entry in changed["scheduleEntries"].values():
+        entry["confirmed"] = {field: value for field, value in entry.items() if field != "confirmed"}
+    changed["scheduleEdit"] = {**changed.get("scheduleEdit", {}), "pending": False}
+    if changed.get("kind") == "console":
+        changed["scheduleStatus"] = "ready"
+    return changed
+
+
 def apply_jobs(slug, doc, call):
     for key, entry in entries(doc).items():
         name = job_name(slug, key, doc)
@@ -261,23 +293,20 @@ def apply_jobs(slug, doc, call):
         schedule.need(matches(verified[0]), "Entry job verification is pending.", 503)
 
 
-def reconcile(slug, store, env=None, call=None):
+def reconcile(slug, store, env=None, call=None, doc=None):
     call = call or campaigns.gateway
-    doc = store.get("campaigns", slug)
+    doc = store.get("campaigns", slug) if doc is None else doc
     if not doc or doc.get("deleted") or "scheduleEntries" not in doc:
         return
     apply_jobs(slug, doc, call)
+    if confirmed(doc) == doc:
+        return
     store.begin()
     try:
         current = store.get("campaigns", slug)
         if not current or current.get("deleted") or revision(current) != revision(doc):
             return
-        changed = copy.deepcopy(current)
-        for entry in changed["scheduleEntries"].values():
-            entry["confirmed"] = {field: value for field, value in entry.items() if field != "confirmed"}
-        changed["scheduleEdit"] = {**changed.get("scheduleEdit", {}), "pending": False}
-        if changed.get("kind") == "console":
-            changed["scheduleStatus"] = "ready"
+        changed = confirmed(current)
         if changed != current:
             with console_config.mutation(env):
                 store.commit([("campaigns", slug, changed, True)])

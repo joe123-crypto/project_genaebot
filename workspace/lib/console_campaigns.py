@@ -241,7 +241,7 @@ class Store:
         return config._request(url, data=None if body is None else json.dumps(body).encode(),
                                method="GET" if body is None else "POST", missing_ok=missing,
                                headers=dict(config._auth(self.token), **{"Content-Type": "application/json"}),
-                               opener=self.opener, sleep=self.sleep)
+                               opener=self.opener, sleep=self.sleep, usage_env=self.env)
 
     def begin(self):
         self.transaction = self.request(":beginTransaction", {})["transaction"]
@@ -413,7 +413,7 @@ def cron_expression(schedule):
 CRON_OPTIONS = {
     "add": {"--command-argv", "--command-cwd", "--cron", "--disabled", "--exact", "--json",
             "--name", "--no-deliver", "--session", "--timeout-seconds", "--tz"},
-    "edit": {"--command-argv", "--command-cwd", "--cron", "--disable", "--enable", "--exact",
+    "edit": {"--agent", "--command-argv", "--command-cwd", "--cron", "--disable", "--enable", "--exact",
              "--failure-alert", "--failure-alert-after", "--failure-alert-channel",
              "--failure-alert-cooldown", "--failure-alert-to", "--name", "--no-deliver",
              "--session", "--timeout-seconds", "--tz"},
@@ -440,22 +440,43 @@ def gateway(arguments):
     return json.loads(done.stdout or "{}") if arguments[0] in ("list", "add") else {}
 
 
-def reconcile_one(slug, store, call=gateway):
+class GatewaySnapshot:
+    """Share a gateway inventory inside a pass; every mutation invalidates it."""
+    def __init__(self, call=None):
+        self.call = call or gateway
+        self.jobs = None
+
+    def __call__(self, args):
+        if args == ["list", "--all", "--json"]:
+            if self.jobs is None:
+                self.jobs = self.call(args)
+            return self.jobs
+        self.jobs = None
+        return self.call(args)
+
+
+def reconcile_one(slug, store, call=None, doc=None):
     import fcntl
     directory = Path(config.state_dir()) / "runtime"
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "console-campaign-scheduler.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _reconcile_one(slug, store, call)
+        return _reconcile_one(slug, store, call or gateway, doc=doc)
 
 
-def _reconcile_one(slug, store, call):
-    campaign = store.get("campaigns", slug)
+def _reconcile_one(slug, store, call, doc=None):
+    campaign = store.get("campaigns", slug) if doc is None else doc
     if not campaign or campaign.get("kind") != "console":
         return
     if "scheduleEntries" in campaign:
         import console_schedule_entries
-        return console_schedule_entries.reconcile(slug, store, call=call)
+        if doc is not None and not console_schedule_entries.jobs_match(slug, campaign, call(["list", "--all", "--json"]).get("jobs", [])):
+            # A streamed/listed candidate is only a hint. Recheck live before
+            # any scheduler mutation, including when a deletion raced the scan.
+            campaign = store.get("campaigns", slug)
+            if not campaign or campaign.get("deleted"):
+                return
+        return console_schedule_entries.reconcile(slug, store, call=call, doc=campaign)
     name = job_name(slug, campaign)
     expression = cron_expression(campaign["schedule"])
     jobs = call(["list", "--all", "--json"]).get("jobs", [])
@@ -551,7 +572,7 @@ def set_run_timeout(slug, store, seconds):
                        "currentDocument": {"exists": True}}]})
 
 
-def sync_run_timeouts(store):
+def sync_run_timeouts(store, raw=None, slugs=None):
     """Give every console campaign the job timeout its group count needs.
 
     A campaign's run takes longer the more groups it posts to, and groups are
@@ -566,13 +587,13 @@ def sync_run_timeouts(store):
 
     Lowering is as safe as raising: the gateway reads a job's timeout when a run
     starts, so an edit never shortens a run already in progress."""
-    raw = {collection: store.list(collection) for collection in config.COLLECTIONS}
+    raw = raw if raw is not None else {collection: store.list(collection) for collection in config.COLLECTIONS}
     membership, enabled, undecodable = config.assemble(raw)
     clean, _ = config.quarantine(membership, undecodable)
     changed = []
     for slug, fields in raw["campaigns"]:
         doc = config.decode_fields(fields)
-        if doc.get("kind") != "console" or doc.get("deleted"):
+        if doc.get("kind") != "console" or doc.get("deleted") or slugs is not None and slug not in slugs:
             continue
         daily, weekly = promo_membership.groups_for_promo(clean, slug)
         count = len(daily) + len(weekly)
@@ -594,6 +615,7 @@ def sync_run_timeouts(store):
         if doc.get("timeoutSeconds") == wanted:
             continue
         set_run_timeout(slug, store, wanted)
+        fields.update(config.encode_fields({"timeoutSeconds": wanted}))
         sys.stderr.write("[console-campaign] run timeout for %s: %s -> %d s (%d groups)\n"
                          % (slug, doc.get("timeoutSeconds"), wanted, count))
         changed.append((slug, doc.get("timeoutSeconds"), wanted))
@@ -885,6 +907,11 @@ def with_side_channels(whatsapp, sides, slug, campaign, membership, day, paths, 
         except Exception as exc:  # One channel's fault must never cost another's run.
             sys.stderr.write("[%s] %s: run failed: %s: %s\n" % (name, slug, type(exc).__name__, exc))
             results[name] = 1
+        if results.get(name):
+            import delivery_receipts
+            # Target receipts carry detailed counts when a send was attempted.
+            # This fallback also covers a signed-out line or a driver exception.
+            delivery_receipts.channel(name, exitCode=1)
     if dry:
         code = whatsapp()
         for name, post in sides:

@@ -11,6 +11,8 @@ test('parseRequest accepts the three operations and refuses everything else', ()
   assert.deepEqual(parseRequest({ op: 'status', statePath: '/v/state.json' }),
     { op: 'status', statePath: '/v/state.json', screenshotDir: null, facebookUrl: 'https://www.facebook.com' });
   assert.equal(parseRequest({ op: 'groups', statePath: '/v/s.json' }).limit, 500);
+  assert.equal(parseRequest({ op: 'verify', statePath: '/v/s.json', groupId: 'business.789' }).op, 'verify');
+  usage({ op: 'verify', statePath: '/v/s.json', groupId: '../private' });
   const post = parseRequest({ op: 'post', statePath: '/v/s.json', groupId: 'harare.cars', text: 'Sale',
     images: [{ path: '/v/a.jpg', contentType: 'image/jpeg', filename: 'a.jpg' }], dryRun: true });
   assert.equal(post.groupId, 'harare.cars');

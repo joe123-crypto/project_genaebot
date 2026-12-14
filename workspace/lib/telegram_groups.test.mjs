@@ -108,6 +108,7 @@ test("errors are sorted into what the caller does next", () => {
   assert.equal(classify(rpc("PHONE_CODE_INVALID")).message, "That code is not right.");
   assert.equal(classify(rpc("API_ID_PUBLISHED_FLOOD")).kind, "usage");
   assert.equal(classify(new Error("socket hang up"), { sending: true }).kind, "uncertain");
+  assert.equal(classify(new Error("Cannot read properties of undefined (reading 'messageEmpty')"), { sending: true }).kind, "uncertain");
   assert.equal(classify(new Error("socket hang up")).kind, "usage");
 });
 

@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 export function fakeFacebook() {
 const posts = [];
 const composer = (pending) => `
+<button>Joined</button>
 <div role="button" tabindex="0" id="open">Write something...</div>
 <script>
 document.getElementById("open").onclick = () => {

@@ -44,6 +44,21 @@ export function patchWhatsAppGroupDiscovery(source) {
   return `${marker}\nimport { createWhatsAppGroupDiscovery as genaieCreateWhatsAppGroupDiscovery } from ${JSON.stringify(DISCOVERY_HELPER)};\n` + source;
 }
 
+export function patchWhatsAppDecryptionAudit(source) {
+  const marker = '// GENAIE_WHATSAPP_DECRYPTION_AUDIT_V1';
+  if (source.includes(marker)) return source;
+  const changes = [
+    ['\tconst controller = new WhatsAppConnectionController({', '\tconst genaieDecryption = genaieCreateDecryptionAudit({ accountId: account.accountId });\n', false],
+    ['\t\t\t\t\tcreateListener: async ({ sock, connection: connectionLocal }) => {', '\n\t\t\t\t\t\tgenaieDecryption.start(sock);', true],
+    ['\t\t\tconst reason = await controller.waitForClose().finally(() => {', '\n\t\t\t\tgenaieDecryption.stop();', true],
+    ['\t\tstatusController.markStopped();', '\t\tgenaieDecryption.stop();\n', false],
+  ];
+  for (const [anchor] of changes) if (source.split(anchor).length !== 2) throw new Error('WhatsApp decryption observer contract changed');
+  for (const [anchor, addition, after] of changes) source = source.replace(anchor, after ? anchor + addition : addition + anchor);
+  return marker + '\nimport { createDecryptionAudit as genaieCreateDecryptionAudit } from ' +
+    JSON.stringify(new URL('./whatsapp-decryption-audit.mjs', import.meta.url).href) + ';\n' + source;
+}
+
 export function patchWhatsAppGroupActivity(source) {
   const marker = '// GENAIE_WHATSAPP_GROUP_ACTIVITY_V1';
   if (source.includes(marker)) return source;
@@ -313,6 +328,10 @@ registerHooks({
     let patched = patch(source);
     if (socketModule && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0') patched = patchWhatsAppWebVersion(patched);
     if (patch === patchWhatsAppMonitor) patched = patchWhatsAppRecoveryHints(patchWhatsAppHealthAudit(patched));
+    if (patch === patchWhatsAppMonitor && process.env.GENAIE_WHATSAPP_HEALTH_AUDIT !== '0') {
+      try { patched = patchWhatsAppDecryptionAudit(patched); }
+      catch { console.warn('[whatsapp-health] decryption observer unavailable; review adapter compatibility'); }
+    }
     if (patch === patchWhatsAppMonitor && process.env.GENAIE_GROUP_ACTIVITY !== '0') {
       try { patched = patchWhatsAppGroupActivity(patched); }
       catch { console.warn('[whatsapp-activity] collection integration unavailable; review adapter compatibility'); }
