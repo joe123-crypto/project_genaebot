@@ -11,7 +11,7 @@ SPEC.loader.exec_module(PATCH)
 
 
 class SkillMaintenanceTests(unittest.TestCase):
-    def test_system_projection_keeps_public_identity_and_schedule_but_uses_maintenance(self):
+    def test_system_projection_keeps_public_ownership_and_schedule(self):
         source = '''function* resolveSkillCollectionReviewMonitorSpecs(cfg) {
 \tfor (const agentId of listAgentIds(cfg)) {
 \t\tconst configuredEligibility = true;
@@ -29,13 +29,14 @@ if(JSON.stringify(cfg)!==before)throw Error("changed public config");console.log
         rows = json.loads(subprocess.check_output(["node", "-e", script], text=True))
         self.assertEqual([row["agentId"] for row in rows], ["main", "public"])
         public = rows[1]["input"]
-        self.assertEqual(public["agentId"], "public-maintenance")
+        self.assertEqual(public["agentId"], "public")
         self.assertEqual(public["declarationKey"], "skill-collection-review:public")
         self.assertEqual(public["schedule"], {"kind": "every", "everyMs": 604800000, "anchorMs": "public"})
 
     def test_execution_root_follows_review_owner_and_patch_fails_closed(self):
-        updated = PATCH.transform(PATCH.EXECUTION_ROOT, "runtime")
+        updated = PATCH.transform(PATCH.CONTEXT + '\n' + PATCH.EXECUTION_ROOT, "runtime")
         self.assertIn("resolveWorkshopSkillsDir(runtimeConfig, reviewAgentId)", updated)
+        self.assertIn('resolveCronAgent("public-maintenance")', updated)
         self.assertEqual(PATCH.transform(updated, "runtime"), updated)
         for source in ["different", PATCH.EXECUTION_ROOT * 2]:
             with self.assertRaises(ValueError):

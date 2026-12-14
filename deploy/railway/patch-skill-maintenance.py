@@ -7,15 +7,15 @@ from pathlib import Path
 VERSION = "2026.9.9"
 MARKER = "// Genaie: public skill maintenance context (OpenClaw 2026.9.9)"
 LOOP = '\tfor (const agentId of listAgentIds(cfg)) {\n\t\tconst configuredEligibility ='
-LOOP_REPLACEMENT = '\tfor (const agentId of listAgentIds(cfg)) {\n\t\tif (agentId === "public-maintenance" && cfg.agents?.entries?.public) continue;\n\t\tconst reviewRunner = agentId === "public" && cfg.agents?.entries?.["public-maintenance"] ? "public-maintenance" : agentId;\n\t\tconst configuredEligibility ='
-AGENT = '\t\t\t\tagentId,\n\t\t\t\tenabled,\n\t\t\t\tschedule: {'
-AGENT_REPLACEMENT = AGENT.replace('agentId,', 'agentId: reviewRunner,', 1)
+LOOP_REPLACEMENT = '\tfor (const agentId of listAgentIds(cfg)) {\n\t\tif (agentId === "public-maintenance" && cfg.agents?.entries?.public) continue;\n\t\tconst configuredEligibility ='
+CONTEXT = '\t\t\tconst { job } = request;\n\t\t\tconst { agentId, cfg: runtimeConfig } = resolveCronAgent(job.agentId);\n\t\t\tconst sessionKey = resolveCronSessionTargetSessionKey(job.sessionTarget) ?? `cron:${job.id}`;\n\t\t\tconst reviewAgentId = skillCollectionReviewMonitorAgentId(job);'
+CONTEXT_REPLACEMENT = '\t\t\tconst { job } = request;\n\t\t\tconst reviewAgentId = skillCollectionReviewMonitorAgentId(job);\n\t\t\tconst ownerContext = resolveCronAgent(job.agentId);\n\t\t\tconst { agentId, cfg: runtimeConfig } = reviewAgentId === "public" && ownerContext.cfg.agents?.entries?.["public-maintenance"] ? resolveCronAgent("public-maintenance") : ownerContext;\n\t\t\tconst sessionKey = resolveCronSessionTargetSessionKey(job.sessionTarget) ?? `cron:${job.id}`;'
 EXECUTION_ROOT = 'const executionRoot = reviewAgentId ? resolveWorkshopSkillsDir(runtimeConfig, agentId) : void 0;'
 ROOT_REPLACEMENT = EXECUTION_ROOT.replace('runtimeConfig, agentId', 'runtimeConfig, reviewAgentId')
 
 
 def transform(source, kind):
-    changes = [(LOOP, LOOP_REPLACEMENT), (AGENT, AGENT_REPLACEMENT)] if kind == "monitor" else [(EXECUTION_ROOT, ROOT_REPLACEMENT)]
+    changes = [(LOOP, LOOP_REPLACEMENT)] if kind == "monitor" else [(CONTEXT, CONTEXT_REPLACEMENT), (EXECUTION_ROOT, ROOT_REPLACEMENT)]
     if MARKER in source:
         if any(source.count(after) != 1 or before in source for before, after in changes):
             raise ValueError("skill maintenance patch marker does not match its scope")

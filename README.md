@@ -2427,8 +2427,8 @@ and later recovery without changing transport, credentials or encryption.
 
 Boot creates a separate `public-maintenance` context scoped to the public agent's
 `workshop-skills` directory. A version-checked runtime patch selects that context
-through the system-owned monitor's canonical projection, preserving its declaration,
-identity and weekly schedule. Its execution root stays the public skill directory.
+at the system-owned monitor's execution boundary, preserving its public ownership,
+declaration, identity and weekly schedule. Its execution root stays the public skill directory.
 No ordinary cron mutation or manual run occurs. Public-facing permissions stay restricted.
 
 Read-only account polling caches pending-deletion badges for 60 seconds and
