@@ -16,6 +16,7 @@ test('installed public review keeps system ownership and uses the scoped mainten
   const run = new Function('cfg', `
     const resolveHeartbeatSchedulerSeed = () => 'fixture';
     const partitionSystemMonitors = () => ({retained: new Map()});
+    const skillCollectionReviewMonitorAgentId = job => job.declarationKey?.slice(24);
     const resolveSkillWorkshopConfig = () => ({autonomous:{mode:'auto'}});
     const getCurrentPluginMetadataSnapshot = () => [];
     const listAgentIds = cfg => Object.keys(cfg.agents.entries);
