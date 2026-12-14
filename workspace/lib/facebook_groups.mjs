@@ -203,7 +203,7 @@ async function listGroups(page, request, checkSession) {
   return groupsFromLinks([...links].map(([href, text]) => ({ href, text })), request.facebookUrl).slice(0, request.limit);
 }
 
-async function post(page, request, checkSession) {
+export async function post(page, request, checkSession) {
   const groupUrl = `${request.facebookUrl}/groups/${encodeURIComponent(request.groupId)}/`;
   await page.goto(groupUrl, { waitUntil: "domcontentloaded" });
   await checkSession();
@@ -259,14 +259,18 @@ async function post(page, request, checkSession) {
     return { status: "dry-run", groupUrl, screenshot: await screenshot(page, request.screenshotDir, `dry-run-${request.groupId}`) };
   }
 
-  await postButton.click();
-  await dialog.waitFor({ state: "detached", timeout: 90000 }).catch(async () => {
+  try {
+    await postButton.click();
+    await dialog.waitFor({ state: "detached", timeout: 90000 }).catch(async () => {
     await checkSession();
     throw new DriverError("uncertain", "The post box did not close after clicking Post; the post may or may not have gone out.");
-  });
-  await checkSession();
-  const pending = await page.getByText(PENDING_TEXT).first().waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false);
-  return { status: pending ? "pending" : "posted", groupUrl };
+    });
+    await checkSession();
+    const pending = await page.getByText(PENDING_TEXT).first().waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false);
+    return { status: pending ? "pending" : "posted", groupUrl };
+  } catch {
+    throw new DriverError("uncertain", "The post attempt ended without confirmation; check the group before any manual resend.");
+  }
 }
 
 function uploadState(dialog) {

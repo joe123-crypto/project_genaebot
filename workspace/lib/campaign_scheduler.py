@@ -26,9 +26,6 @@ def run(store, *, slugs=None, full=False, timeouts=False, call=None):
             wanted.update(slug for slug, doc in docs.items() if doc.get("kind") == "console")
             wanted.update(deletions)
         jobs = call(["list", "--all", "--json"]).get("jobs", [])
-        if full:
-            import public_maintenance
-            public_maintenance.reconcile(jobs, call, getattr(store, "env", None))
         for slug in sorted(wanted):
             try:
                 doc = docs.get(slug) if raw is not None else store.get("campaigns", slug)

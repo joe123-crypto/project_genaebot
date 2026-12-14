@@ -12,6 +12,26 @@ import uuid
 RUN_ENV = "GENAIE_DELIVERY_RUN_ID"
 
 
+def process_start(pid):
+    try:
+        return Path("/proc/%d/stat" % pid).read_text().rsplit(") ", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def owner_alive(owner):
+    pid = owner.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return owner.get("start") is None or process_start(pid) == owner["start"]
+
+
 def path(env=None):
     env = os.environ if env is None else env
     return Path(env.get("OPENCLAW_STATE_DIR") or "/home/joseph/.openclaw") / "runtime/delivery-receipts.sqlite"
@@ -82,15 +102,18 @@ def execute(slug, entry, callback, *, argv=None, env=None):
             return callback()
         except operator_config.ConfigUnavailable as exc:
             with database(env) as db:
+                previous = db.execute("SELECT metadata FROM runs WHERE id=?", (env[RUN_ENV],)).fetchone()
+                details = {**json.loads(previous[0] if previous else "{}"), **exc.metadata}
                 db.execute("UPDATE runs SET error=?,metadata=? WHERE id=?",
-                           (str(exc), json.dumps(exc.metadata), env[RUN_ENV]))
+                           (str(exc), json.dumps(details), env[RUN_ENV]))
             sys.stderr.write("CAMPAIGN_FAILURE " + json.dumps({"error": str(exc), **exc.metadata}) + "\n")
             return 1
     run_id = uuid.uuid4().hex
     env[RUN_ENV] = run_id
     try:
         with database(env) as db:
-            db.execute("INSERT INTO runs VALUES(?,?,?,?,NULL,'running',NULL,NULL,'{}')", (run_id, slug, entry, time.time()))
+            owner = {"pid": os.getpid(), "start": process_start(os.getpid())}
+            db.execute("INSERT INTO runs VALUES(?,?,?,?,NULL,'running',NULL,NULL,?)", (run_id, slug, entry, time.time(), json.dumps({"_owner": owner})))
         error, metadata = None, {}
         try:
             with firestore_usage.scope("campaign"):
@@ -105,6 +128,7 @@ def execute(slug, entry, callback, *, argv=None, env=None):
             if inherited:
                 error = error or inherited[0]
                 metadata = {**json.loads(inherited[1] or "{}"), **metadata}
+            metadata.pop("_owner", None)
             channels = totals(db, run_id)
             confirmed = sum(item.get("confirmed", 0) for item in channels.values())
             incomplete = sum(sum(item.get(key, 0) for key in ("failed", "uncertain", "deferred", "pendingApproval")) for item in channels.values())
@@ -129,6 +153,14 @@ def recent(env=None, limit=20):
             item = dict(row)
             item["metadata"] = json.loads(item["metadata"])
             item["channels"] = totals(db, item["id"])
+            owner = item["metadata"].pop("_owner", None)
+            if item["status"] == "running" and owner and not owner_alive(owner):
+                item["status"] = "partial" if any(channel.get("confirmed") for channel in item["channels"].values()) else "failed"
+                item["code"], item["finished"] = 1, time.time()
+                item["error"] = "Run interrupted; unconfirmed deliveries require review."
+                item["metadata"]["interrupted"] = True
+                db.execute("UPDATE runs SET status=?,code=?,finished=?,error=?,metadata=? WHERE id=? AND status='running'",
+                           (item["status"], 1, item["finished"], item["error"], json.dumps(item["metadata"]), item["id"]))
             for key in ("started", "finished"):
                 item[key] = dt.datetime.fromtimestamp(item[key], dt.timezone.utc).isoformat() if item[key] else None
             rows.append(item)
@@ -142,15 +174,32 @@ def reviews(env=None):
     env = os.environ if env is None else env
     root = Path(env.get("OPENCLAW_STATE_DIR") or "/home/joseph/.openclaw")
     directories = {root / "runtime/cron-state", Path(operator_config.state_dir(env)) / "runtime/cron-state"}
-    rows = []
+    rows = {}
     for directory in directories:
         for file in directory.glob("*/telegram-state.json"):
             try:
                 state = channel_delivery_state.migrate(json.loads(file.read_text()), file.with_name("telegram-log.jsonl"))
                 for group, item in state.get("deliveries", {}).items():
                     if item.get("outcome") == "uncertain":
-                        rows.append({"campaignJob": file.parent.name, "channel": "telegram", "group": group,
-                                     "day": item.get("day"), "outcome": "uncertain"})
+                        rows[(file.parent.name, group, item.get("day"))] = {"campaignJob": file.parent.name, "channel": "telegram", "group": group,
+                                     "day": item.get("day"), "outcome": "uncertain"}
+                # Daily duplicate barriers roll over; that cannot resolve an
+                # older uncertain send. Its durable log remains reviewable.
+                log = file.with_name("telegram-log.jsonl")
+                if log.exists():
+                    from zoneinfo import ZoneInfo
+                    for text in log.read_text().splitlines():
+                        try:
+                            item = json.loads(text)
+                            if item.get("outcome") != "uncertain":
+                                continue
+                            day = dt.datetime.fromisoformat(item["at"].replace("Z", "+00:00")).astimezone(ZoneInfo("Africa/Harare")).date().isoformat()
+                            group = item["group"]
+                            rows[(file.parent.name, group, day)] = {"campaignJob": file.parent.name,
+                                "channel": "telegram", "group": group, "day": day, "outcome": "uncertain",
+                                "messageIds": item.get("messageIds") or []}
+                        except (ValueError, KeyError, TypeError):
+                            continue
             except (OSError, ValueError):
                 continue
-    return rows[:100]
+    return sorted(rows.values(), key=lambda row: row.get("day") or "", reverse=True)[:100]

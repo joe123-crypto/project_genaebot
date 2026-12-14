@@ -107,6 +107,8 @@ RUN python3 /usr/local/bin/patch-worker-idle.py /usr/local/lib/node_modules/open
 
 COPY deploy/railway/patch-history-idle.py /usr/local/bin/patch-history-idle.py
 RUN python3 /usr/local/bin/patch-history-idle.py /usr/local/lib/node_modules/openclaw
+COPY deploy/railway/patch-skill-maintenance.py /usr/local/bin/patch-skill-maintenance.py
+RUN python3 /usr/local/bin/patch-skill-maintenance.py /usr/local/lib/node_modules/openclaw
 
 # The reusable client is opt-in: its speedup retains SDK memory during send gaps.
 # Keep the transient CLI default until campaign billing proves a win.

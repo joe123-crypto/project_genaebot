@@ -32,8 +32,10 @@ def migrate(state, log_path):
     return result
 
 
-def record(path, log_path, key, day, outcome, message_ids=None):
+def record(path, log_path, key, day, outcome, message_ids=None, *, reserve=False):
     def update(current):
+        if reserve and (current.get("sent") or {}).get(key) == str(day):
+            return False
         state = migrate(current, log_path)
         state["sent"] = {name: value for name, value in (state.get("sent") or {}).items() if value == str(day)}
         state["sent"][key] = str(day)
@@ -42,6 +44,17 @@ def record(path, log_path, key, day, outcome, message_ids=None):
                                     "messageIds": message_ids or []}
         current.clear()
         current.update(state)
+        return True
+    return json_store.locked_update_json(str(path), update, default={})
+
+
+def failed(path, key, day):
+    """Release only a provably rejected send; unknown sends keep their barrier."""
+    def update(current):
+        if (current.get("sent") or {}).get(key) != str(day):
+            return False
+        current["sent"].pop(key, None)
+        current.setdefault("deliveries", {})[key] = {"day": str(day), "outcome": "failed", "messageIds": []}
         return True
     return json_store.locked_update_json(str(path), update, default={})
 

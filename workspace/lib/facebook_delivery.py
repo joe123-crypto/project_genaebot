@@ -44,6 +44,7 @@ import time
 import facebook_lines
 import promo_membership
 import facebook_target_holds
+import channel_delivery_state
 
 DRIVER = Path(__file__).resolve().parent / "facebook_groups.mjs"
 DRIVER_TIMEOUT_SECONDS = 300
@@ -147,8 +148,12 @@ def call_driver(request, env=None, timeout=DRIVER_TIMEOUT_SECONDS):
     except subprocess.TimeoutExpired:
         # The browser was killed mid-step: if that step was Post, it may exist.
         return {"ok": False, "kind": "uncertain", "error": "The browser did not finish within %d s." % timeout}
-    except (OSError, ValueError, IndexError) as exc:
-        return {"ok": False, "kind": "usage", "error": "The Facebook driver could not run (%s)." % type(exc).__name__}
+    except (ValueError, IndexError) as exc:
+        return {"ok": False, "kind": "uncertain" if request.get("op") == "post" else "usage",
+                "error": "The Facebook driver returned no usable confirmation (%s)." % type(exc).__name__}
+    except OSError as exc:
+        return {"ok": False, "kind": "uncertain" if request.get("op") == "post" else "usage",
+                "error": "The Facebook driver could not finish (%s)." % type(exc).__name__}
 
 
 class LineLedger:
@@ -263,13 +268,10 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
             with (Path(state_dir) / LOG_FILE).open("a") as handle:
                 handle.write(json.dumps(dict(entry, at=facebook_lines.stamp(now()), campaign=slug)) + "\n")
 
-    def mark_sent(key):
+    def mark_sent(key, outcome):
         with state_lock:
             sent[key] = str(day)
-            state["sent"] = {k: v for k, v in sent.items() if v == str(day)}
-            tmp = state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state))
-            os.replace(tmp, state_path)
+            channel_delivery_state.record(state_path, Path(state_dir) / LOG_FILE, key, day, outcome)
 
     def post_line(line, keys):
         if not facebook_lines.signed_in(line, env):
@@ -289,15 +291,27 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                     out.write("[facebook] %s: %s reached its %d posts today; stopping.\n" % (slug, line, daily_limit(env)))
                     return
                 ledger.wait_gap(day, rng.uniform(*gap_bounds(env)))
-                answer = driver({"op": "post", "statePath": str(facebook_lines.session_path(line, env)),
+                request = {"op": "post", "statePath": str(facebook_lines.session_path(line, env)),
                                  "screenshotDir": str(facebook_lines.line_dir(line, env) / "screenshots"),
-                                 "groupId": facebook_lines.group_id(key), "text": caption(key), "images": images}, env)
+                                 "groupId": facebook_lines.group_id(key), "text": caption(key), "images": images}
+                if not channel_delivery_state.record(state_path, Path(state_dir) / LOG_FILE, key, day, "uncertain", reserve=True):
+                    continue
+                import delivery_receipts
+                delivery_receipts.target("facebook", key, "uncertain", env=env)
+                try:
+                    answer = driver(request, env)
+                except Exception:
+                    answer = {"ok": False, "kind": "uncertain", "error": "Facebook send stopped without a delivery confirmation."}
                 outcome = answer["result"]["status"] if answer.get("ok") else answer.get("kind", "page")
+                if outcome not in (*SENT, "session", "blocked", "usage", "page"):
+                    outcome = "uncertain"
                 if outcome == "page" and "No post box" in (answer.get("error") or ""):
                     facebook_target_holds.update(line, key, reason="No post box was found. Verify the group address, membership and posting permissions before resuming.", env=env)
                 if outcome in SENT:
                     ledger.record(day)
-                    mark_sent(key)
+                    mark_sent(key, outcome)
+                else:
+                    channel_delivery_state.failed(state_path, key, day)
             log({"line": line, "group": key, "outcome": outcome, "error": answer.get("error"),
                  "screenshot": answer.get("screenshot")})
             if outcome in ("posted", "pending"):

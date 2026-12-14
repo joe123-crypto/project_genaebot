@@ -2426,9 +2426,19 @@ relink actions. Passive hashed message-key diagnostics correlate decryption fail
 and later recovery without changing transport, credentials or encryption.
 
 Boot creates a separate `public-maintenance` context scoped to the public agent's
-`workshop-skills` directory. Reconciliation moves the existing weekly skill review
-to it without running it or changing its schedule. Public-facing permissions stay
-restricted.
+`workshop-skills` directory. A version-checked runtime patch selects that context
+through the system-owned monitor's canonical projection, preserving its declaration,
+identity and weekly schedule. Its execution root stays the public skill directory.
+No ordinary cron mutation or manual run occurs. Public-facing permissions stay restricted.
+
+Read-only account polling caches pending-deletion badges for 60 seconds and
+invalidates them on account actions; live connection status and every mutation's
+retirement checks stay fresh. Uncertain Telegram log records remain visible after daily
+duplicate barriers roll over, without changing those barriers or resending.
+Facebook and Telegram persist an atomic uncertain-send barrier before calling the
+transport. Only a definite refusal releases it. A lost process or unusable reply
+cannot make the next normal entry repeat that send. Receipts detect dead process
+owners and preserve confirmed counts alongside unconfirmed targets.
 
 Roll out the bot before console batching/reporting using existing release checks.
 Keep billing disabled and retain volume diagnostics and delivery barriers on code

@@ -1945,3 +1945,16 @@ the existing one-hour cooldown. Validate held Facebook destinations with
 lines with the operator's phone. Preserve delivery barriers and diagnostics during
 rollback. Compare Google usage and local counters over a complete Pacific quota day;
 do not claim the read-budget targets are met from unit tests or a partial day.
+
+Channels polling caches only pending-deletion badges for sixty seconds, with
+invalidation on account actions. Connection state remains live and mutations
+still check current retirement barriers. Historical uncertain Telegram log records
+remain reviewable after daily state rollover. The public skill review is system-owned;
+ordinary cron clients cannot edit it. A pinned, checked runtime patch selects
+`public-maintenance` through the canonical monitor projection, keeping its original
+declaration and schedule and rooting its tools in the public skill directory. It
+also suppresses an extra review monitor for the maintenance context itself.
+Side-channel duplicate barriers are written before transport submission. An
+interrupted run is reconciled locally to partial/failure with confirmed and
+uncertain results retained; it is never replayed. Empty Telegram responses retain
+available message IDs and are not treated as confirmed delivery.

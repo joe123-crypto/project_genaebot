@@ -413,7 +413,7 @@ def cron_expression(schedule):
 CRON_OPTIONS = {
     "add": {"--command-argv", "--command-cwd", "--cron", "--disabled", "--exact", "--json",
             "--name", "--no-deliver", "--session", "--timeout-seconds", "--tz"},
-    "edit": {"--agent", "--command-argv", "--command-cwd", "--cron", "--disable", "--enable", "--exact",
+    "edit": {"--command-argv", "--command-cwd", "--cron", "--disable", "--enable", "--exact",
              "--failure-alert", "--failure-alert-after", "--failure-alert-channel",
              "--failure-alert-cooldown", "--failure-alert-to", "--name", "--no-deliver",
              "--session", "--timeout-seconds", "--tz"},

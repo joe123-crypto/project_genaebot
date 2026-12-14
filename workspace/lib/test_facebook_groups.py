@@ -231,6 +231,19 @@ class DeliveryTests(Volume):
         self.assertEqual([c["groupId"] for c in self.calls], ["111"])
         self.assertIn("reached its 1 posts today", out)
 
+    def test_barrier_precedes_transport_and_does_not_replay_after_interruption(self):
+        m = membership(groups={"111@facebook": {"account": "fb-shop", "promos": ["sale"]}})
+        def interrupted(request, env):
+            row = json.loads((self.state / facebook_delivery.STATE_FILE).read_text())
+            self.assertEqual(row["deliveries"]["111@facebook"]["outcome"], "uncertain")
+            self.calls.append(request)
+            raise RuntimeError("transport disappeared after submission")
+        self.driver = interrupted
+        self.assertEqual(self.deliver(m)[0], 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.deliver(m)[0], 0)
+        self.assertEqual(len(self.calls), 1)
+
     def test_session_error_signs_the_line_out_and_stops(self):
         self.answers["111"] = {"ok": False, "kind": "session", "error": "log in"}
         code, out = self.deliver()

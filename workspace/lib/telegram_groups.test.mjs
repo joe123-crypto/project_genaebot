@@ -162,6 +162,13 @@ const request = (extra = {}) => parseRequest({ op: "post", session: "s", peer: {
   text: "*Sale* {link}", images: [], ...extra });
 const image = (n) => ({ path: `/pics/${n}.jpg`, contentType: "image/jpeg", filename: `${n}.jpg` });
 
+test("messageEmpty retains available identifiers without confirming or retrying the send", async () => {
+  const lib = fakeLib({ sendMediaGroup: [{ id: 31 }, { _: 'messageEmpty', id: 32 }] });
+  await assert.rejects(post(new lib.TelegramClient({}), lib, request({ images: [image(1), image(2)] })),
+    error => error.kind === 'uncertain' && JSON.stringify(error.messageIds) === '[31,32]');
+  assert.equal(lib.calls.filter(([name]) => name === 'sendMediaGroup').length, 1);
+});
+
 test("a post with one picture carries its caption; several go as an album", async () => {
   let lib = fakeLib();
   let result = await post(new lib.TelegramClient({}), lib, request({ images: [image(1)] }));
