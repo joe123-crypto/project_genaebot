@@ -2430,6 +2430,12 @@ Boot creates a separate `public-maintenance` context scoped to the public agent'
 to it without running it or changing its schedule. Public-facing permissions stay
 restricted.
 
+Read-only account polling caches pending-deletion badges for 60 seconds and
+invalidates them on account actions; live connection status and every mutation's
+retirement checks stay fresh. Maintenance discovery explicitly queries the public
+agent's job scope. Uncertain Telegram log records remain visible after daily
+duplicate barriers roll over, without changing those barriers or resending.
+
 Roll out the bot before console batching/reporting using existing release checks.
 Keep billing disabled and retain volume diagnostics and delivery barriers on code
 rollback. Validate unchanged schedules and connected lines without smoke-test ads.

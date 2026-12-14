@@ -53,6 +53,17 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(state.suppressed(file, "chat-b", "2026-12-13"))
         self.assertEqual(json.loads(file.read_text())["deliveries"]["chat-c"]["messageIds"], [32])
 
+    def test_daily_rollover_does_not_hide_an_older_uncertain_send(self):
+        folder = Path(self.directory.name) / "runtime/firestore/runtime/cron-state/demo"
+        folder.mkdir(parents=True)
+        file = folder / "telegram-state.json"
+        file.write_text(json.dumps({"sent": {"other-chat": "2026-12-14"}}))
+        file.with_name("telegram-log.jsonl").write_text(json.dumps({"group": "chat-a", "at": "2026-12-13T12:00:00Z", "outcome": "uncertain", "messageIds": [31]}) + '\n')
+        before = file.read_bytes()
+        rows = receipts.reviews(self.env)
+        self.assertTrue(any(row["group"] == "chat-a" and row["day"] == "2026-12-13" and row["messageIds"] == [31] for row in rows))
+        self.assertEqual(file.read_bytes(), before)
+
 
 if __name__ == '__main__':
     unittest.main()

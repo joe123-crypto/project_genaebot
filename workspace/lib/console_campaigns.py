@@ -417,7 +417,7 @@ CRON_OPTIONS = {
              "--failure-alert", "--failure-alert-after", "--failure-alert-channel",
              "--failure-alert-cooldown", "--failure-alert-to", "--name", "--no-deliver",
              "--session", "--timeout-seconds", "--tz"},
-    "list": {"--all", "--json"},
+    "list": {"--agent", "--all", "--json"},
     "rm": set(),
 }
 

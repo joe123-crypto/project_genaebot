@@ -18,6 +18,8 @@ class AccountControls:
         self.response_timeout = response_timeout
         self.lock = threading.Lock()
         self.process = None
+        self.pending_rows = None
+        self.pending_at = 0
 
     def close(self):
         process, self.process = self.process, None
@@ -38,7 +40,18 @@ class AccountControls:
             import line_deletion
             from operator_writer import WriteRefused
             try:
-                payload = line_deletion.control(request, self.exchange)
+                if request.get("action") == "list" and os.environ.get("GENAIE_LINE_DELETION") == "1":
+                    # Connection state stays live. Only read-only deletion
+                    # badges are cached; every action still reads its barrier.
+                    if self.pending_rows is None or time.monotonic() - self.pending_at >= 60:
+                        from console_campaigns import Store
+                        self.pending_rows = line_deletion.pending_operations(Store(os.environ))
+                        self.pending_at = time.monotonic()
+                    payload = line_deletion.pending_accounts(self.exchange(request), records=self.pending_rows)
+                else:
+                    if request.get("action") != "link-status":
+                        self.pending_rows = None
+                    payload = line_deletion.control(request, self.exchange)
                 return 200, json.dumps(payload).encode()
             except WriteRefused as error:
                 return error.status, json.dumps({"error": str(error)}).encode()

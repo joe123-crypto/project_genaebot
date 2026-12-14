@@ -202,11 +202,15 @@ def delete(account, actor, store, gateway, env=None):
         return result(account, operation)
 
 
-def pending_accounts(payload, store):
-    rows = {row["id"]: row for row in payload["accounts"]}
+def pending_operations(store):
     where = {"fieldFilter": {"field": {"fieldPath": "stage"}, "op": "IN",
                              "value": config.encode_value(["accepted", "unlinked", "configured"])}}
-    for account, fields in store.list("line_deletions", where):
+    return store.list("line_deletions", where)
+
+
+def pending_accounts(payload, store=None, *, records=None):
+    rows = {row["id"]: row for row in payload["accounts"]}
+    for account, fields in pending_operations(store) if records is None else records:
         operation = config.decode_fields(fields)
         if operation.get("stage") == "complete":
             continue

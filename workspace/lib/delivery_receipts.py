@@ -142,15 +142,32 @@ def reviews(env=None):
     env = os.environ if env is None else env
     root = Path(env.get("OPENCLAW_STATE_DIR") or "/home/joseph/.openclaw")
     directories = {root / "runtime/cron-state", Path(operator_config.state_dir(env)) / "runtime/cron-state"}
-    rows = []
+    rows = {}
     for directory in directories:
         for file in directory.glob("*/telegram-state.json"):
             try:
                 state = channel_delivery_state.migrate(json.loads(file.read_text()), file.with_name("telegram-log.jsonl"))
                 for group, item in state.get("deliveries", {}).items():
                     if item.get("outcome") == "uncertain":
-                        rows.append({"campaignJob": file.parent.name, "channel": "telegram", "group": group,
-                                     "day": item.get("day"), "outcome": "uncertain"})
+                        rows[(file.parent.name, group, item.get("day"))] = {"campaignJob": file.parent.name, "channel": "telegram", "group": group,
+                                     "day": item.get("day"), "outcome": "uncertain"}
+                # Daily duplicate barriers roll over; that cannot resolve an
+                # older uncertain send. Its durable log remains reviewable.
+                log = file.with_name("telegram-log.jsonl")
+                if log.exists():
+                    from zoneinfo import ZoneInfo
+                    for text in log.read_text().splitlines():
+                        try:
+                            item = json.loads(text)
+                            if item.get("outcome") != "uncertain":
+                                continue
+                            day = dt.datetime.fromisoformat(item["at"].replace("Z", "+00:00")).astimezone(ZoneInfo("Africa/Harare")).date().isoformat()
+                            group = item["group"]
+                            rows[(file.parent.name, group, day)] = {"campaignJob": file.parent.name,
+                                "channel": "telegram", "group": group, "day": day, "outcome": "uncertain",
+                                "messageIds": item.get("messageIds") or []}
+                        except (ValueError, KeyError, TypeError):
+                            continue
             except (OSError, ValueError):
                 continue
-    return rows[:100]
+    return sorted(rows.values(), key=lambda row: row.get("day") or "", reverse=True)[:100]
