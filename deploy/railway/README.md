@@ -1951,8 +1951,9 @@ invalidation on account actions. Connection state remains live and mutations
 still check current retirement barriers. Historical uncertain Telegram log records
 remain reviewable after daily state rollover. The public skill review is system-owned;
 ordinary cron clients cannot edit it. A pinned, checked runtime patch selects
-`public-maintenance` through the canonical monitor projection, keeping its original
-declaration and schedule and rooting its tools in the public skill directory. It
+`public-maintenance` at execution time. Canonical updates intentionally retain the
+stored public owner; execution uses the scoped maintenance agent while keeping the
+original declaration and schedule and rooting tools in the public skill directory. It
 also suppresses an extra review monitor for the maintenance context itself.
 Side-channel duplicate barriers are written before transport submission. An
 interrupted run is reconciled locally to partial/failure with confirmed and
