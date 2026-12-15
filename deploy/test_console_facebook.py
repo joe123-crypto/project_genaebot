@@ -118,6 +118,20 @@ class ConsoleFacebookTests(unittest.TestCase):
         self.assertTrue(self.call({"op": "remove", "line": "fb-shop"})["removed"])
         self.assertFalse(facebook_lines.has_session("fb-shop", self.env))
 
+    def test_only_the_groups_op_reads_saved_groups_and_campaigns(self):
+        # Home lists these lines on a timer: the list must not read the whole
+        # config tree from Firestore (about 131 documents) each time.
+        callers = []
+        def load(env, **scope):
+            callers.append(CF.firestore_usage._caller.get())
+            return config()
+        with patch.object(CF.operator_config, "load", side_effect=load) as loaded:
+            self.assertEqual(self.call({"op": "lines"})["status"], 200)
+            self.assertEqual(loaded.call_args.kwargs, {"include_groups": False, "include_campaigns": False})
+            self.assertEqual(self.call({"op": "groups", "line": "fb-shop"})["status"], 200)
+            self.assertEqual(loaded.call_args.kwargs, {})
+        self.assertEqual(callers, ["facebook", "facebook"])
+
     def test_a_busy_line_is_refused(self):
         import fcntl
         facebook_lines.save_session("fb-shop", state(), self.env)

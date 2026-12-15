@@ -48,6 +48,7 @@ if LIB_DIR not in sys.path:
 
 import facebook_delivery  # noqa: E402
 import facebook_lines  # noqa: E402
+import firestore_usage  # noqa: E402
 import operator_config  # noqa: E402
 import operator_writer  # noqa: E402
 
@@ -89,10 +90,16 @@ def parse(raw):
     return request
 
 
-def configured(env):
-    """``{line: cfg}`` of Facebook lines and the saved groups, from the live config."""
-    loaded = operator_config.load(env)
-    membership = loaded["membership"]
+def configured(env, groups=False):
+    """``{line: cfg}`` of Facebook lines and the saved groups, from the live config.
+
+    Only the ``groups`` op needs the saved groups (``groups=True``). Every other
+    caller reads settings and lines alone: about 14 documents instead of the
+    whole tree, because Home lists these lines on a timer and Firestore's free
+    tier allows 50,000 document reads a day. Saved groups are read with the
+    campaigns, so a group naming an unknown campaign is quarantined as before."""
+    scope = {} if groups else {"include_groups": False, "include_campaigns": False}
+    membership = operator_config.load(env, **scope)["membership"]
     return facebook_lines.configured_lines(membership), membership.get("groups") or {}
 
 
@@ -178,7 +185,7 @@ def refresh(line, env):
 
 
 def groups(line, env):
-    _, saved = configured(env)
+    _, saved = configured(env, groups=True)
     inventory = facebook_lines.read_inventory(line, env)
     return {"line": line, "refreshedAt": facebook_lines.inventory_refreshed_at(line, env),
             "groups": [{"jid": key, "id": facebook_lines.group_id(key), "name": info.get("name"),
@@ -186,6 +193,7 @@ def groups(line, env):
                        for key, info in sorted(inventory.items(), key=lambda item: (item[1].get("name") or "", item[0]))]}
 
 
+@firestore_usage.scope("facebook")
 def main(stdin=None, stdout=None, env=None):
     env = os.environ if env is None else env
     stdin = stdin or sys.stdin.buffer

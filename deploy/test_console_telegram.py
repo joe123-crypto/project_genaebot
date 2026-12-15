@@ -292,6 +292,20 @@ class ConsoleTelegramTests(unittest.TestCase):
         self.assertEqual((removed["removed"], removed["signedOutOnTelegram"]), (True, True))
         self.assertFalse(telegram_lines.has_session("tg-shop", self.env))
 
+    def test_only_the_groups_op_reads_saved_groups_and_campaigns(self):
+        # Home lists these lines on a timer: the list must not read the whole
+        # config tree from Firestore (about 131 documents) each time.
+        callers = []
+        def load(env, **scope):
+            callers.append(CT.firestore_usage._caller.get())
+            return config()
+        with patch.object(CT.operator_config, "load", side_effect=load) as loaded:
+            self.assertEqual(self.call({"op": "lines"})["status"], 200)
+            self.assertEqual(loaded.call_args.kwargs, {"include_groups": False, "include_campaigns": False})
+            self.assertEqual(self.call({"op": "groups", "line": "tg-shop"})["status"], 200)
+            self.assertEqual(loaded.call_args.kwargs, {})
+        self.assertEqual(callers, ["telegram", "telegram"])
+
     def qr_driver(self, **extra):
         return Driver(qr_start={"ok": True, "result": {"status": "qr_ready", "session": PENDING,
                       "url": "tg://login?token=dGVzdA", "expiresAt": 2000000000000}}, **extra)
