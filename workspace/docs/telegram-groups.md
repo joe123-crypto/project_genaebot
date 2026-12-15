@@ -43,9 +43,10 @@ by `@telegram`. A basic group is `-<id>@telegram` and a supergroup or channel is
 in:
 
 - **Groups and supergroups:** the account is a member, and neither its own restrictions nor the
-  chat's defaults stop it sending messages or links. Campaign captions carry links, so a chat that
-  bans links is left out. Admins are always in. Supergroups that charge Stars per message are left
-  out.
+  chat's defaults stop it sending messages. A chat that disables link previews stays listed:
+  captions retain their URLs, and text sends disable preview cards. The inventory records this
+  permission as `canAddWebPagePreviews`; older entries without it keep previews allowed.
+  Admins are always in. Supergroups that charge Stars per message are left out.
 - **Broadcast channels:** only where the account is the owner or an admin with the right to post.
   Telegram lets no one else publish in a channel. Broadcast groups (gigagroups) are admin-only too.
 - **A chat that takes text but not pictures** is listed with `canSendMedia: false`, and its posts

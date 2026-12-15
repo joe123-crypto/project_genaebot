@@ -266,6 +266,7 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                 ledger.wait_gap(day, rng.uniform(*gap_bounds(env)))
                 request = {"op": "post", "session": session, "peer": chat["peer"], "text": caption(key),
                                  "images": images, "canSendMedia": chat.get("canSendMedia") is not False,
+                                 "canAddWebPagePreviews": chat.get("canAddWebPagePreviews") is not False,
                                  "slowMode": chat.get("slowMode") is True}
                 # Persist the duplicate barrier before crossing the transport
                 # boundary. A killed process cannot safely repeat this send.

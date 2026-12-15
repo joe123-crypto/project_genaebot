@@ -108,6 +108,15 @@ class TelegramLinesTests(Volume):
                                                        now=1_000_000 + telegram_lines.INVENTORY_MAX_AGE_SECONDS + 1), {})
         self.assertEqual(telegram_lines.read_inventory("tg-other", self.env, now=1_000_100), {})
 
+    def test_inventory_preserves_preview_permissions_and_defaults_old_entries(self):
+        telegram_lines.write_inventory("tg-shop", [
+            dict(chat("-1001586155328", "e-commerce Algerien"), canAddWebPagePreviews=False),
+            chat("-1001111", "Legacy"),
+        ], self.env)
+        stored = telegram_lines.read_inventory("tg-shop", self.env)
+        self.assertFalse(stored["-1001586155328@telegram"]["canAddWebPagePreviews"])
+        self.assertTrue(stored["-1001111@telegram"]["canAddWebPagePreviews"])
+
 
 class ValidationTests(unittest.TestCase):
     def test_three_channels_are_valid_together(self):
@@ -142,6 +151,16 @@ class ValidationTests(unittest.TestCase):
 
 
 class RosterTests(Volume):
+    def test_preview_restricted_unsaved_group_is_in_the_roster(self):
+        telegram_lines.save_session("tg-shop", SESSION, 777, self.env)
+        telegram_lines.write_inventory("tg-shop", [dict(
+            chat("-1001586155328", "التجارة الالكترونية | e-commerce Algerien"),
+            canAddWebPagePreviews=False)], self.env)
+        projected, _ = group_roster.resolve(membership(groups={}), self.env)
+        entry = projected["groups"]["-1001586155328@telegram"]
+        self.assertTrue(entry["canPost"])
+        self.assertEqual(entry["name"], "التجارة الالكترونية | e-commerce Algerien")
+
     def test_telegram_chats_need_the_flag_a_session_and_an_inventory(self):
         m = membership()
         self.assertNotIn("-1001111@telegram", group_roster.resolve(m, self.env)[0]["groups"])
@@ -246,6 +265,7 @@ class DeliveryTests(Volume):
         self.assertEqual(self.calls[0]["peer"]["accessHash"], "-5512")
         self.assertTrue(self.calls[0]["text"].startswith("*Big* sale"))  # markup goes to the driver as is
         self.assertEqual([c["canSendMedia"] for c in self.calls], [True, False])
+        self.assertEqual([c["canAddWebPagePreviews"] for c in self.calls], [True, True])
         self.assertGreaterEqual(sum(self.clock.slept), telegram_delivery.DEFAULT_GAP[0])
         self.assertIn("posted Deals", out)
         self.calls.clear()
@@ -339,6 +359,25 @@ class DeliveryTests(Volume):
         m = membership(groups={"-1001111@telegram": {"account": "tg-shop", "promos": ["sale"]}})
         self.deliver(m)
         self.assertEqual([c["slowMode"] for c in self.calls], [True])
+
+    def test_preview_permission_reaches_the_driver_without_changing_the_caption(self):
+        telegram_lines.write_inventory("tg-shop", [dict(
+            chat("-1001111", "Deals"), canAddWebPagePreviews=False)], self.env)
+        m = membership(groups={"-1001111@telegram": {"account": "tg-shop", "promos": ["sale"]}})
+        m["promos"]["sale"]["captions"] = ["*Sale* https://example.test/sale"]
+        code, _ = self.deliver(m)
+        self.assertEqual(code, 0)
+        self.assertEqual([c["canAddWebPagePreviews"] for c in self.calls], [False])
+        self.assertEqual(self.calls[0]["text"], "*Sale* https://example.test/sale")
+
+    def test_legacy_inventory_without_preview_metadata_keeps_previews_allowed(self):
+        path = telegram_lines.line_dir("tg-shop", self.env) / "groups.json"
+        doc = json.loads(path.read_text())
+        for entry in doc["groups"].values():
+            entry.pop("canAddWebPagePreviews", None)
+        path.write_text(json.dumps(doc))
+        self.deliver()
+        self.assertEqual([c["canAddWebPagePreviews"] for c in self.calls], [True, True])
 
     def test_dry_run_and_flag_off_post_nothing(self):
         code, out = self.deliver(argv=["--dry-run"])

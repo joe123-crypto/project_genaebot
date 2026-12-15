@@ -227,6 +227,7 @@ def write_inventory(line, groups, env=None, now=None):
                     "kind": group.get("kind") if group.get("kind") in KINDS else "group",
                     "url": "https://t.me/" + username if username else "",
                     "peer": peer, "canSendMedia": group.get("canSendMedia") is not False,
+                    "canAddWebPagePreviews": group.get("canAddWebPagePreviews") is not False,
                     "slowMode": group.get("slowMode") is True}
     _write_private(line_dir(line, env) / "groups.json",
                    {"version": 1, "line": line, "refreshedAt": stamp(now), "groups": out})
