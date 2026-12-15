@@ -2219,6 +2219,14 @@ collections. The initial sync, a credential/schema change, or an existence misma
 can require a complete bootstrap. Restart and idle reconnects resume from durable
 positions. Bootstrap and reset generations publish only at consistent boundaries.
 
+The `lines` operation on `POST /internal/console/facebook` and
+`POST /internal/console/telegram` also reads this shared display index, combining
+configured accounts with local sign-in status and group inventories. Responses
+include `sync` freshness metadata; an uninitialized index returns 503 instead of
+confirming an empty account list. Account configuration writes fence these reads
+until their commit reaches the index. The scoped CLI readers and all send/write
+validation continue using authoritative Firestore reads.
+
 Visible console resources poll every 30 seconds and renew a 90-second activity
 lease. The scheduler keeps this same stream pinned while running; without a
 scheduler or visible-page lease it disconnects and retains the index on disk.

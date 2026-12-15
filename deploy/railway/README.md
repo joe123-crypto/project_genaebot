@@ -1818,6 +1818,16 @@ Caption-editor requests load text/capabilities only; gallery requests are explic
 Line configuration summaries and cap settings also use the index, while actual
 WhatsApp connection status retains the independent gateway account API.
 
+Facebook and Telegram account-list POST requests (`op: lines`) now use this same
+display index plus local sign-in and inventory files. They retain their account
+fields and add `sync` freshness metadata, so the console can preserve account
+cards and label unavailable status during quota outages. A cold index returns
+503; it never confirms an empty list before synchronization. Account configuration
+writes fence these displays until their commit is observed, including uncertain
+outcomes. No new flags or database migrations are required. Deploy the bot before
+the matching console; sends, mutations and other CLI operations retain fresh
+validation and the existing scoped configuration readers.
+
 Release this bot version through the existing pipeline before the matching
 console. Check `/internal/console/live/status` with the console bearer token:
 `sync.state`, `sync.syncedAt`, `sync.lagSeconds` and `counters` report stream health,
