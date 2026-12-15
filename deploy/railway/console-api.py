@@ -535,6 +535,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, RecursionError):
             self.send_any(400, b'{"error":"Invalid Facebook request."}', True)
             return
+        if request == {"op": "lines"}:
+            self.channel_lines("facebook")
+            return
         writes = request["op"] == "session"
         bridge = self.server.console["bridge"]
         status, body = self.server.console["facebookWrites" if writes else "facebook"].run(request)
@@ -575,6 +578,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, RecursionError):
             self.send_any(400, b'{"error":"Invalid Telegram request."}', True)
             return
+        if request == {"op": "lines"}:
+            self.channel_lines("telegram")
+            return
         op = request["op"]
         writes = op in TELEGRAM_WRITES
         bridge = self.server.console["bridge"]
@@ -601,6 +607,20 @@ class Handler(BaseHTTPRequestHandler):
             # A new line, a new inventory or a lost session changes the roster.
             bridge.invalidate(config=writes)
         self.send_any(status, body, True)
+
+    def channel_lines(self, channel):
+        """Account cards are display reads, never a fresh directory download.
+
+        The shared index keeps the workspace boundary and committed-write fence.
+        Sending and sign-in operations continue through their existing bridges.
+        """
+        try:
+            payload = live_views(self.server.console).handle(channel + "-accounts", "")
+            self.send_any(payload["status"], json.dumps(payload).encode(), True)
+        except Exception:
+            payload = {"ok": False, "status": 503,
+                       "error": "Account status is synchronizing or unavailable. Previous data is retained."}
+            self.send_any(503, json.dumps(payload).encode(), True, headers=(("Retry-After", "30"),))
 
     def customer_bot_request(self, query, method, with_body=True, route="customer-bot"):
         def respond(status, payload):

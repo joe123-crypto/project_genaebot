@@ -191,6 +191,11 @@ class LiveViews:
                 rows.sort(key=lambda row: (row["name"] or "", row["jid"]))
                 return self._with_roster(self.page("discoveries", rows, params, digest(result), self.index.status(),
                                  {"discovery": result.get("groupDiscovery")}))
+            if route in ("facebook-accounts", "telegram-accounts"):
+                channel = route.split("-")[0]
+                library = facebook_lines if channel == "facebook" else telegram_lines
+                if not library.enabled(self.env):
+                    return {"ok": False, "status": 503, "error": "%s groups are not enabled on this bot." % channel.title()}
             try:
                 model = self._model()
             except console_live_index.NotReady:
@@ -199,6 +204,21 @@ class LiveViews:
                     return self._with_roster({"sync": sync, "revision": params["since"], "unchanged": True})
                 raise
             sync = self.index.status()
+            if route in ("facebook-accounts", "telegram-accounts"):
+                lines = []
+                for line, account in library.configured_lines(model["config"]["membership"]).items():
+                    status = library.read_status(line, self.env)
+                    row = {"line": line, "name": account.get("name") or line,
+                           channel + "UserId": account.get(channel + "UserId"),
+                           "hasSession": library.has_session(line, self.env),
+                           "signedIn": library.signed_in(line, self.env),
+                           "checkedAt": status.get("checkedAt"), "error": status.get("error"),
+                           "groupsRefreshedAt": library.inventory_refreshed_at(line, self.env),
+                           "groupCount": len(library.read_inventory(line, self.env))}
+                    if channel == "telegram":
+                        row["phone"] = account.get("phone")
+                    lines.append(row)
+                return self._with_roster({"ok": True, "status": 200, "lines": lines, "sync": sync})
             if route == "navigation":
                 return self._with_roster({"sync": sync, "campaignTotal": len(model["campaigns"]),
                         "groupsNeedingReview": sum(row["status"] != "active" for row in model["groups"])})
