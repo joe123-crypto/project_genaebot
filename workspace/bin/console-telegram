@@ -82,6 +82,7 @@ LIB_DIR = str(WORKSPACE / "lib")
 if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
 
+import firestore_usage  # noqa: E402
 import operator_config  # noqa: E402
 import operator_writer  # noqa: E402
 import telegram_delivery  # noqa: E402
@@ -141,9 +142,16 @@ def parse(raw):
     return request
 
 
-def configured(env):
-    """``{line: cfg}`` of Telegram lines and the saved groups, from the live config."""
-    membership = operator_config.load(env)["membership"]
+def configured(env, groups=False):
+    """``{line: cfg}`` of Telegram lines and the saved groups, from the live config.
+
+    Only the ``groups`` op needs the saved groups (``groups=True``). Every other
+    caller reads settings and lines alone: about 14 documents instead of the
+    whole tree, because Home lists these lines on a timer and Firestore's free
+    tier allows 50,000 document reads a day. Saved groups are read with the
+    campaigns, so a group naming an unknown campaign is quarantined as before."""
+    scope = {} if groups else {"include_groups": False, "include_campaigns": False}
+    membership = operator_config.load(env, **scope)["membership"]
     return telegram_lines.configured_lines(membership), membership.get("groups") or {}
 
 
@@ -472,7 +480,7 @@ def refresh(line, env, driver=None):
 
 
 def groups(line, env):
-    _, saved = configured(env)
+    _, saved = configured(env, groups=True)
     inventory = telegram_lines.read_inventory(line, env)
     return {"line": line, "refreshedAt": telegram_lines.inventory_refreshed_at(line, env),
             "groups": [{"jid": key, "id": telegram_lines.group_id(key), "name": info.get("name"), "kind": info.get("kind"),
@@ -491,6 +499,7 @@ def remove(line, env, driver=None):
     return {"line": line, "removed": True, "signedOutOnTelegram": signed_out}
 
 
+@firestore_usage.scope("telegram")
 def main(stdin=None, stdout=None, env=None, driver=None):
     env = os.environ if env is None else env
     stdin = stdin or sys.stdin.buffer
