@@ -540,7 +540,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         writes = request["op"] == "session"
         bridge = self.server.console["bridge"]
-        status, body = self.server.console["facebookWrites" if writes else "facebook"].run(request)
+        status, body = (self.channel_write("facebookWrites", request) if writes
+                        else self.server.console["facebook"].run(request))
         if writes or request["op"] in ("refresh", "remove", "check"):
             # A new line, a new inventory or a lost session changes the roster.
             bridge.invalidate(config=writes)
@@ -585,7 +586,8 @@ class Handler(BaseHTTPRequestHandler):
         writes = op in TELEGRAM_WRITES
         bridge = self.server.console["bridge"]
         name = "telegramWrites" if writes else "telegramReads" if op in TELEGRAM_READS else "telegram"
-        status, body = self.server.console[name].run(request)
+        status, body = (self.channel_write(name, request) if writes
+                        else self.server.console[name].run(request))
         if op in ("login", "resend"):
             log_code_route(request, status, body)
         if op in ("qr_start", "qr_poll", "qr_cancel"):
@@ -601,12 +603,24 @@ class Handler(BaseHTTPRequestHandler):
                     finish["actor"] = request["actor"]
                 if "attemptId" in request:
                     finish["attemptId"] = request["attemptId"]
-                status, body = self.server.console["telegramWrites"].run(finish)
+                status, body = self.channel_write("telegramWrites", finish)
                 writes = True
         if writes or op in ("refresh", "remove", "check"):
             # A new line, a new inventory or a lost session changes the roster.
             bridge.invalidate(config=writes)
         self.send_any(status, body, True)
+
+    def channel_write(self, name, request):
+        """Account lists must wait for the indexed result of a configuration write."""
+        live = self.server.console.get("live")
+        if live is not None:
+            live.begin_write()
+        try:
+            return self.server.console[name].run(request)
+        finally:
+            live = self.server.console.get("live")
+            if live is not None:
+                live.fence()
 
     def channel_lines(self, channel):
         """Account cards are display reads, never a fresh directory download.

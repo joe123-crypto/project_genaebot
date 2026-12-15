@@ -126,6 +126,24 @@ class ConsoleApiTests(unittest.TestCase):
         self.assertNotIn("lines", json.loads(raw))
         self.assertEqual(headers["Retry-After"], "30")
 
+    def test_channel_configuration_writes_fence_even_an_uncertain_result(self):
+        base = self.serve()
+        view = unittest.mock.Mock()
+        self.server.console["live"] = view
+        for channel, name, request in (
+                ("facebook", "facebookWrites", {"op": "session", "name": "shop"}),
+                ("telegram", "telegramWrites", {"op": "finish", "line": "tg-shop"})):
+            bridge = unittest.mock.Mock()
+            bridge.run.return_value = (503, b'{"ok":false,"status":503,"error":"uncertain"}')
+            self.server.console[name] = bridge
+            status, _, _ = self.fetch(base + "/" + channel, method="POST", data=json.dumps(request).encode(), content_type="application/json")
+            self.assertEqual(status, 503)
+            view.begin_write.assert_called_once_with()
+            view.fence.assert_called_once_with()
+            view.handle.assert_not_called()
+            bridge.run.assert_called_once_with(request)
+            view.reset_mock()
+
     def test_line_deletion_route_authentication_validation_actor_and_cache_fence(self):
         base = self.serve()
         controls = unittest.mock.Mock()
