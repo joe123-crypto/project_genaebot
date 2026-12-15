@@ -11,7 +11,8 @@
 //          {"op": "log_out", "session": "..."}            (ends the session on Telegram too)
 //          {"op": "groups", "session": "...", "limit": 2000}
 //          {"op": "post", "session": "...", "peer": {"type": "channel" | "chat", "id": "123", "accessHash": "456"},
-//           "text": "...", "images": [{"path", "contentType", "filename"}], "canSendMedia": true, "slowMode": false}
+//           "text": "...", "images": [{"path", "contentType", "filename"}], "canSendMedia": true,
+//           "canAddWebPagePreviews": true, "slowMode": false}
 // Result:  {"ok": true, "result": {...}}         ("session" in it is to be stored)
 //       or {"ok": false, "kind": "login" | "session" | "blocked" | "chat" | "uncertain" | "usage", "error": "..."}
 //
@@ -111,6 +112,7 @@ export function parseRequest(request) {
       }
     }
     Object.assign(parsed, { peer, text: request.text, images, canSendMedia: request.canSendMedia !== false,
+                            canAddWebPagePreviews: request.canAddWebPagePreviews !== false,
                             slowMode: request.slowMode === true });
   }
   return parsed;
@@ -147,9 +149,10 @@ function banned(rights, field, nowSeconds) {
 
 /**
  * One dialog's chat as an inventory entry, or null when the account cannot post
- * there. A group or supergroup is in when the account may send messages with
- * links in it; a broadcast channel (and a broadcast group) only when the account
- * administers it with the right to post, which is all Telegram allows.
+ * there. A group or supergroup is in when the account may send messages;
+ * link-preview restrictions do not prohibit URLs. A broadcast channel (and a
+ * broadcast group) only when the account administers it with the right to post,
+ * which is all Telegram allows.
  */
 export function chatEntry(raw, markedId, nowSeconds = Math.floor(Date.now() / 1000)) {
   // A monoforum is a channel's direct-message inbox, which charges per message.
@@ -158,7 +161,7 @@ export function chatEntry(raw, markedId, nowSeconds = Math.floor(Date.now() / 10
   const defaults = raw.defaultBannedRights;
   const admin = Boolean(raw.creator || raw.adminRights);
   const refuses = (field) => banned(own, field, nowSeconds) || banned(defaults, field, nowSeconds);
-  const memberCanPost = !refuses("viewMessages") && !refuses("sendMessages") && !refuses("sendPlain") && !refuses("embedLinks");
+  const memberCanPost = !refuses("viewMessages") && !refuses("sendMessages") && !refuses("sendPlain");
   const memberCanSendMedia = !refuses("sendMedia") && !refuses("sendPhotos");
   let kind;
   let allowed;
@@ -196,6 +199,7 @@ export function chatEntry(raw, markedId, nowSeconds = Math.floor(Date.now() / 10
     kind,
     peer,
     canSendMedia: kind === "channel" || admin || memberCanSendMedia,
+    canAddWebPagePreviews: kind === "channel" || admin || !refuses("embedLinks"),
     slowMode: !admin && Boolean(raw.slowmodeEnabled),
   };
 }
@@ -416,7 +420,9 @@ export async function post(client, lib, request, { sleep = (ms) => new Promise((
     }
   };
 
-  const sendText = () => attempt(() => client.sendText(peer, text, { disableWebPreview: images.length > 0 }));
+  const sendText = () => attempt(() => client.sendText(peer, text, {
+    disableWebPreview: request.canAddWebPagePreviews === false || images.length > 0,
+  }));
   if (!images.length) {
     const message = await sendText();
     return { status: "posted", messageIds: [message.id], pictures: 0, ...(skipped ? { note: skipped } : {}) };

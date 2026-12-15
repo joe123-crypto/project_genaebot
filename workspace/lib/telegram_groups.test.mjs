@@ -53,6 +53,8 @@ test("requests are checked before anything connects", () => {
   assert.throws(() => parseRequest({ op: "post", session: "s", peer, text: "x", images: [{ path: "rel.jpg", contentType: "image/jpeg", filename: "a" }] }), /absolute/);
   const ok = parseRequest({ op: "post", session: "s", peer, text: "hi", canSendMedia: false });
   assert.deepEqual([ok.images, ok.canSendMedia], [[], false]);
+  assert.equal(ok.canAddWebPagePreviews, true);
+  assert.equal(parseRequest({ op: "post", session: "s", peer, text: "hi", canAddWebPagePreviews: false }).canAddWebPagePreviews, false);
 });
 
 test("WhatsApp markup becomes Telegram HTML and everything else is escaped", () => {
@@ -69,10 +71,10 @@ test("only chats the account may post in are listed", () => {
   const channel = (extra) => ({ _: "channel", id: 1111, accessHash: { toString: () => "-42" }, title: " Deals ", ...extra });
   const supergroup = chatEntry(channel({ megagroup: true, username: "deals" }), -1001111, now);
   assert.deepEqual(supergroup, { id: "-1001111", name: "Deals", username: "deals", kind: "supergroup",
-    peer: { type: "channel", id: "1111", accessHash: "-42" }, canSendMedia: true, slowMode: false });
-  // Members may not write, or may not post links (every caption carries one).
+    peer: { type: "channel", id: "1111", accessHash: "-42" }, canSendMedia: true, canAddWebPagePreviews: true, slowMode: false });
+  // Message restrictions still exclude members; preview restrictions do not.
   assert.equal(chatEntry(channel({ megagroup: true, defaultBannedRights: { sendMessages: true, untilDate: 0 } }), -1, now), null);
-  assert.equal(chatEntry(channel({ megagroup: true, defaultBannedRights: { embedLinks: true, untilDate: 0 } }), -1, now), null);
+  assert.equal(chatEntry(channel({ megagroup: true, defaultBannedRights: { sendPlain: true, untilDate: 0 } }), -1, now), null);
   // A personal restriction that has run out no longer counts.
   assert.ok(chatEntry(channel({ megagroup: true, bannedRights: { sendMessages: true, untilDate: now - 5 } }), -1, now));
   assert.equal(chatEntry(channel({ megagroup: true, bannedRights: { sendMessages: true, untilDate: now + 5 } }), -1, now), null);
@@ -94,6 +96,24 @@ test("only chats the account may post in are listed", () => {
   assert.equal(chatEntry({ _: "channelForbidden", id: 5 }, -5, now), null);
   assert.equal(chatEntry(channel({ megagroup: true, monoforum: true }), -1, now), null);
   assert.deepEqual(chatEntry({ _: "chat", id: 5, title: "Family" }, -5, now).peer, { type: "chat", id: "5" });
+});
+
+test("preview restrictions keep writable groups and respect expiry and admin rights", () => {
+  const now = 1_000_000;
+  const raw = { _: "channel", id: 1586155328, accessHash: 7n, megagroup: true,
+    title: "التجارة الالكترونية | e-commerce Algerien", username: "ecom_dz",
+    defaultBannedRights: { embedLinks: true, sendPlain: false, sendPhotos: false, untilDate: 2147483647 } };
+  const entry = chatEntry(raw, -1001586155328, now);
+  assert.equal(entry.canAddWebPagePreviews, false);
+  assert.equal(entry.canSendMedia, true);
+  assert.equal(entry.id, "-1001586155328");
+  assert.equal(chatEntry({ ...raw, adminRights: {} }, -1, now).canAddWebPagePreviews, true);
+  assert.equal(chatEntry({ ...raw, creator: true }, -1, now).canAddWebPagePreviews, true);
+  for (const [untilDate, allowed] of [[now - 5, true], [now + 5, false], [0, false]]) {
+    const own = { ...raw, defaultBannedRights: {}, bannedRights: { embedLinks: true, untilDate } };
+    assert.equal(chatEntry(own, -1, now).canAddWebPagePreviews, allowed);
+  }
+  assert.equal(chatEntry({ _: "chat", id: 5, title: "Basic", defaultBannedRights: raw.defaultBannedRights }, -5, now).canAddWebPagePreviews, false);
 });
 
 test("errors are sorted into what the caller does next", () => {
@@ -150,17 +170,60 @@ test("missing API credentials and refused codes are reported, not thrown raw", a
 test("groups lists dialogs that are postable chats", async () => {
   const dialogs = [
     { peer: { type: "chat", id: -1001111, raw: { _: "channel", id: 1111, megagroup: true, accessHash: 7n, title: "Deals" } } },
+    { peer: { type: "chat", id: -1001586155328, raw: { _: "channel", id: 1586155328, megagroup: true,
+      accessHash: 9n, title: "التجارة الالكترونية | e-commerce Algerien", defaultBannedRights: { embedLinks: true } } } },
     { peer: { type: "chat", id: -1002222, raw: { _: "channel", id: 2222, broadcast: true, accessHash: 8n, title: "News" } } },
     { peer: { type: "user", id: 99, raw: { _: "user" } } },
   ];
   const result = await run({ op: "groups", session: "s" }, { lib: fakeLib({ dialogs }), env: ENV });
-  assert.deepEqual(result.groups.map((g) => [g.id, g.kind]), [["-1001111", "supergroup"]]);
+  assert.deepEqual(result.groups.map((g) => [g.id, g.kind, g.canAddWebPagePreviews]),
+    [["-1001111", "supergroup", true], ["-1001586155328", "supergroup", false]]);
   assert.equal(result.session, "exported-session");
 });
 
 const request = (extra = {}) => parseRequest({ op: "post", session: "s", peer: { type: "channel", id: "1111", accessHash: "-9" },
   text: "*Sale* {link}", images: [], ...extra });
 const image = (n) => ({ path: `/pics/${n}.jpg`, contentType: "image/jpeg", filename: `${n}.jpg` });
+
+test("preview-restricted chats keep URLs in text, photo captions and media fallbacks", async () => {
+  const url = "https://example.test/sale";
+  const text = `*Sale* ${url}`;
+  for (const scenario of [
+    { name: "text only", options: {} },
+    { name: "single picture", options: { images: [image(1)] } },
+    { name: "album", options: { images: [image(1), image(2)] }, behaviour: { sendMediaGroup: [{ id: 1 }, { id: 2 }] } },
+    { name: "long caption", options: { images: [image(1)], text: `${"x".repeat(CAPTION_LIMIT)} ${url}` } },
+    { name: "pictures prohibited", options: { images: [image(1)], canSendMedia: false } },
+    { name: "photo rejected", options: { images: [image(1)] }, behaviour: { sendMedia: rpc("PHOTO_EXT_INVALID") } },
+    { name: "slow mode", options: { images: [image(1)], slowMode: true, text: `${"x".repeat(CAPTION_LIMIT)} ${url}` } },
+  ]) {
+    const lib = fakeLib(scenario.behaviour);
+    await post(new lib.TelegramClient({}), lib, request({ text, ...scenario.options, canAddWebPagePreviews: false }));
+    for (const [name, , message, options] of lib.calls) {
+      if (name === "sendText") {
+        assert.ok(message.text.includes(url), scenario.name);
+        assert.equal(options.disableWebPreview, true, scenario.name);
+      } else if (name === "sendMedia" && message.caption) {
+        assert.ok(message.caption.text.includes(url), scenario.name);
+      } else if (name === "sendMediaGroup") {
+        assert.ok(message[0].caption.text.includes(url), scenario.name);
+      }
+    }
+  }
+});
+
+test("existing preview behavior is preserved when permission is allowed or absent", async () => {
+  for (const options of [{}, { canAddWebPagePreviews: true }, { canAddWebPagePreviews: undefined }]) {
+    const lib = fakeLib();
+    await post(new lib.TelegramClient({}), lib, request({ text: "https://example.test/sale", ...options }));
+    assert.equal(lib.calls.find(([name]) => name === "sendText")[3].disableWebPreview, false);
+  }
+  const lib = fakeLib();
+  const legacy = request({ text: "https://example.test/sale" });
+  delete legacy.canAddWebPagePreviews;
+  await post(new lib.TelegramClient({}), lib, legacy);
+  assert.equal(lib.calls.find(([name]) => name === "sendText")[3].disableWebPreview, false);
+});
 
 test("messageEmpty retains available identifiers without confirming or retrying the send", async () => {
   const lib = fakeLib({ sendMediaGroup: [{ id: 31 }, { _: 'messageEmpty', id: 32 }] });
