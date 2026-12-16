@@ -535,9 +535,13 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, RecursionError):
             self.send_any(400, b'{"error":"Invalid Facebook request."}', True)
             return
+        if request == {"op": "lines"}:
+            self.channel_lines("facebook")
+            return
         writes = request["op"] == "session"
         bridge = self.server.console["bridge"]
-        status, body = self.server.console["facebookWrites" if writes else "facebook"].run(request)
+        status, body = (self.channel_write("facebookWrites", request) if writes
+                        else self.server.console["facebook"].run(request))
         if writes or request["op"] in ("refresh", "remove", "check"):
             # A new line, a new inventory or a lost session changes the roster.
             bridge.invalidate(config=writes)
@@ -575,11 +579,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, RecursionError):
             self.send_any(400, b'{"error":"Invalid Telegram request."}', True)
             return
+        if request == {"op": "lines"}:
+            self.channel_lines("telegram")
+            return
         op = request["op"]
         writes = op in TELEGRAM_WRITES
         bridge = self.server.console["bridge"]
         name = "telegramWrites" if writes else "telegramReads" if op in TELEGRAM_READS else "telegram"
-        status, body = self.server.console[name].run(request)
+        status, body = (self.channel_write(name, request) if writes
+                        else self.server.console[name].run(request))
         if op in ("login", "resend"):
             log_code_route(request, status, body)
         if op in ("qr_start", "qr_poll", "qr_cancel"):
@@ -595,12 +603,38 @@ class Handler(BaseHTTPRequestHandler):
                     finish["actor"] = request["actor"]
                 if "attemptId" in request:
                     finish["attemptId"] = request["attemptId"]
-                status, body = self.server.console["telegramWrites"].run(finish)
+                status, body = self.channel_write("telegramWrites", finish)
                 writes = True
         if writes or op in ("refresh", "remove", "check"):
             # A new line, a new inventory or a lost session changes the roster.
             bridge.invalidate(config=writes)
         self.send_any(status, body, True)
+
+    def channel_write(self, name, request):
+        """Account lists must wait for the indexed result of a configuration write."""
+        live = self.server.console.get("live")
+        if live is not None:
+            live.begin_write()
+        try:
+            return self.server.console[name].run(request)
+        finally:
+            live = self.server.console.get("live")
+            if live is not None:
+                live.fence()
+
+    def channel_lines(self, channel):
+        """Account cards are display reads, never a fresh directory download.
+
+        The shared index keeps the workspace boundary and committed-write fence.
+        Sending and sign-in operations continue through their existing bridges.
+        """
+        try:
+            payload = live_views(self.server.console).handle(channel + "-accounts", "")
+            self.send_any(payload["status"], json.dumps(payload).encode(), True)
+        except Exception:
+            payload = {"ok": False, "status": 503,
+                       "error": "Account status is synchronizing or unavailable. Previous data is retained."}
+            self.send_any(503, json.dumps(payload).encode(), True, headers=(("Retry-After", "30"),))
 
     def customer_bot_request(self, query, method, with_body=True, route="customer-bot"):
         def respond(status, payload):

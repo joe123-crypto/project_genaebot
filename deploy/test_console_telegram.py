@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -421,6 +421,9 @@ class TelegramRouteTests(unittest.TestCase):
         server.console["telegram"] = Stub("telegram")
         server.console["telegramWrites"] = Stub("telegramWrites")
         server.console["telegramReads"] = Stub("telegramReads")
+        self.live = Mock()
+        self.live.handle.return_value = {"ok": True, "status": 200, "lines": []}
+        server.console["live"] = self.live
         thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
@@ -463,7 +466,8 @@ class TelegramRouteTests(unittest.TestCase):
         self.assertEqual(self.post({"op": "lines"}), 200)
         self.assertEqual(self.post({"op": "groups", "line": "tg-shop"}), 200)
         self.assertEqual([name for name, _ in self.seen],
-                         ["telegram", "telegram", "telegramWrites", "telegram", "telegram", "telegramReads", "telegramReads"])
+                         ["telegram", "telegram", "telegramWrites", "telegram", "telegram", "telegramReads"])
+        self.live.handle.assert_called_once_with("telegram-accounts", "")
         # An authorized code is finished under the write lock, with the actor and no code.
         self.assertEqual(self.seen[2][1], {"op": "finish", "line": "tg-shop", "actor": "joe"})
 

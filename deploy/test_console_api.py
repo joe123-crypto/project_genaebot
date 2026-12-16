@@ -104,6 +104,46 @@ class ConsoleApiTests(unittest.TestCase):
             with error:
                 return error.code, error.read(), dict(error.headers)
 
+    def test_channel_account_lists_use_the_shared_display_index(self):
+        base = self.serve()
+        view = unittest.mock.Mock()
+        view.handle.return_value = {"ok": True, "status": 200, "lines": [{"line": "saved-account"}], "sync": {"stale": True}}
+        self.server.console["live"] = view
+        for channel in ("facebook", "telegram"):
+            url = base + "/" + channel
+            body = b'{"op":"lines"}'
+            self.assertEqual(self.fetch(url, token=None, method="POST", data=body, content_type="application/json")[0], 401)
+            view.handle.assert_not_called()
+            status, raw, _ = self.fetch(url, method="POST", data=body, content_type="application/json")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["lines"], [{"line": "saved-account"}])
+            view.handle.assert_called_once_with(channel + "-accounts", "")
+            view.reset_mock()
+        view.handle.side_effect = RuntimeError("private upstream detail")
+        status, raw, headers = self.fetch(base + "/facebook", method="POST", data=b'{"op":"lines"}', content_type="application/json")
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"private", raw)
+        self.assertNotIn("lines", json.loads(raw))
+        self.assertEqual(headers["Retry-After"], "30")
+
+    def test_channel_configuration_writes_fence_even_an_uncertain_result(self):
+        base = self.serve()
+        view = unittest.mock.Mock()
+        self.server.console["live"] = view
+        for channel, name, request in (
+                ("facebook", "facebookWrites", {"op": "session", "name": "shop"}),
+                ("telegram", "telegramWrites", {"op": "finish", "line": "tg-shop"})):
+            bridge = unittest.mock.Mock()
+            bridge.run.return_value = (503, b'{"ok":false,"status":503,"error":"uncertain"}')
+            self.server.console[name] = bridge
+            status, _, _ = self.fetch(base + "/" + channel, method="POST", data=json.dumps(request).encode(), content_type="application/json")
+            self.assertEqual(status, 503)
+            view.begin_write.assert_called_once_with()
+            view.fence.assert_called_once_with()
+            view.handle.assert_not_called()
+            bridge.run.assert_called_once_with(request)
+            view.reset_mock()
+
     def test_line_deletion_route_authentication_validation_actor_and_cache_fence(self):
         base = self.serve()
         controls = unittest.mock.Mock()

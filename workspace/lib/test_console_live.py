@@ -186,6 +186,57 @@ class LiveIndexTests(Harness):
             self.assertNotIn("groups", captions)
             self.assertNotIn("adAssets", captions)
 
+    def test_channel_accounts_use_the_display_index_during_firestore_outages(self):
+        import facebook_lines
+        import telegram_lines
+        from test_facebook_groups import session
+        from test_telegram_groups import SESSION, chat
+        self.env.update(GENAIE_FACEBOOK_GROUPS="1", GENAIE_TELEGRAM_GROUPS="1", GENAIE_CAMPAIGN_DELETION="1")
+        facebook_lines.save_session("fb-shop", session(), self.env)
+        telegram_lines.save_session("tg-shop", SESSION, 777, self.env)
+        facebook_lines.write_inventory("fb-shop", [{"id": "123", "name": "Market"}], self.env)
+        telegram_lines.write_inventory("tg-shop", [chat("-100123", "Market")], self.env)
+        view = self.service()
+        self.index.publish([
+            ("lines", "fb-shop", config.encode_fields({"channel": "facebook", "name": "FB shop", "facebookUserId": "4242"})),
+            ("lines", "tg-shop", config.encode_fields({"channel": "telegram", "name": "TG shop", "telegramUserId": "777", "phone": "+263771111111"})),
+        ], "2026-11-10T10:01:00Z", {})
+        self.index.error = "Firestore rate limited"
+        with patch.object(config, "load", side_effect=AssertionError("Full configuration read")), \
+             patch.object(config, "fetch", side_effect=AssertionError("Firestore fetch")), \
+             patch.object(config, "get_document", side_effect=AssertionError("Firestore point read")), \
+             patch.object(config, "list_documents", side_effect=AssertionError("Firestore scan")):
+            for channel, user in (("facebook", "4242"), ("telegram", "777")):
+                result = view.handle(channel + "-accounts", "")
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["sync"]["stale"])
+                self.assertEqual(len(result["lines"]), 1)
+                row = result["lines"][0]
+                self.assertEqual(row[channel + "UserId"], user)
+                self.assertEqual(row["groupCount"], 1)
+                self.assertTrue(row["hasSession"])
+                self.assertTrue(row["signedIn"])
+                self.assertNotIn("session", row)
+                self.assertNotIn("cookies", row)
+            # Local sign-in changes must be reflected even within the model cache.
+            telegram_lines.write_status("tg-shop", self.env, signedIn=False)
+            self.assertFalse(view.handle("telegram-accounts", "")["lines"][0]["signedIn"])
+            # A committed removal is authoritative, including a truly empty list.
+            self.index.publish([("lines", "fb-shop", None)], "2026-11-10T10:02:00Z", {})
+            self.assertEqual(view.handle("facebook-accounts", "")["lines"], [])
+
+    def test_channel_accounts_preserve_off_and_uninitialized_states(self):
+        view = self.service()
+        for channel in ("facebook", "telegram"):
+            self.assertEqual(view.handle(channel + "-accounts", "")["status"], 503)
+        self.env.update(GENAIE_FACEBOOK_GROUPS="1", GENAIE_TELEGRAM_GROUPS="1")
+        view.env.update(self.env)
+        with self.index.db() as db:
+            db.execute("UPDATE meta SET read_time=NULL")
+        for channel in ("facebook", "telegram"):
+            with self.assertRaises(live.NotReady):
+                view.handle(channel + "-accounts", "")
+
     def test_campaign_preview_pages_every_channel_and_tracks_account_availability(self):
         import facebook_lines
         import telegram_lines
