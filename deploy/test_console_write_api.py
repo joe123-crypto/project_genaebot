@@ -140,6 +140,13 @@ class WriteRouteTests(Harness):
                          {"collection": "groups", "id": JID,
                           "fields": {"status": "on-hold"}, "actor": "joe"})
 
+    def test_random_delivery_revision_reaches_the_writer(self):
+        base = self.serve()
+        status, body = self.post(base, self.route("settings", "defaults"),
+            {"fields": {"random_delivery_enabled": True}, "expectedRevision": "initial", "actor": "operator"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["echo"]["expectedRevision"], "initial")
+
     def test_an_encoded_jid_survives_the_round_trip(self):
         # A group JID carries an "@" and dashes; the id is the one part of the
         # path that is not a fixed vocabulary.

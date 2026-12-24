@@ -115,6 +115,10 @@ export function parseRequest(request) {
                             canAddWebPagePreviews: request.canAddWebPagePreviews !== false,
                             slowMode: request.slowMode === true });
   }
+  if (request.expiresAt !== undefined) {
+    if (!Number.isFinite(request.expiresAt) || request.expiresAt <= 0) throw usage("expiresAt must be a timestamp in milliseconds.");
+    parsed.expiresAt = request.expiresAt;
+  }
   return parsed;
 }
 
@@ -401,6 +405,9 @@ export async function post(client, lib, request, { sleep = (ms) => new Promise((
   const attempt = async (send) => {
     for (let tries = 0; ; tries++) {
       try {
+        if (request.expiresAt !== undefined && Date.now() >= request.expiresAt) {
+          throw new DriverError("chat", "Delivery window ended before sending.");
+        }
         const result = await send();
         const messages = Array.isArray(result) ? result : [result];
         if (!messages.length || messages.some(message => !message || message._ === "messageEmpty" || !Number.isSafeInteger(message.id) || message.id <= 0)) {
@@ -412,6 +419,9 @@ export async function post(client, lib, request, { sleep = (ms) => new Promise((
         const failure = error instanceof DriverError ? error : classify(error, { sending: true });
         const waits = failure.kind === "blocked" || failure.slowMode;
         if (waits && failure.seconds && failure.seconds <= FLOOD_RETRY_SECONDS && tries === 0) {
+          if (request.expiresAt !== undefined && Date.now() + (failure.seconds + 1) * 1000 >= request.expiresAt) {
+            throw new DriverError("chat", "Delivery window ends before Telegram's retry is allowed.");
+          }
           await sleep((failure.seconds + 1) * 1000);
           continue;
         }

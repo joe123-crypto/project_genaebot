@@ -76,3 +76,18 @@ test('the command answers a bad request with one JSON usage error', () => {
   const garbage = JSON.parse(spawnSync(process.execPath, [DRIVER], { input: 'nope', encoding: 'utf8' }).stdout);
   assert.equal(garbage.kind, 'usage');
 });
+
+test('random delivery expiry is checked after preparation and before clicking Post', async () => {
+  let clicked = false;
+  const opener = { or() { return this; }, first() { return this; }, waitFor: async () => {}, click: async () => {} };
+  const postButton = { ...opener, getAttribute: async () => null, isDisabled: async () => false,
+    click: async () => { clicked = true; } };
+  const dialog = { filter() { return this; }, last() { return this; }, getByRole(role) { return role === 'textbox' ? opener : postButton; } };
+  const page = { goto: async () => {}, getByRole: role => role === 'dialog' ? dialog : opener,
+    locator: () => opener, keyboard: { press: async () => {}, insertText: async () => {} } };
+  const expiresAt = Date.now() - 1;
+  assert.equal(parseRequest({ op: 'post', statePath: '/v/s.json', groupId: '111', text: 'sale', expiresAt }).expiresAt, expiresAt);
+  await assert.rejects(post(page, { facebookUrl: 'https://fb.test', groupId: '111', text: 'sale', images: [], expiresAt }, async () => {}),
+    error => error.kind === 'page');
+  assert.equal(clicked, false);
+});

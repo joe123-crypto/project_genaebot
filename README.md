@@ -2454,3 +2454,27 @@ rollback. Validate unchanged schedules and connected lines without smoke-test ad
 The acceptance targets are under 5,000 background reads and under 25,000 project
 reads over a complete Pacific quota day under the observed normal workload; they
 are targets until Google usage and local counters have been compared for that day.
+
+### Workspace random delivery
+
+Settings can enable `random_delivery_enabled` for a workspace. The default is
+false. It replaces run times with random opportunities between 05:00 and 22:00
+Africa/Harare; existing recurrence entries still determine volume and weekdays.
+Individual ads mix across campaigns, WhatsApp, Facebook, Telegram, and accounts.
+Destinations retain their assigned accounts and supported failover, with a
+30-minute destination cooldown in addition to existing channel pacing and caps.
+
+The read-only `run-random-delivery` child is supervised by console-api and reads
+its shared SQLite config index without starting another Firestore stream. It
+never inherits console write credentials. Queue claims and uncertain submission
+barriers live in workspace-scoped private SQLite state on the existing volume.
+Display reads never create plans. Mode writes require `expectedRevision` and
+commit the setting, revision, and audit atomically before changing local dispatch
+ownership. Existing runners check ownership immediately before submission.
+
+Random WhatsApp ads use the existing live socket action worker, rather than the
+gateway's deferred outbound queue, so the worker can reject an expired request.
+Facebook checks expiry before Post; Telegram checks before every send and retry.
+`GENAIE_GROUP_ACTIONS=0` disables random-delivery editing. No mode change retries
+an uncertain delivery. Turning off restores future fixed runs without replaying
+past runs. At 22:00 untouched targets become deferred, without carryover.

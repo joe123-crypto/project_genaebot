@@ -1969,3 +1969,29 @@ Side-channel duplicate barriers are written before transport submission. An
 interrupted run is reconciled locally to partial/failure with confirmed and
 uncertain results retained; it is never replayed. Empty Telegram responses retain
 available message IDs and are not treated as confirmed delivery.
+
+## Workspace random delivery
+
+The console's workspace switch writes `settings/defaults.random_delivery_enabled`
+with an `expectedRevision` precondition. It is off by default. Deploy this bot
+support before the console control; verify `randomDelivery.version == 1` with all
+three platforms advertised, and confirm the saved setting remains disabled.
+No deployment enables the mode or sends a test advert.
+
+The console API supervises a separate read-only `run-random-delivery` child. It
+reads the existing shared config index without creating another Firestore stream
+and never inherits the console write key. Preserve the runtime volume: queue
+plans, claims, mode ownership, destination cooldowns, and uncertain submissions
+live under `runtime/random-delivery/<workspace-scope>/`. Mode changes serialize
+with submission claims, and unknown setting commits fence both dispatch modes
+until live validation resolves them.
+
+Random delivery uses 05:00–22:00 Africa/Harare, current recurrence volume and
+weekdays, existing caps and account routing, and at least 30 minutes between ads
+to one destination across campaigns/accounts. The live socket worker handles
+WhatsApp requests with an absolute deadline and durable duplicate barrier;
+Facebook checks expiry before Post and Telegram before every send/retry.
+`GENAIE_GROUP_ACTIONS=0` refuses activation. At cutoff untouched ads are deferred
+without carryover. Before rolling backend support back, disable the workspace
+mode and retain today's submitted/uncertain receipts. Release through the same
+validated pipeline and quiet-period checks as any other bot change.

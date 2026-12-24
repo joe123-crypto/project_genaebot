@@ -830,6 +830,9 @@ def run_campaign(slug, argv=None, now=None, resolve=None, broadcast=None, ensure
     dry = "--dry-run" in (argv or []) or "--refs" in (argv or [])
     if not dry and (source.get("enabled") is not True or campaign.get("scheduleStatus") != "ready"):
         return 0
+    import random_delivery
+    if not dry and (random_delivery.enabled(source["membership"]) or not random_delivery.fixed_allowed()):
+        return 0
     now = now or dt.datetime.now(dt.timezone.utc)
     entry_id = os.environ.get("GENAIE_SCHEDULE_ENTRY", "primary")
     need(SLUG.fullmatch(entry_id) is not None, "invalid schedule entry ID")

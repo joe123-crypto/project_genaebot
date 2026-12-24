@@ -65,7 +65,7 @@ REQUIRED = ("collection", "id")
 # delete the document. Never both -- a request that both edited and deleted would
 # leave the audit trail saying two contradictory things about one moment.
 OPERATIONS = ("fields", "delete")
-OPTIONAL = ("actor", "dryRun", "reason")
+OPTIONAL = ("actor", "dryRun", "reason", "expectedRevision")
 
 
 def write_env(env=None):
@@ -162,7 +162,7 @@ def main(argv, stdin=None, stdout=None, env=None):
                 result = operator_writer.write(
                     request["collection"], request["id"].strip(), request["fields"],
                     request.get("actor"), env=write_env(env),
-                    dry_run=bool(request.get("dryRun")))
+                    dry_run=bool(request.get("dryRun")), expected_revision=request.get("expectedRevision"))
     except operator_writer.WriteRefused as ex:
         payload = {"ok": False, "status": ex.status, "error": str(ex),
                    "problems": ex.problems}

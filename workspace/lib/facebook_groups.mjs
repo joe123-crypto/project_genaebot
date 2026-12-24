@@ -78,6 +78,10 @@ export function parseRequest(request) {
     }
     Object.assign(parsed, { groupId: request.groupId, text: request.text, images, dryRun: request.dryRun === true });
   }
+  if (request.expiresAt !== undefined) {
+    if (!Number.isFinite(request.expiresAt) || request.expiresAt <= 0) throw usage("expiresAt must be a timestamp in milliseconds.");
+    parsed.expiresAt = request.expiresAt;
+  }
   return parsed;
 }
 
@@ -259,6 +263,9 @@ export async function post(page, request, checkSession) {
     return { status: "dry-run", groupUrl, screenshot: await screenshot(page, request.screenshotDir, `dry-run-${request.groupId}`) };
   }
 
+  if (request.expiresAt !== undefined && Date.now() >= request.expiresAt) {
+    throw new DriverError("page", "Delivery window ended before posting.");
+  }
   try {
     await postButton.click();
     await dialog.waitFor({ state: "detached", timeout: 90000 }).catch(async () => {

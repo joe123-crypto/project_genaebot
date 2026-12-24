@@ -195,6 +195,32 @@ export function createWhatsAppGroupActions({ accountId,
       return;
     }
 
+    if (request?.operation === 'campaign-ad') {
+      const receipt = path.join(results, `${id}.json`);
+      const attempts = path.join(directory, 'campaign-attempts');
+      const barrier = path.join(attempts, `${id}.json`);
+      try {
+        await fs.access(receipt);
+        await fs.rm(filename, { force: true });
+        return;
+      } catch { /* no completed receipt */ }
+      await fs.mkdir(attempts, { recursive: true, mode: 0o700 });
+      let outcome;
+      try {
+        // Exclusive creation survives monitor replacement and process restart.
+        const handle = await fs.open(barrier, 'wx', 0o600);
+        await handle.writeFile(JSON.stringify({ id, outcome: 'uncertain' }));
+        await handle.sync();
+        await handle.close();
+        outcome = await sendCampaignAd(sock, request, { root, active: () => active(sock, current), now });
+      } catch {
+        outcome = { error: 'uncertain' };
+      }
+      await atomicWrite(receipt, { id, ...outcome, finishedAt: now().toISOString() });
+      await fs.rm(filename, { force: true });
+      return;
+    }
+
     if (request?.operation === 'join') {
       // A completed receipt is retained for retries; never run that ID again.
       try {
@@ -282,4 +308,36 @@ export function createWhatsAppGroupActions({ accountId,
     timer?.unref?.();
   }
   return { start, stop, poll };
+}
+
+/** Single random ad: never a deferred gateway send and never a transport retry. */
+export async function sendCampaignAd(sock, request, { root, active, now = () => new Date() }) {
+  if (!GROUP.test(request.jid ?? '') || typeof request.text !== 'string' || request.text.length > 60000 ||
+      !Number.isFinite(request.expiresAt) || request.expiresAt > now().getTime() + 18 * 3600_000) return { error: 'invalid_request' };
+  if (!active() || typeof sock.sendMessage !== 'function') return { error: 'line_unavailable' };
+  let content = { text: request.text };
+  if (request.image !== null && request.image !== undefined) {
+    try {
+      const actualRoot = await fs.realpath(root);
+      const filename = await fs.realpath(request.image);
+      if (!filename.startsWith(actualRoot + path.sep)) return { error: 'invalid_image' };
+      const stat = await fs.stat(filename);
+      if (stat.size > 16 * 1024 * 1024) return { error: 'invalid_image' };
+      content = { image: await fs.readFile(filename), caption: request.text };
+    } catch { return { error: 'invalid_image' }; }
+  }
+  // All asynchronous preparation precedes the final socket/deadline checks.
+  if (!active()) return { error: 'line_unavailable' };
+  if (now().getTime() >= request.expiresAt) return { error: 'expired' };
+  try {
+    const answer = await sock.sendMessage(request.jid, content);
+    return answer?.key?.id ? { messageId: answer.key.id } : { error: 'uncertain' };
+  } catch (error) {
+    const status = error?.output?.statusCode ?? error?.data?.statusCode ?? error?.status;
+    const message = String(error?.message ?? '').toLowerCase();
+    if ([429, 463].includes(status) || /rate[-_ ]overlimit|reach[-_ ]?out.*timelock|account\s+(?:\w+\s+){0,3}restrict/.test(message)) {
+      return { error: 'rate-overlimit' };
+    }
+    return { error: 'uncertain' };
+  }
 }
