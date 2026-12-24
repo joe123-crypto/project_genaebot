@@ -1121,7 +1121,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
               cron_timeout=None, start_jitter=None,
               caps=_PROBE_CAPS, account_status=None,
               resolve_config=None, run_day=None, cap_day=None, text_only=False,
-              delivery_store=None, delivery_source=None, delivery_eligible=None):
+              delivery_store=None, delivery_source=None, delivery_eligible=None,
+              only_target=None, dispatch=None, schedule_entry=None, schedule_day=None):
     """Resolve targets, skip groups already sent today (and weekly-limited groups
     off their configured weekday), then send the advert to each pending group,
     committing state per group so a crash or retry never double-posts. Returns a
@@ -1276,13 +1277,17 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             "(%s) has no account_numbers map; check the lines configured in the "
             "console" % source["source"])
 
-    entry_id = os.environ.get("GENAIE_SCHEDULE_ENTRY", "primary")
+    import random_delivery
+    fixed_epoch = random_delivery.ownership().get("epoch")
+    if dispatch is None and not dry and random_delivery.enabled(source["membership"]):
+        return 0
+    entry_id = schedule_entry or os.environ.get("GENAIE_SCHEDULE_ENTRY", "primary")
     campaign_doc = (source.get("membership", {}).get("promos") or {}).get(promo_config.promo_key(promo_name), {})
     if "scheduleEntries" in campaign_doc or entry_id != "primary":
         import console_schedule_entries
         import campaign_deletion
         import datetime as scheduled_datetime
-        occurrence_day = scheduled_datetime.date.fromisoformat(os.environ["GENAIE_SCHEDULE_DAY"]) if os.environ.get("GENAIE_SCHEDULE_DAY") else scheduled_datetime.datetime.now(ZoneInfo("Africa/Harare")).date()
+        occurrence_day = schedule_day or (scheduled_datetime.date.fromisoformat(os.environ["GENAIE_SCHEDULE_DAY"]) if os.environ.get("GENAIE_SCHEDULE_DAY") else scheduled_datetime.datetime.now(ZoneInfo("Africa/Harare")).date())
         if not dry and not console_schedule_entries.allowed(campaign_deletion.live_campaign(promo_config.promo_key(promo_name)), entry_id, occurrence_day):
             return 0
         if entry_id != "primary":
@@ -1291,6 +1296,18 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             state_file = state_file + ".entry-" + entry_id
         today = occurrence_day.isoformat()
     st = load_state(state_file)
+    def save_progress():
+        if dispatch is None:
+            return save_state(state_file, st)
+        # Independent ads from different accounts may finish concurrently.
+        # Merge only this target's receipt while holding the JSON file lock.
+        def merge(current):
+            current.setdefault("sent", {})
+            if only_target in st["sent"]:
+                current["sent"][only_target] = st["sent"][only_target]
+            current.setdefault("resolved", {}).update(st.get("resolved") or {})
+            return True
+        return json_store.locked_update_json(state_file, merge, default={})
     jids = resolve_targets(all_entries, st, dry=dry)
     if not jids:
         sys.stderr.write("No resolvable group targets.\n")
@@ -1319,6 +1336,10 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                                          switches=source["switches"],
                                          entry=entry_id)
     sent_map = st["sent"]
+    if only_target is not None:
+        eligible = [j for j in eligible if j == only_target]
+        if dispatch and sent_map.get(only_target) == today:
+            dispatch.observe("uncertain")
     pending = [j for j in eligible if sent_map.get(j) != today]
 
     if show_refs:
@@ -1355,8 +1376,8 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
         workload = promo_config.resolve(None)
     paced_lines = campaign_delivery.trial_lines(workload["membership"], workload["switches"])
     saved_plan = delivery.saved(delivery_plan["occurrence"])
-    spread = spread or saved_plan is not None
-    delivery_deadline = None
+    spread = (spread or saved_plan is not None) and dispatch is None
+    delivery_deadline = dispatch.task["deadline"] if dispatch else None
     planned_items = {}
     if spread:
         proposal = saved_plan or campaign_delivery.make_plan(promo_key(promo_name), entry_id, occurrence_day,
@@ -1441,7 +1462,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             ledger_day = dt.datetime.fromtimestamp(delivery.now(), ZoneInfo("Africa/Harare")).date()
         if delivery_eligible is not None:
             return delivery_eligible(jid, account)
-        if not spread and account not in paced_lines:
+        if dispatch is None and not spread and account not in paced_lines:
             return True
         # Fail closed on a live read failure. Use one group, never the full
         # directory, and never a fallback snapshot for dispatch authorization.
@@ -1515,7 +1536,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                 "SEND FAILED for %s: no advertised number for account %r "
                 "(check membership.json defaults.accounts)\n" % (jid, account))
             continue
-        with delivery.turn(account, enforce=spread or account in paced_lines,
+        with delivery.turn(account, enforce=bool(dispatch) or spread or account in paced_lines,
                            deadline=delivery_deadline, planned=item.get("planned", 0)) as paced:
             if paced is None:
                 deferred += 1
@@ -1562,14 +1583,51 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                         promo_posts.release(ledger_day, jid, slot_token)
                     deferred += 1
                     continue
-                attempt_id = delivery.begin_attempt(delivery_plan, jid, account, paced=paced,
-                                                    planned=item.get("planned", scheduled_start), gap=item.get("gap"), pause=item.get("pause"))
+                import random_delivery
+                if dispatch and not dispatch.authorize(account):
+                    if reserved:
+                        promo_posts.release(ledger_day, jid, slot_token)
+                    deferred += 1
+                    continue
+                def reserve_attempt():
+                    return delivery.begin_attempt(delivery_plan, jid, account, paced=paced,
+                        planned=item.get("planned", scheduled_start), gap=item.get("gap"), pause=item.get("pause"))
+                attempt_id = reserve_attempt() if dispatch else random_delivery.fixed_reserve(
+                    random_delivery.identity(str(occurrence_day), campaign_slug, entry_id, "whatsapp", jid), reserve_attempt, expected_epoch=fixed_epoch)
                 if attempt_id is None:
                     continue
-                ok, out = send_ad(jid, caption, variant_images.get(idx, image_path), account=account)
+                if dispatch:
+                    import random_whatsapp
+                    # Reserve the legacy receipt too, before submitting. Fixed
+                    # scheduling and a backend rollback must see the same barrier.
+                    sent_map[jid] = today
+                    save_progress()
+                    ok, out = random_whatsapp.send(dispatch.task, jid, caption, variant_images.get(idx, image_path), account)
+                else:
+                    ok, out = send_ad(jid, caption, variant_images.get(idx, image_path), account=account)
                 outcome = ("confirmed" if ok else "queued" if is_not_dispatched_error(out) and not is_permission_error(out)
                            else "skipped" if is_permission_error(out) else "failed")
+                if dispatch and not ok:
+                    try:
+                        rejection = json.loads(out).get("error")
+                    except (ValueError, AttributeError):
+                        rejection = None
+                    known = rejection in ("expired", "line_unavailable", "invalid_image", "invalid_request", "rate-overlimit")
+                    outcome = "deferred" if rejection == "expired" else "failed" if known else "uncertain"
+                    if known:
+                        def release_receipt(current):
+                            if (current.get("sent") or {}).get(jid) == today:
+                                current["sent"].pop(jid, None)
+                                return True
+                            return False
+                        json_store.locked_update_json(state_file, release_receipt, default={})
+                        sent_map.pop(jid, None)
                 delivery.complete_attempt(attempt_id, outcome)
+                if dispatch:
+                    dispatch.observe(outcome)
+        if dispatch and outcome == "uncertain":
+            queued += 1
+            continue
         attempted += 1
         if not ok and is_account_limited(out):
             whatsapp_recovery.record_restriction(account, recovery_env, jid=jid)
@@ -1590,7 +1648,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
             # ad twice, so mark it sent and do not retry. Receipted before the
             # recovery wait below, so a kill during that wait cannot re-send it.
             sent_map[jid] = today
-            save_state(state_file, st)
+            save_progress()
             queued += 1
             sys.stderr.write(
                 "QUEUED (link mid-reconnect; gateway replays it, not re-sent) %s:\n%s\n"
@@ -1610,7 +1668,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
                 continue
         if ok:
             sent_map[jid] = today
-            save_state(state_file, st)  # commit per group: crash/retry never double-posts
+            save_progress()  # commit per group: crash/retry never double-posts
             sent += 1
         elif is_permission_error(out):
             # Bot can't post here (e.g. admins-only group). Expected and
@@ -1629,7 +1687,7 @@ def broadcast(*, text, image, state_file, promo_name, send_delay=None, argv=None
 
     if spread:
         delivery.finish_pending(delivery_plan["occurrence"])
-    save_state(state_file, st)  # persist any newly-cached invite resolutions
+    save_progress()  # persist any newly-cached invite resolutions
 
     if deferred and spread:
         sys.stderr.write("DEFERRED %d targets: delivery window or current eligibility/availability; "

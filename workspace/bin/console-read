@@ -370,6 +370,8 @@ def campaign_records(day, only_slug=None, include_assets=True, delivery_env=None
         # assemble() lifts the campaign switch out of the definition, so put it
         # back: the schedule fields read it as a plain document field.
         doc = {**(m.get("promos") or {}).get(row["slug"], {}), "enabled": row["storeEnabled"]}
+        import random_delivery
+        row["randomDelivery"] = random_delivery.Store(delivery_env).report(m.get("defaults") or {}, row["slug"])
         row["assets"] = asset_entries(row["slug"]) if include_assets else []
         row.update(console_schedule.read_fields(doc, day, row["slug"]))
         import campaign_delivery
@@ -604,6 +606,7 @@ def write_capabilities():
                        for collection, names in operator_writer.EDITABLE.items()),
         "delete": list(operator_writer.DELETABLE),
         "spreadDelivery": {"version": 1, "edit": True},
+        "randomDelivery": {"version": 1, "edit": os.environ.get("GENAIE_GROUP_ACTIONS") != "0", "channels": ["whatsapp", "facebook", "telegram"]},
         "campaignDeletion": __import__("campaign_deletion").capability(),
         "scheduleEditing": {"edit": os.path.isfile(str(Path(__file__).with_name("console-schedule"))),
                             "entries": os.path.isfile(str(Path(__file__).with_name("run-schedule-entry"))),
@@ -689,6 +692,7 @@ def overview(day):
         "accounts": accounts(m),
         "capsEnabled": bool((m.get("defaults") or {}).get("caps_enabled")),
         "capSettings": cap_settings(m),
+        "randomDelivery": __import__("random_delivery").Store().report(m.get("defaults") or {}),
         "writes": write_capabilities(),
         "actions": action_capabilities(),
         "configSource": config_source_status(),
@@ -786,7 +790,7 @@ def main(argv):
         if command == "capabilities":
             payload = {"writes": write_capabilities()}
         elif command == "settings":
-            payload = {"capSettings": cap_settings(membership()), "writes": write_capabilities(),
+            payload = {"capSettings": cap_settings(membership()), "randomDelivery": __import__("random_delivery").Store().report(membership().get("defaults") or {}), "writes": write_capabilities(),
                        "accounts": accounts(membership())}
         elif command == "navigation":
             payload = navigation()

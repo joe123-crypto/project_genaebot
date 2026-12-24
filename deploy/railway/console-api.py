@@ -92,6 +92,7 @@ import os
 import re
 import secrets
 import sqlite3
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -725,7 +726,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(size))
             if not isinstance(payload, dict):
                 raise ValueError()
-            if set(payload) - ({"changes", "actor", "dryRun"} if is_batch else {"fields", "delete", "reason", "actor", "dryRun"}):
+            if set(payload) - ({"changes", "actor", "dryRun"} if is_batch else {"fields", "delete", "reason", "actor", "dryRun", "expectedRevision"}):
                 raise ValueError()
             # Exactly one operation: change named fields, or delete the document.
             # Which collections may be deleted, and what a legal reason is, is
@@ -743,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         request = {"collection": "groups"} if is_batch else {"collection": parts[1], "id": doc_id}
-        for name in ("fields", "delete", "reason", "actor", "dryRun", "changes"):
+        for name in ("fields", "delete", "reason", "actor", "dryRun", "changes", "expectedRevision"):
             if name in payload:
                 request[name] = payload[name]
 
@@ -1367,6 +1368,30 @@ def main():
                 retry_at = time.monotonic() + delay
             wake_reconcile.wait(min(delay, 300))
     threading.Thread(target=reconcile_campaigns, daemon=True).start()
+    def random_worker():
+        environment = dict(os.environ)
+        for key in (WRITE_KEY_VAR, GATE_TOKEN_VAR, "CONSOLE_API_TOKEN", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+            environment.pop(key, None)
+        command = [sys.executable, str(Path(bridge_path).with_name("run-random-delivery"))]
+        while not stop_reconcile.is_set():
+            child = None
+            try:
+                live_views(server.console).index.pin()
+                child = subprocess.Popen(command, env=environment)
+                while not stop_reconcile.wait(1) and child.poll() is None:
+                    pass
+            except Exception as exc:
+                log("random delivery worker unavailable (%s)" % type(exc).__name__)
+            finally:
+                if child is not None and child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+            stop_reconcile.wait(30)
+    threading.Thread(target=random_worker, daemon=True, name="random-delivery").start()
     log("listening on %s:%d, bridge %s" % (bind, port, bridge_path))
     try:
         server.serve_forever()

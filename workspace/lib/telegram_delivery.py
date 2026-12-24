@@ -152,7 +152,8 @@ class LineLedger(facebook_delivery.LineLedger):
 
 
 def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, env=None,
-        driver=call_driver, now=time.time, sleep=time.sleep, out=None, rng=random):
+        driver=call_driver, now=time.time, sleep=time.sleep, out=None, rng=random,
+        only_target=None, dispatch=None):
     """Post ``slug`` to its Telegram chats. Returns 0, or 1 when any chat failed
     or a line had to stop; ``None`` when there is nothing to do."""
     env = os.environ if env is None else env
@@ -160,7 +161,14 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
     argv = argv or []
     if not telegram_lines.enabled(env) or "--refs" in argv:
         return None
+    import random_delivery
+    if dispatch is None and "--dry-run" not in argv and random_delivery.enabled(membership):
+        return 0
+    fixed_epoch = random_delivery.ownership(env).get("epoch")
     targets = todays_targets(membership, slug, day)
+    if only_target is not None:
+        targets = {line: [key for key in keys if key == only_target] for line, keys in targets.items()}
+        targets = {line: keys for line, keys in targets.items() if keys}
     if not targets:
         return None
     import promo_broadcast
@@ -248,6 +256,9 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                           % (slug, line, answer.get("error")))
         for key in keys:
             if sent.get(key) == str(day):
+                if dispatch:
+                    previous = (state.get("deliveries") or {}).get(key, {}).get("outcome", "uncertain")
+                    dispatch.observe(previous)
                 continue
             chat = inventory.get(key)
             if chat is None:
@@ -263,14 +274,26 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                 if ledger.read(day)["posts"] >= daily_limit(env):
                     out.write("[telegram] %s: %s reached its %d posts today; stopping.\n" % (slug, line, daily_limit(env)))
                     return
-                ledger.wait_gap(day, rng.uniform(*gap_bounds(env)))
+                gap = rng.uniform(*gap_bounds(env))
+                if dispatch and ledger.read(day)["lastPostAt"] + gap >= dispatch.task["deadline"]:
+                    return
+                ledger.wait_gap(day, gap)
                 request = {"op": "post", "session": session, "peer": chat["peer"], "text": caption(key),
                                  "images": images, "canSendMedia": chat.get("canSendMedia") is not False,
                                  "canAddWebPagePreviews": chat.get("canAddWebPagePreviews") is not False,
                                  "slowMode": chat.get("slowMode") is True}
                 # Persist the duplicate barrier before crossing the transport
                 # boundary. A killed process cannot safely repeat this send.
-                if not channel_delivery_state.record(state_path, Path(state_dir) / LOG_FILE, key, day, "uncertain", reserve=True):
+                import random_delivery
+                if dispatch and not dispatch.authorize(line):
+                    return
+                if dispatch:
+                    request["expiresAt"] = dispatch.task["deadline"] * 1000
+                def reserve_attempt():
+                    return channel_delivery_state.record(state_path, Path(state_dir) / LOG_FILE, key, day, "uncertain", reserve=True)
+                reserved = reserve_attempt() if dispatch else random_delivery.fixed_reserve(
+                    random_delivery.identity(str(day), slug, "daily", "telegram", key), reserve_attempt, env, expected_epoch=fixed_epoch)
+                if not reserved:
                     continue
                 import delivery_receipts
                 delivery_receipts.target("telegram", key, "uncertain", env=env)
@@ -281,6 +304,8 @@ def run(*, slug, campaign, membership, day, image_paths, state_dir, argv=None, e
                 outcome = answer["result"]["status"] if answer.get("ok") else answer.get("kind", "chat")
                 if outcome not in (*SENT, "session", "blocked", "usage", "chat", "media"):
                     outcome = "uncertain"
+                if dispatch:
+                    dispatch.observe(outcome if outcome in SENT else "failed")
                 if outcome in SENT:
                     ledger.record(day)
                     mark_sent(key, outcome, (answer.get("result") or {}).get("messageIds") or answer.get("messageIds"))

@@ -387,3 +387,21 @@ test("a QR identity probe preserves password challenges and does not hide other 
   await assert.rejects(run({ op: "qr_poll", session: "p" }, { lib: failed, env: ENV }), /network down/);
   assert.ok(!failed.calls.some(([name]) => name === "call"));
 });
+
+test('random delivery preserves its deadline and never starts an expired send', async () => {
+  const expiresAt = Date.now() - 1;
+  const parsed = request({ expiresAt });
+  assert.equal(parsed.expiresAt, expiresAt);
+  const lib = fakeLib();
+  await assert.rejects(post(new lib.TelegramClient({}), lib, parsed), /window ended/);
+  assert.equal(lib.calls.filter(([name]) => name === 'sendText').length, 0);
+});
+
+test('a Telegram retry cannot wait beyond the random delivery window', async () => {
+  const lib = fakeLib({ sendText: rpc('FLOOD_WAIT_%d', { seconds: 20 }) });
+  const slept = [];
+  await assert.rejects(post(new lib.TelegramClient({}), lib, request({ expiresAt: Date.now() + 1000 }),
+    { sleep: async ms => slept.push(ms) }), /window ends before/);
+  assert.equal(lib.calls.filter(([name]) => name === 'sendText').length, 1);
+  assert.deepEqual(slept, []);
+});

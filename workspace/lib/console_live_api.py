@@ -135,6 +135,7 @@ class LiveViews:
         model = {"roster": roster, "date": str(day), "groups": groups, "campaigns": campaigns, "config": config,
                  "context": {"accounts": bridge.accounts(config["membership"]),
                     "capSettings": bridge.cap_settings(config["membership"]),
+                    "randomDelivery": __import__("random_delivery").Store(self.env).report(config["membership"].get("defaults") or {}),
                     "writes": bridge.write_capabilities(), "actions": bridge.action_capabilities()},
                  "disabledPromos": sorted(bridge.disabled_promos(day))}
         self.cache = (signature, model)
@@ -258,7 +259,7 @@ class LiveViews:
                         independent.extend(slot for slot in slots if slot["slug"] == row["slug"])
                 slots = independent
                 payload = {"date": model["date"], "timezone": "Africa/Harare", "slots": slots,
-                           "writes": model["context"]["writes"]}
+                           "writes": model["context"]["writes"], "randomDelivery": model["context"]["randomDelivery"]}
                 revision = digest(payload)
                 return self._with_roster({"sync": sync, "revision": revision, **({"unchanged": True} if params.get("since") == revision else payload)})
             if route == "group":

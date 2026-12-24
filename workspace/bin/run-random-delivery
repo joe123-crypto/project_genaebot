@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Read-only sender, supervised by console-api; reuse its published SQLite index."""
+from pathlib import Path
+import signal
+import sys
+import threading
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import console_live_index
+import promo_config
+import random_delivery_runtime
+
+if __name__ == "__main__":
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *args: stop.set())
+    signal.signal(signal.SIGINT, lambda *args: stop.set())
+    index = console_live_index.Index()
+    def source():
+        config, _ = index.snapshot()
+        return promo_config.resolve(None, config_loader=lambda *args, **kwargs: config)
+    try:
+        random_delivery_runtime.run(stop, source)
+    finally:
+        index.close()

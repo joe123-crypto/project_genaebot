@@ -78,7 +78,7 @@ EDITABLE = {
     "lines": ("number", "channel", "name", "facebookUserId", "telegramUserId", "phone"),
     "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks", "deliveryMode", "failureAlertTo"),
     "settings": ("activity", "caps_enabled", "rotation_enabled", "contact_account",
-                 "bands"),
+                 "bands", "random_delivery_enabled"),
 }
 # Collections a patch may bring into existence. A group is discovered on
 # WhatsApp and a line is linked to it; both exist before the document does.
@@ -143,7 +143,7 @@ def plan_writes(desired, existing):
     return writes, strays, unchanged
 
 
-def commit(project, token, writes, deletes, *, opener=None, sleep=None, env=None):
+def commit(project, token, writes, deletes, *, opener=None, sleep=None, env=None, field_masks=None):
     """Apply full-document replaces and deletes, ``COMMIT_BATCH`` at a time.
     A replace without an update mask overwrites the whole document, which is what
     makes re-running the seed idempotent.
@@ -157,6 +157,11 @@ def commit(project, token, writes, deletes, *, opener=None, sleep=None, env=None
     operations = [{"update": {"name": "%s/%s/%s" % (base, write[0], write[1]),
                               "fields": operator_config.encode_fields(write[2])}}
                   for write in writes]
+    if field_masks:
+        for operation, write in zip(operations, writes):
+            fields = field_masks.get((write[0], write[1]))
+            if fields is not None:
+                operation["updateMask"] = {"fieldPaths": fields}
     operations += [{"delete": "%s/%s/%s" % (base, collection, doc_id)}
                    for collection, doc_id in deletes]
     url = "%s/%s:commit" % (operator_config.API_ROOT, operator_config.database_documents(project))
@@ -443,7 +448,7 @@ def audit_document(actor, collection, doc_id, before, after, now=None, reason=No
 
 
 def write(collection, doc_id, patch, actor, env=None, *, opener=None, signer=None,
-          now=None, sleep=None, dry_run=False):
+          now=None, sleep=None, dry_run=False, expected_revision=None):
     """Validate and commit one change. Returns what happened::
 
         {"collection", "id", "change": "created" | "updated" | "unchanged",
@@ -455,6 +460,13 @@ def write(collection, doc_id, patch, actor, env=None, *, opener=None, signer=Non
     read at all -- a write must never be applied to a guess at the current state.
     """
     env = os.environ if env is None else env
+    if collection == "settings" and "random_delivery_enabled" in patch:
+        if doc_id != "defaults" or set(patch) != {"random_delivery_enabled"}:
+            raise WriteRefused("Save random delivery separately from other settings.")
+        import random_delivery
+        return random_delivery.write_setting(patch["random_delivery_enabled"], expected_revision, actor, env, dry_run=dry_run)
+    if expected_revision is not None:
+        raise WriteRefused("A revision is accepted only for random delivery settings.")
     if collection == "groups":
         from console_campaigns import Store
         results = []
@@ -504,7 +516,8 @@ def write(collection, doc_id, patch, actor, env=None, *, opener=None, signer=Non
     commit(project, token,
            [(collection, doc_id, fields, before is not None),
             (AUDIT_COLLECTION, entry_id, entry, False)],
-           [], opener=opener, sleep=sleep, env=env)
+           [], opener=opener, sleep=sleep, env=env,
+           field_masks={(collection, doc_id): list(patch)} if collection == "settings" else None)
     result["audit"] = entry_id
     return result
 
