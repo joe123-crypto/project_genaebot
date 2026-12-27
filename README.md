@@ -1720,8 +1720,18 @@ Unknown write outcomes are never replayed. Status is refused while a saved
 configuration is not applied or its revision changes during a read; action
 acknowledgements are checked against the final enabled and running state.
 The bridge enforces its response deadline even after partial output, with a
-1 MiB response limit. QR sessions expire after three minutes;
-closing a console dialog stops polling, and Link resumes an active attempt.
+1 MiB response limit. The persistent bridge owns a bounded pairing worker, so
+closing a console dialog stops browser polling while the bot keeps connecting.
+Session reads return the worker's latest result without driving gateway work.
+Worker ticks and account actions share an exclusive operation guard. QR codes
+retain their native three-minute lifetime; after WhatsApp accepts pairing,
+activation gets a separate five-minute deadline that retries cannot extend.
+Temporary failures back off to four, eight, then at most fifteen seconds, with
+successful reads restoring two-second checks. Terminal states and shutdown cancel
+the worker. Link resumes the same attempt and a running line is reported as
+connected only after live status confirms it. Deploy the companion console update
+to pause routine polling during pairing and reserve the creator's session ownership
+through the maximum eight-minute attempt. Gateway transport settings are unchanged.
 Native pairing is checked before conflicting controls, including after API restart.
 
 The default account's explicit enabled flag is now preserved on boot; absent
