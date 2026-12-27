@@ -15,6 +15,9 @@ const METHODS = new Set(['config.get', 'config.set', 'channels.status', 'channel
   'channels.stop', 'channels.logout', 'web.login.start', 'web.login.wait']);
 const QR = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
 const terminal = new Set(['connected', 'expired', 'failed']);
+const QR_LIFETIME_MS = 180_000;
+const ACTIVATION_LIFETIME_MS = 300_000;
+const pairingDelay = failures => [2000, 4000, 8000, 15_000][Math.min(failures, 3)];
 export class ControlError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -119,8 +122,21 @@ export async function publishRosterControl(accountId, state, identity) {
 }
 
 export function createAccountController(gateway, { now = Date.now, killSwitch = false, readIdentity = readAccountIdentity,
-  publishRoster = publishRosterControl, recoveryStatus = publicWhatsAppRecovery, retryRecovery = requestWhatsAppRecovery } = {}) {
+  publishRoster = publishRosterControl, recoveryStatus = publicWhatsAppRecovery, retryRecovery = requestWhatsAppRecovery,
+  schedule = setTimeout, cancel = clearTimeout } = {}) {
   const sessions = new Map();
+  let closed = false;
+  let operation = null;
+  // A worker and an operator action must never interleave configuration writes.
+  // Contending actions receive the bridge's existing busy response, while cheap
+  // session reads remain available even during a slow gateway operation.
+  function exclusively(work) {
+    if (closed) throw new ControlError(503, 'Account controls are closed.');
+    if (operation) throw new ControlError(409, 'An account operation is in progress. Refresh status before retrying.');
+    const pending = Promise.resolve().then(work).finally(() => { if (operation === pending) operation = null; });
+    operation = pending;
+    return pending;
+  }
   const params = (accountId) => ({ channel: 'whatsapp', accountId });
   async function snapshot() {
     const value = await gateway.request('config.get');
@@ -148,8 +164,9 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
     if (accountId === 'default' && killSwitch) throw new ControlError(409, 'REPLIES_DISABLED prevents starting the default account.');
     if (config.channels?.whatsapp?.enabled === false) throw new ControlError(409, 'WhatsApp is disabled in gateway configuration.');
   }
-  async function setEnabled(accountId, enabled, { create = false } = {}) {
+  async function setEnabled(accountId, enabled, { create = false, guard = () => true } = {}) {
     const snap = await snapshot();
+    if (!guard()) return;
     if (create && configuredIds(snap.config).includes(accountId)) throw new ControlError(409, 'This account already exists. Link it from its account card.');
     if (!create) requireAccount(snap.config, accountId);
     if (enabled) checkStart(snap.config, accountId);
@@ -171,6 +188,7 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
     // Publication can be deferred while work drains. Never act on old runtime config.
     for (let attempt = 0; attempt < 30; attempt++) {
       const applied = await snapshot();
+      if (!guard()) return;
       if (applied.config.channels?.whatsapp?.accounts?.[accountId]?.enabled === enabled &&
           isApplied(applied)) return;
       await delay(200);
@@ -217,10 +235,68 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
   function expireSessions() {
     for (const [id, session] of sessions) {
       if (now() >= session.expiresAt && !terminal.has(session.state)) {
-        session.state = 'expired'; session.qrDataUrl = null;
+        endSession(session, 'expired');
       }
       if (now() >= session.expiresAt + 60_000) sessions.delete(id);
     }
+  }
+  function endSession(session, state) {
+    session.state = state;
+    session.qrDataUrl = null;
+    cancel(session.timer);
+    session.timer = null;
+  }
+  function currentSession(session) {
+    expireSessions();
+    return !closed && sessions.get(session.id) === session && !terminal.has(session.state);
+  }
+  function confirmLogin(session) {
+    if (!session.loginConfirmed) {
+      session.loginConfirmed = true;
+      session.expiresAt = now() + ACTIVATION_LIFETIME_MS;
+    }
+    session.qrDataUrl = null;
+  }
+  function schedulePairing(session, interval = pairingDelay(session.failures ?? 0)) {
+    if (!currentSession(session)) return;
+    cancel(session.timer);
+    session.timer = schedule(() => runPairing(session), Math.max(0, Math.min(interval, session.expiresAt - now())));
+    session.timer.unref?.();
+  }
+  async function runPairing(session) {
+    session.timer = null;
+    if (!currentSession(session)) return;
+    if (operation) { schedulePairing(session, 2000); return; }
+    try {
+      await exclusively(() => advancePairing(session));
+      session.failures = 0;
+    } catch (error) {
+      // Only transient reads/configuration conflicts are retried. Raw errors and
+      // gateway messages are never retained in the public pairing snapshot.
+      if (error instanceof ControlError && ![409, 502, 503, 504].includes(error.status)) endSession(session, 'failed');
+      else session.failures = Math.min((session.failures ?? 0) + 1, 3);
+    }
+    schedulePairing(session);
+  }
+  async function advancePairing(session) {
+    if (!currentSession(session)) return;
+    if (session.loginConfirmed) { await finishLink(session); return; }
+    const result = await gateway.request('web.login.wait', { ...params(session.accountId), timeoutMs: 1000,
+      ...(session.gatewaySessionKey ? { sessionKey: session.gatewaySessionKey } : {}),
+      ...(session.qrDataUrl ? { currentQrDataUrl: session.qrDataUrl } : {}) });
+    if (!currentSession(session)) return;
+    updateQr(session, result);
+    if (result.connected) {
+      confirmLogin(session);
+      await finishLink(session);
+    } else if (/no active .*login/i.test(result.message ?? '')) {
+      // A previous wait response can be lost after native login succeeds.
+      const account = (await status()).accounts.find(a => a.id === session.accountId);
+      if (!currentSession(session)) return;
+      if (account?.linked === true) { confirmLogin(session); await finishLink(session); }
+      else endSession(session, 'expired');
+    } else if (result.expired || /expired/i.test(result.message ?? '')) endSession(session, 'expired');
+    else if (/failed|ended without|logged out/i.test(result.message ?? '')) endSession(session, 'failed');
   }
   function activeSession(accountId) {
     expireSessions();
@@ -237,40 +313,31 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
     }
   }
   async function finishLink(session) {
-    await setEnabled(session.accountId, true);
-    await gateway.request('channels.start', params(session.accountId));
-    const current = await status();
-    const account = current.accounts.find((a) => a.id === session.accountId);
-    if (!account?.enabled || !account.linked || !account.running) throw new ControlError(502, 'Linked, but activation is not confirmed yet. Refresh account status.');
-    session.state = 'connected'; session.qrDataUrl = null;
+    // web.login.wait consumes the native login on success. Remember that result
+    // before activation, so a slow reload/read cannot send us back to QR login.
+    if (!currentSession(session)) return;
+    if (!session.activationEnabled) {
+      await setEnabled(session.accountId, true, { guard: () => currentSession(session) });
+      if (!currentSession(session)) return;
+      session.activationEnabled = true;
+    }
+    let account = (await status()).accounts.find((a) => a.id === session.accountId);
+    if (!currentSession(session)) return;
+    if (!account?.enabled) return;
+    if (account?.running !== true && !session.activationRequested) {
+      // Do not replay an uncertain start; subsequent polls reconcile live state.
+      session.activationRequested = true;
+      await gateway.request('channels.start', params(session.accountId));
+      if (!currentSession(session)) return;
+      account = (await status()).accounts.find((a) => a.id === session.accountId);
+    }
+    if (currentSession(session) && account?.enabled && account.linked === true && account.running === true && account.connected === true) {
+      endSession(session, 'connected');
+    }
   }
-  return {
-    async dispatch(input) {
+  async function dispatchOperation(input) {
       const { action, accountId } = input;
       if (action === 'list') return status();
-      if (action === 'session-account') {
-        expireSessions();
-        const session = sessions.get(input.sessionId);
-        if (!session) throw new ControlError(404, 'Pairing session expired. Start Link again.');
-        return { accountId: session.accountId };
-      }
-      if (action === 'link-status') {
-        expireSessions();
-        const session = sessions.get(input.sessionId);
-        if (!session) throw new ControlError(404, 'Pairing session expired. Start Link again.');
-        if (!terminal.has(session.state)) {
-          try {
-            const result = await gateway.request('web.login.wait', { ...params(session.accountId), timeoutMs: 1000,
-              ...(session.gatewaySessionKey ? { sessionKey: session.gatewaySessionKey } : {}),
-              ...(session.qrDataUrl ? { currentQrDataUrl: session.qrDataUrl } : {}) });
-            updateQr(session, result);
-            if (result.connected) await finishLink(session);
-            else if (result.expired || /expired|no active .*login/i.test(result.message ?? '')) { session.state = 'expired'; session.qrDataUrl = null; }
-            else if (/failed|ended without|logged out/i.test(result.message ?? '')) { session.state = 'failed'; session.qrDataUrl = null; }
-          } catch (error) { session.state = 'failed'; session.qrDataUrl = null; throw error; }
-        }
-        return publicSession(session);
-      }
       if (typeof accountId !== 'string' || !ACCOUNT_ID.test(accountId)) throw new ControlError(400, 'Use an account ID of 1–64 lowercase letters, digits, underscores or hyphens.');
       if (['delete-check', 'delete-unlink', 'forget'].includes(action)) {
         const snap = await snapshot();
@@ -353,15 +420,18 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         else requireAccount(snap.config, accountId);
         const current = input.create ? undefined : (await status()).accounts.find(a => a.id === accountId);
         if (current?.connected !== true) await publishRoster(accountId, 'starting', await readIdentity(snap.config, accountId));
-        const session = { id: randomUUID(), accountId, state: 'waiting', qrDataUrl: null, expiresAt: now() + 180_000 };
+        const session = { id: randomUUID(), accountId, state: 'waiting', qrDataUrl: null, expiresAt: now() + QR_LIFETIME_MS };
         sessions.set(session.id, session);
         try {
           const result = await gateway.request('web.login.start', { ...params(accountId), force: false, timeoutMs: 10_000 });
           updateQr(session, result);
-          if (result.connected || !result.qrDataUrl && (await status()).accounts.find((a) => a.id === accountId)?.linked) await finishLink(session);
+          if (result.connected || !result.qrDataUrl && (await status()).accounts.find((a) => a.id === accountId)?.linked) confirmLogin(session);
           else if (!session.qrDataUrl) throw new ControlError(502, 'Could not generate a WhatsApp QR. Refresh status and try Link again.');
+          schedulePairing(session);
           return publicSession(session);
-        } catch (error) { session.state = 'failed'; throw error; }
+        } catch (error) {
+          endSession(session, 'failed'); throw error;
+        }
       }
       requireAccount(snap.config, accountId);
       if (action === 'start' || action === 'recover') checkStart(snap.config, accountId);
@@ -421,6 +491,23 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         throw new ControlError(502, 'Account operation is not confirmed yet. Refresh status before retrying.');
       }
       return current;
+  }
+  return {
+    async dispatch(input) {
+      if (closed) throw new ControlError(503, 'Account controls are closed.');
+      if (input.action === 'link-status' || input.action === 'session-account') {
+        expireSessions();
+        const session = sessions.get(input.sessionId);
+        if (!session) throw new ControlError(404, 'Pairing session expired. Start Link again.');
+        return input.action === 'session-account' ? { accountId: session.accountId } : publicSession(session);
+      }
+      return exclusively(() => dispatchOperation(input));
+    },
+    async close() {
+      closed = true;
+      for (const session of sessions.values()) { cancel(session.timer); session.timer = null; }
+      await operation?.catch(() => {});
+      sessions.clear();
     },
   };
 }
@@ -443,7 +530,7 @@ async function main() {
           error: error instanceof ControlError ? error.message : 'Account control failed. Refresh status before retrying.' }) + '\n');
       }
     }
-  } finally { await gateway.close(); }
+  } finally { await controller.close(); await gateway.close(); }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch(() => { process.stderr.write('Account control bridge unavailable.\n'); process.exitCode = 1; });

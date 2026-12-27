@@ -1,5 +1,6 @@
 """The HTTP service keeps one bounded bridge process, not one gateway per poll."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -13,6 +14,55 @@ SPEC.loader.exec_module(MODULE)
 
 
 class AccountControlsTests(unittest.TestCase):
+    def test_pairing_finishes_in_the_persistent_process_while_the_browser_is_absent(self):
+        controller_url = (Path(__file__).parents[1] / "workspace/lib/console_accounts.mjs").resolve().as_uri()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"GENAIE_LINE_DELETION": "0"}):
+            script = Path(directory) / "bridge.mjs"
+            script.write_text("import { createAccountController } from " + json.dumps(controller_url) + ";\n" + '''
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+let config = { channels: { whatsapp: { accounts: { sales: { enabled: false } } } } };
+const row = { accountId: 'sales', linked: false, running: false, connected: false };
+let waiting = false;
+const gateway = { async request(method, params) {
+  if (method === 'config.get') return { valid: true, hash: 'revision', config, parsed: config,
+    configRevisionHash: 'active', appliedConfigHash: 'active' };
+  if (method === 'config.set') { config = JSON.parse(params.raw); return { ok: true }; }
+  if (method === 'channels.status') return { channelAccounts: { whatsapp: [row] } };
+  if (method === 'web.login.start') return { qrDataUrl: 'data:image/png;base64,YQ==' };
+  if (method === 'web.login.wait') { waiting = true; await delay(150); row.linked = true; return { connected: true }; }
+  if (method === 'channels.start') { row.running = row.connected = true; return { started: true }; }
+  throw new Error('Unexpected gateway method');
+} };
+const controller = createAccountController(gateway, {
+  publishRoster: async () => {}, readIdentity: async () => ({ linked: row.linked, number: null }),
+  schedule: (callback, ms) => setTimeout(callback, Math.min(ms, 25)),
+});
+try {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const input = JSON.parse(line);
+    const payload = input.action === 'worker-state' ? { waiting, connected: row.connected }
+      : await controller.dispatch(input);
+    process.stdout.write(JSON.stringify({ ok: true, payload }) + '\\n');
+  }
+} finally { await controller.close(); }
+''')
+            bridge = MODULE.AccountControls(str(script))
+            self.addCleanup(bridge.close)
+            status, body = bridge.run({"action": "link", "accountId": "sales"})
+            self.assertEqual(status, 200)
+            session = json.loads(body)
+            self.assertEqual(session["state"], "waiting")
+            # Stop sending browser requests, but leave the persistent bridge alive.
+            time.sleep(0.08)
+            self.assertTrue(json.loads(bridge.run({"action": "worker-state"})[1])["waiting"])
+            self.assertEqual(json.loads(bridge.run({"action": "link-status", "sessionId": session["id"]})[1])["state"], "waiting")
+            time.sleep(0.2)
+            status, body = bridge.run({"action": "link-status", "sessionId": session["id"]})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["state"], "connected")
+            self.assertIsNone(json.loads(body)["qrDataUrl"])
+
     def test_only_deletion_badges_are_cached_and_actions_invalidate_them(self):
         bridge = MODULE.AccountControls()
         bridge.exchange = Mock(side_effect=lambda request: {"accounts": [{"id": "line", "connected": bridge.exchange.call_count % 2 == 1}]})
