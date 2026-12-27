@@ -1160,6 +1160,21 @@ new `workspace/lib/console_accounts.mjs`. Deploy the backend before enabling the
 console controls. The gateway token stays inside the container; the local console
 uses only `BOT_API_BASE_URL` and the matching `BOT_API_TOKEN`.
 
+The persistent account bridge also owns pairing progress. One bounded worker per
+attempt checks the native login and activates the line independently of browser
+polling; its gateway work is serialized with account actions. Session reads return
+the latest result without driving another gateway request. QR codes retain their
+native three-minute lifetime. Once WhatsApp accepts pairing, activation has a
+separate five-minute deadline, set once. Worker failures back off from two-second
+checks to four, eight, and at most fifteen seconds; successful reads reset the
+delay. Terminal states and shutdown cancel the timers. Browser closure does not
+stop the worker; restarting the API still uses existing saved-login recovery.
+
+Deploy the companion console update to pause routine account/membership polling
+during pairing and retain the creator's session reservation for the maximum
+eight-minute attempt. The public session states and response shape are unchanged;
+`waiting` with no QR means activation, and `expiresAt` is then its deadline.
+
 Firestore configuration inside those responses has a separate three-minute,
 process-shared display cache at `$GENAIE_FIRESTORE_DIR/console-config.json`
 (default `$OPENCLAW_STATE_DIR/runtime/firestore`). Private cache and lock files

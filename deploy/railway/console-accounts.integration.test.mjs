@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { loadCampaignGatewayClient } from '../../workspace/lib/gateway_campaign.mjs';
 import { createAccountController, createControlTransport } from '../../workspace/lib/console_accounts.mjs';
 
@@ -85,8 +86,17 @@ test('pinned SDK and schemas accept the full account lifecycle', { skip: !proces
     });
   });
   const controller = createAccountController(transport, { publishRoster: async () => {}, readIdentity: async () => ({ linked: null, number: null }) });
+  t.after(() => controller.close());
   const session = await controller.dispatch({ action: 'link', accountId: 'sales', create: true });
-  assert.equal((await controller.dispatch({ action: 'link-status', sessionId: session.id })).state, 'connected');
+  // The persistent worker completes the native handoff without a browser poll.
+  const deadline = Date.now() + 10_000;
+  let linked;
+  do {
+    linked = await controller.dispatch({ action: 'link-status', sessionId: session.id });
+    if (linked.state === 'connected') break;
+    await delay(50);
+  } while (Date.now() < deadline);
+  assert.equal(linked.state, 'connected');
   await controller.dispatch({ action: 'pause', accountId: 'sales' });
   await controller.dispatch({ action: 'start', accountId: 'sales' });
   await controller.dispatch({ action: 'unlink', accountId: 'sales' });
