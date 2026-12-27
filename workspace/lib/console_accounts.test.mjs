@@ -98,6 +98,108 @@ test('pairing failure hides QR and never exposes upstream messages', async () =>
   assert.equal(JSON.stringify(failed).includes('private'), false);
 });
 
+test('temporary wait failures retain the same QR and allow a slow scan to finish', async () => {
+  let now = 0;
+  const f = fixture({ now: () => now });
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'sales', create: true });
+  const request = f.gateway.request.bind(f.gateway);
+  let unavailable = true;
+  f.gateway.request = async (method, params) => {
+    if (method === 'web.login.wait' && unavailable) throw new ControlError(502, 'Gateway operation could not be confirmed.');
+    return request(method, params);
+  };
+  await assert.rejects(f.controller.dispatch({ action: 'link-status', sessionId: session.id }), /could not be confirmed/);
+  const resumed = await f.controller.dispatch({ action: 'link', accountId: 'sales' });
+  assert.equal(resumed.id, session.id);
+  assert.equal(resumed.qrDataUrl, session.qrDataUrl);
+  now = 150_000;
+  unavailable = false;
+  assert.equal((await f.controller.dispatch({ action: 'link-status', sessionId: session.id })).state, 'connected');
+  assert.equal(f.calls.filter(c => c.method === 'web.login.start').length, 1);
+});
+
+test('scan confirmation survives a failed activation status read without waiting on a consumed login', async () => {
+  const f = fixture();
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'sales', create: true });
+  const request = f.gateway.request.bind(f.gateway);
+  let unavailable = true;
+  f.gateway.request = async (method, params) => {
+    if (method === 'channels.status' && unavailable) throw new ControlError(503, 'Status temporarily unavailable.');
+    return request(method, params);
+  };
+  await assert.rejects(f.controller.dispatch({ action: 'link-status', sessionId: session.id }), /temporarily unavailable/);
+  const resumed = await f.controller.dispatch({ action: 'link', accountId: 'sales' });
+  assert.equal(resumed.id, session.id);
+  assert.equal(resumed.state, 'waiting');
+  assert.equal(resumed.qrDataUrl, null);
+  unavailable = false;
+  assert.equal((await f.controller.dispatch({ action: 'link-status', sessionId: session.id })).state, 'connected');
+  assert.equal(f.calls.filter(c => c.method === 'web.login.wait').length, 1);
+  assert.equal(f.calls.filter(c => c.method === 'web.login.start').length, 1);
+});
+
+test('a running channel still connecting stays pending and is not started again', async () => {
+  const f = fixture();
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'sales', create: true });
+  const request = f.gateway.request.bind(f.gateway);
+  f.gateway.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method === 'channels.start') f.states.sales.connected = false;
+    return result;
+  };
+  for (let poll = 0; poll < 3; poll++) {
+    const pending = await f.controller.dispatch({ action: 'link-status', sessionId: session.id });
+    assert.equal(pending.state, 'waiting');
+    assert.equal(pending.qrDataUrl, null);
+  }
+  f.states.sales.connected = true;
+  assert.equal((await f.controller.dispatch({ action: 'link-status', sessionId: session.id })).state, 'connected');
+  assert.equal(f.calls.filter(c => c.method === 'channels.start').length, 1);
+  assert.equal(f.calls.filter(c => c.method === 'web.login.wait').length, 1);
+});
+
+test('lost start acknowledgement is reconciled without replaying the start', async () => {
+  const f = fixture();
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'sales', create: true });
+  const request = f.gateway.request.bind(f.gateway);
+  f.gateway.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method === 'channels.start') throw new ControlError(502, 'Start acknowledgement lost.');
+    return result;
+  };
+  await assert.rejects(f.controller.dispatch({ action: 'link-status', sessionId: session.id }), /acknowledgement lost/);
+  assert.equal((await f.controller.dispatch({ action: 'link-status', sessionId: session.id })).state, 'connected');
+  assert.equal(f.calls.filter(c => c.method === 'channels.start').length, 1);
+});
+
+test('lost native login success is recovered from live linked status', async () => {
+  const f = fixture();
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'sales', create: true });
+  const request = f.gateway.request.bind(f.gateway);
+  let loseAck = true;
+  f.gateway.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method === 'web.login.wait' && loseAck) {
+      loseAck = false;
+      throw new ControlError(502, 'Login acknowledgement lost.');
+    }
+    return result;
+  };
+  await assert.rejects(f.controller.dispatch({ action: 'link-status', sessionId: session.id }), /acknowledgement lost/);
+  assert.equal((await f.controller.dispatch({ action: 'link-status', sessionId: session.id })).state, 'connected');
+  assert.equal(f.calls.filter(c => c.method === 'web.login.start').length, 1);
+});
+
+test('a missing native login without a linked account expires without activation', async () => {
+  const f = fixture();
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'sales', create: true });
+  f.pairing.delete('sales');
+  const expired = await f.controller.dispatch({ action: 'link-status', sessionId: session.id });
+  assert.equal(expired.state, 'expired');
+  assert.equal(expired.qrDataUrl, null);
+  assert.equal(f.calls.some(c => c.method === 'channels.start'), false);
+});
+
 test('QR expires without restarting the gateway login on every status poll', async () => {
   let now = 0;
   const f = fixture({ now: () => now });

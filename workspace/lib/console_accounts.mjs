@@ -237,12 +237,21 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
     }
   }
   async function finishLink(session) {
+    // web.login.wait consumes the native login on success. Remember that result
+    // before activation, so a slow reload/read cannot send us back to QR login.
+    session.loginConfirmed = true;
+    session.qrDataUrl = null;
     await setEnabled(session.accountId, true);
-    await gateway.request('channels.start', params(session.accountId));
-    const current = await status();
-    const account = current.accounts.find((a) => a.id === session.accountId);
-    if (!account?.enabled || !account.linked || !account.running) throw new ControlError(502, 'Linked, but activation is not confirmed yet. Refresh account status.');
-    session.state = 'connected'; session.qrDataUrl = null;
+    let account = (await status()).accounts.find((a) => a.id === session.accountId);
+    if (account?.running !== true && !session.activationRequested) {
+      // Do not replay an uncertain start; subsequent polls reconcile live state.
+      session.activationRequested = true;
+      await gateway.request('channels.start', params(session.accountId));
+      account = (await status()).accounts.find((a) => a.id === session.accountId);
+    }
+    if (account?.enabled && account.linked === true && account.running === true && account.connected === true) {
+      session.state = 'connected';
+    }
   }
   return {
     async dispatch(input) {
@@ -259,15 +268,24 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         const session = sessions.get(input.sessionId);
         if (!session) throw new ControlError(404, 'Pairing session expired. Start Link again.');
         if (!terminal.has(session.state)) {
-          try {
+          if (session.loginConfirmed) await finishLink(session);
+          else {
             const result = await gateway.request('web.login.wait', { ...params(session.accountId), timeoutMs: 1000,
               ...(session.gatewaySessionKey ? { sessionKey: session.gatewaySessionKey } : {}),
               ...(session.qrDataUrl ? { currentQrDataUrl: session.qrDataUrl } : {}) });
             updateQr(session, result);
             if (result.connected) await finishLink(session);
-            else if (result.expired || /expired|no active .*login/i.test(result.message ?? '')) { session.state = 'expired'; session.qrDataUrl = null; }
+            else if (/no active .*login/i.test(result.message ?? '')) {
+              // A previous wait response can be lost after native login succeeds.
+              const account = (await status()).accounts.find(a => a.id === session.accountId);
+              if (account?.linked === true) await finishLink(session);
+              else { session.state = 'expired'; session.qrDataUrl = null; }
+            }
+            else if (result.expired || /expired/i.test(result.message ?? '')) { session.state = 'expired'; session.qrDataUrl = null; }
             else if (/failed|ended without|logged out/i.test(result.message ?? '')) { session.state = 'failed'; session.qrDataUrl = null; }
-          } catch (error) { session.state = 'failed'; session.qrDataUrl = null; throw error; }
+          }
+          // Transport/config/status failures leave this attempt intact. Only an
+          // explicit native failure or its fixed deadline ends the session.
         }
         return publicSession(session);
       }
@@ -361,7 +379,10 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
           if (result.connected || !result.qrDataUrl && (await status()).accounts.find((a) => a.id === accountId)?.linked) await finishLink(session);
           else if (!session.qrDataUrl) throw new ControlError(502, 'Could not generate a WhatsApp QR. Refresh status and try Link again.');
           return publicSession(session);
-        } catch (error) { session.state = 'failed'; throw error; }
+        } catch (error) {
+          if (session.loginConfirmed) return publicSession(session);
+          session.state = 'failed'; throw error;
+        }
       }
       requireAccount(snap.config, accountId);
       if (action === 'start' || action === 'recover') checkStart(snap.config, accountId);
