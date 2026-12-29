@@ -60,7 +60,7 @@ export function createWhatsAppWebVersionResolver({ fetchImpl = fetch, now = Date
   let cached = null;
   let announced = null;
   let generation = refreshGeneration;
-  return async function resolveWhatsAppWebVersion(fallback, { authDir } = {}) {
+  return async function resolveWhatsAppWebVersion(fallback, { authDir, maxAgeMs = ttlMs } = {}) {
     if (generation !== refreshGeneration) { generation = refreshGeneration; cached = null; }
     const key = accountKey(authDir), state = versionState(root);
     const rejected = version => key && Array.isArray(state.rejected[key]) && state.rejected[key].includes(version.join('.'));
@@ -70,7 +70,13 @@ export function createWhatsAppWebVersionResolver({ fetchImpl = fetch, now = Date
       return { version };
     };
     const fallbackVersion = async () => use(state.lastGood && !rejected(state.lastGood) ? state.lastGood : (await fallback()).version);
-    if (cached && now() < cached.until) {
+    // Ordinary reconnects may reuse the six-hour cache. New QR sockets need a
+    // recently checked revision: an obsolete revision can still issue QRs that
+    // the phone cannot finish linking. Failed lookups retain their independent
+    // retry delay, so a short pairing cache cannot create a fetch storm.
+    const freshEnough = cached && (cached.version === null ||
+      now() - cached.fetchedAt < Math.max(0, Math.min(ttlMs, maxAgeMs)));
+    if (cached && now() < cached.until && freshEnough) {
       return cached.version && !rejected(cached.version) ? use(cached.version) : await fallbackVersion();
     }
     try {
@@ -81,7 +87,7 @@ export function createWhatsAppWebVersionResolver({ fetchImpl = fetch, now = Date
       if (!Number.isSafeInteger(revision) || revision <= 0) throw new Error('no client revision');
       const version = [2, 3000, revision];
       if (rejected(version)) throw new Error('revision previously rejected');
-      cached = { version, until: now() + ttlMs };
+      cached = { version, fetchedAt: now(), until: now() + ttlMs };
       // Say which revision the socket opens with: a silent success is
       // indistinguishable from an unpatched adapter when a handshake is refused.
       if (announced !== revision) {

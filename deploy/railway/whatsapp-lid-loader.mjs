@@ -244,7 +244,7 @@ export function patchWhatsAppWebVersion(source) {
   const anchor = 'const { version } = await fetchLatestBaileysVersion();';
   if (source.split(anchor).length !== 2) throw new Error('WhatsApp web version contract changed; review adapter before upgrading');
   return `${marker}\nimport { createWhatsAppWebVersionResolver as genaieCreateWhatsAppWebVersionResolver } from ${JSON.stringify(WEB_VERSION_HELPER)};\nconst genaieResolveWhatsAppWebVersion = genaieCreateWhatsAppWebVersionResolver();\n` + source
-    .replace(anchor, 'const { version } = await genaieResolveWhatsAppWebVersion(fetchLatestBaileysVersion, { authDir });');
+    .replace(anchor, 'const { version } = await genaieResolveWhatsAppWebVersion(fetchLatestBaileysVersion, { authDir, maxAgeMs: typeof opts.onQr === "function" ? 30_000 : undefined });');
 }
 
 export function patchWhatsAppSocketSecurity(source) {
