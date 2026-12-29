@@ -157,3 +157,12 @@ test('actual socket save hooks distinguish successful persistence from storage f
     f.audit.finish();
   }
 });
+
+test('a delayed credential save retains its original socket generation after replacement', () => {
+  const f = journal();
+  const first = f.audit.observe({ ev: new EventEmitter() });
+  f.audit.observe({ ev: new EventEmitter() });
+  first.event('credentials_persisted');
+  assert.equal(f.records.at(-1).socketGeneration, 1);
+  f.audit.finish();
+});

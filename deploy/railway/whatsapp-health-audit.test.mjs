@@ -190,12 +190,13 @@ test('actual monitor starts discovery on its existing socket and stops it on dis
 test('pairing stages accept bounded metadata and discard private or malformed fields', t => {
   const f = journal(t);
   f.write({ event: 'pairing', stage: 'socket_closed', elapsedMs: 1200, socketGeneration: 2,
-    webVersion: '2.3000.123456', statusCode: 408, qr: 'secret QR', authDir: '/secret/path', error: 'private' });
+    adapterVersion: '2026.9.9', webVersion: '2.3000.123456', statusCode: 408, qr: 'secret QR', authDir: '/secret/path', error: 'private' });
   f.write({ event: 'pairing', stage: 'raw private stage' });
   const [record] = f.records();
   assert.equal(f.records().length, 1);
   assert.equal(record.stage, 'socket_closed');
   assert.equal(record.webVersion, '2.3000.123456');
+  assert.equal(record.adapterVersion, '2026.9.9');
   assert.equal(record.socketGeneration, 2);
   assert.equal(record.elapsedMs, 1200);
   assert.doesNotMatch(JSON.stringify(record), /private|secret/);

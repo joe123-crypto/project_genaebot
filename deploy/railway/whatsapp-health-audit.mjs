@@ -52,6 +52,7 @@ export function createWhatsAppHealthAudit({ accountId, runId,
         record.stage = input.stage;
         record.elapsedMs = Number.isSafeInteger(input.elapsedMs) && input.elapsedMs >= 0 ? input.elapsedMs : null;
         record.socketGeneration = Number.isSafeInteger(input.socketGeneration) && input.socketGeneration >= 0 ? input.socketGeneration : null;
+        record.adapterVersion = version(input.adapterVersion);
         record.webVersion = typeof input.webVersion === 'string' && /^\d{1,16}\.\d{1,16}\.\d{1,16}$/.test(input.webVersion) ? input.webVersion : null;
       }
       const file = path.join(directory, `events-${day}.jsonl`);

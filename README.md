@@ -2491,7 +2491,8 @@ past runs. At 22:00 untouched targets become deferred, without carryover.
 
 Initial WhatsApp QR login now records bounded, sanitized pairing-stage diagnostics
 alongside the existing health audit, including native socket replacement and
-console activation. See [the pairing diagnostic procedure](deploy/railway/README.md#diagnosing-initial-whatsapp-pairing)
+console activation. Delayed persistence retains its original socket generation,
+and installed-runtime CI checks the pinned native pairing contracts. See [the pairing diagnostic procedure](deploy/railway/README.md#diagnosing-initial-whatsapp-pairing)
 for the controlled affected-account validation required before changing transport
 settings or declaring a pairing failure resolved.
 

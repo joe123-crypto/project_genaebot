@@ -377,4 +377,3 @@ async function waitForWebLogin(opts = {}) {
 		};
 	}
 }
-

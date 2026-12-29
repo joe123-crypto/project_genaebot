@@ -264,10 +264,11 @@ export function patchWhatsAppPairingSockets(source) {
   const marker = '// GENAIE_WHATSAPP_PAIRING_SOCKET_AUDIT_V1';
   if (source.includes(marker)) return source;
   const changes = [
+    ['\tconst saveCreds = async () => {', '\tlet genaiePairingSocketAudit;\n\tconst saveCreds = async () => {'],
     ['\t\tawait writeCredsJsonAtomically(authDir, state.creds);',
-      '\t\ttry {\n\t\t\tawait writeCredsJsonAtomically(authDir, state.creds);\n\t\t\tif (state.creds.registered) opts.genaiePairingAudit?.event("credentials_persisted");\n\t\t} catch (error) {\n\t\t\topts.genaiePairingAudit?.event("persistence_failed");\n\t\t\tthrow error;\n\t\t}'],
+      '\t\ttry {\n\t\t\tawait writeCredsJsonAtomically(authDir, state.creds);\n\t\t\tif (state.creds.registered) genaiePairingSocketAudit?.event("credentials_persisted");\n\t\t} catch (error) {\n\t\t\tgenaiePairingSocketAudit?.event("persistence_failed");\n\t\t\tthrow error;\n\t\t}'],
     ['\tsocketRef.current = sock;',
-      '\topts.genaiePairingAudit?.observe(sock, { version, registered: state.creds.registered === true });\n\tsocketRef.current = sock;'],
+      '\tgenaiePairingSocketAudit = opts.genaiePairingAudit?.observe(sock, { version, registered: state.creds.registered === true });\n\tsocketRef.current = sock;'],
   ];
   for (const [anchor] of changes) if (source.split(anchor).length !== 2) throw new Error('WhatsApp pairing socket audit contract changed');
   for (const [anchor, replacement] of changes) source = source.replace(anchor, () => replacement);

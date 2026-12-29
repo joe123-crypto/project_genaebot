@@ -141,6 +141,7 @@ jobs:
                 deploy/railway/whatsapp-recovery.test.mjs \
                 deploy/railway/whatsapp-web-version.test.mjs \
                 deploy/railway/whatsapp-health-audit.test.mjs \
+                deploy/railway/whatsapp-pairing-audit.test.mjs \
                 deploy/railway/whatsapp-group-discovery.test.mjs \
                 deploy/railway/whatsapp-group-activity.test.mjs \
                 deploy/railway/whatsapp-group-discovery.integration.test.mjs \
