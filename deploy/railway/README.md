@@ -2037,3 +2037,19 @@ that evidence. The pinned adapter already has `syncFullHistory: false`. Preserve
 its existing bounded timeout/post-pairing restart logic. Resolution requires a
 successful affected-account scan, activation and normal line functionality;
 offline tests alone do not establish resolution.
+
+### Conditional pairing status reads
+
+`GET /internal/console/accounts/link-sessions/<id>` returns a private `ETag`
+computed from the complete session snapshot. An exact `If-None-Match` match
+returns HTTP 304 with no body; all reads still authenticate and consult the
+persistent worker's current snapshot. QR rotation, a changed activation deadline,
+and terminal state transitions change the validator. Errors are never converted
+into unchanged responses. No request validator means the existing full HTTP 200
+response, so older consoles continue to work. The companion console independently
+checks fresh creator/workspace ownership before proxying either 200 or 304.
+Only in-memory validators and QR images are retained by the browser; responses
+remain `private, no-store`. Poll cadence and worker behavior are unchanged.
+A real HTTP regression reproduces 42 reads with six QR revisions and verifies
+more than 80% fewer response-body bytes. This reduces console response traffic;
+it does not measure or alter the phone-to-WhatsApp handshake.

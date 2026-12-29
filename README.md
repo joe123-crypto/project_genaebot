@@ -2494,3 +2494,8 @@ alongside the existing health audit, including native socket replacement and
 console activation. See [the pairing diagnostic procedure](deploy/railway/README.md#diagnosing-initial-whatsapp-pairing)
 for the controlled affected-account validation required before changing transport
 settings or declaring a pairing failure resolved.
+
+Private WhatsApp pairing status supports authenticated `ETag`/`If-None-Match`
+reads. Unchanged snapshots return bodyless HTTP 304 responses; QR rotation,
+activation deadlines and terminal states still return the full compatible session.
+See the [account API notes](deploy/railway/README.md#conditional-pairing-status-reads).

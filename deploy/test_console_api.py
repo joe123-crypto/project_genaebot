@@ -104,6 +104,70 @@ class ConsoleApiTests(unittest.TestCase):
             with error:
                 return error.code, error.read(), dict(error.headers)
 
+    def test_pairing_conditional_reads_are_private_and_reauthorize_before_304(self):
+        base = self.serve()
+        endpoint = base + "/accounts/link-sessions/11111111-2222-3333-4444-555555555555"
+        snapshot = {"id": "11111111-2222-3333-4444-555555555555", "accountId": "sales",
+                    "state": "waiting", "qrDataUrl": "data:image/png;base64,AAAA",
+                    "expiresAt": "2026-12-29T12:00:00Z"}
+        def read(tag=None, token=TOKEN):
+            request = urllib.request.Request(endpoint, headers={"Authorization": "Bearer " + token,
+                **({"If-None-Match": tag} if tag else {})})
+            try:
+                response = urllib.request.urlopen(request, timeout=10)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                return response.code, response.read(), response.headers
+        controls = self.server.console["accounts"]
+        with unittest.mock.patch.object(controls, "run") as run:
+            run.return_value = (200, json.dumps(snapshot).encode())
+            code, body, headers = read()
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), snapshot)
+            tag = headers["ETag"]
+            self.assertEqual(headers["Cache-Control"], "private, no-store")
+            self.assertEqual(read(tag)[:2], (304, b""))
+            run.reset_mock()
+            self.assertEqual(read(tag, "wrong")[0], 401)
+            run.assert_not_called()
+            self.assertEqual(read("invalid")[0], 200)
+            for change in ({"qrDataUrl": "data:image/png;base64,BBBB"},
+                           {"qrDataUrl": None, "expiresAt": "2026-12-29T12:05:00Z"},
+                           {"state": "connected", "qrDataUrl": None},
+                           {"state": "expired", "qrDataUrl": None}):
+                run.return_value = (200, json.dumps({**snapshot, **change}).encode())
+                code, body, headers = read(tag)
+                self.assertEqual(code, 200)
+                self.assertNotEqual(headers["ETag"], tag)
+                self.assertEqual(json.loads(body), {**snapshot, **change})
+            run.return_value = (404, b'{"error":"expired"}')
+            self.assertEqual(read(tag)[0], 404)
+
+    def test_pairing_42_reads_and_six_qrs_reduce_response_body_bytes_by_80_percent(self):
+        base = self.serve()
+        endpoint = base + "/accounts/link-sessions/11111111-2222-3333-4444-555555555555"
+        original_bytes = optimized_bytes = 0
+        tag = None
+        with unittest.mock.patch.object(self.server.console["accounts"], "run") as run:
+            for index in range(42):
+                body = json.dumps({"id": "11111111-2222-3333-4444-555555555555", "accountId": "sales",
+                    "state": "waiting", "qrDataUrl": "data:image/png;base64," + "A" * 8800 + str(index // 7),
+                    "expiresAt": "2026-12-29T12:00:00Z"}).encode()
+                original_bytes += len(body)
+                run.return_value = (200, body)
+                request = urllib.request.Request(endpoint, headers={"Authorization": "Bearer " + TOKEN,
+                    **({"If-None-Match": tag} if tag else {})})
+                try:
+                    response = urllib.request.urlopen(request, timeout=10)
+                except urllib.error.HTTPError as error:
+                    response = error
+                with response:
+                    optimized_bytes += len(response.read())
+                    tag = response.headers["ETag"]
+            self.assertLess(optimized_bytes, original_bytes * 0.2)
+            self.assertEqual(run.call_count, 42)  # snapshots are still read fresh
+
     def test_channel_account_lists_use_the_shared_display_index(self):
         base = self.serve()
         view = unittest.mock.Mock()
