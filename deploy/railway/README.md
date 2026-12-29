@@ -2010,3 +2010,30 @@ Facebook checks expiry before Post and Telegram before every send/retry.
 without carryover. Before rolling backend support back, disable the workspace
 mode and retain today's submitted/uncertain receipts. Release through the same
 validated pipeline and quiet-period checks as any other bot change.
+
+### Diagnosing initial WhatsApp pairing
+
+The initial QR path now writes `pairing` lifecycle events to the existing private
+`runtime/whatsapp-health/events-YYYY-MM-DD.jsonl` audit, including socket creation,
+QR rotation, registration confirmation, credential persistence, socket close
+codes, replacement generations and native login confirmation. The console bridge
+adds activation start/confirmation under its console session id. Native `runId`
+is the adapter's login attempt id; correlate it with the console session using
+the account and overlapping timestamps. Native socket events include the effective
+Web version and verified transport versions. Observer expiry remains three
+minutes; the console's activation deadline is independently fixed at five minutes.
+The existing fourteen-day retention, daily size cap, and
+`GENAIE_WHATSAPP_HEALTH_AUDIT=0` opt-out apply. No QR, credential, message, phone
+number, raw exception or auth-directory data is recorded. Audit failure cannot
+block login, and observer cleanup never closes a socket.
+
+For a +263 account that works on official WhatsApp Web on the same phone and
+network, arrange one coordinated bot scan after an authorized rollout. Compare
+with a working +213 attempt and identify the last completed stage and numeric
+close code. Correct only the reproduced failing stage in a separate change with
+a regression test. Do not assume country blocking, weaken transport protections,
+or change timeout, browser identity, dependency version or hosting region without
+that evidence. The pinned adapter already has `syncFullHistory: false`. Preserve
+its existing bounded timeout/post-pairing restart logic. Resolution requires a
+successful affected-account scan, activation and normal line functionality;
+offline tests alone do not establish resolution.

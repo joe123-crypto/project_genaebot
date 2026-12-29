@@ -638,3 +638,23 @@ test('authentication, kill switch and surviving native pairing block recovery', 
   await assert.rejects(f.controller.dispatch({ action: 'recover', accountId: 'ads' }), /pairing is still active/);
   assert.equal(f.calls.some(c => c.method === 'channels.stop'), false);
 });
+
+test('pairing audit covers activation without exposing native QR data', async () => {
+  const records = [], identities = [];
+  const f = fixture({ createPairingAudit: context => { identities.push(context); return record => records.push(record); } });
+  await f.controller.dispatch({ action: 'pause', accountId: 'ads' });
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'ads' });
+  assert.equal((await f.poll(session.id)).state, 'connected');
+  assert.deepEqual(identities, [{ accountId: 'ads', runId: session.id }]);
+  assert.deepEqual(records.map(r => r.stage), ['started', 'qr_received', 'login_confirmed', 'activation_started', 'activation_confirmed']);
+  assert.doesNotMatch(JSON.stringify(records), /data:image|263123456789/);
+  await f.controller.close();
+});
+
+test('unavailable pairing audit never changes account outcomes', async () => {
+  const f = fixture({ createPairingAudit: () => () => { throw Error('audit storage unavailable'); } });
+  await f.controller.dispatch({ action: 'pause', accountId: 'ads' });
+  const session = await f.controller.dispatch({ action: 'link', accountId: 'ads' });
+  assert.equal((await f.poll(session.id)).state, 'connected');
+  await f.controller.close();
+});
