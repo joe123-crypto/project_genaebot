@@ -2488,3 +2488,15 @@ Facebook checks expiry before Post; Telegram checks before every send and retry.
 `GENAIE_GROUP_ACTIONS=0` disables random-delivery editing. No mode change retries
 an uncertain delivery. Turning off restores future fixed runs without replaying
 past runs. At 22:00 untouched targets become deferred, without carryover.
+
+Initial WhatsApp QR login now records bounded, sanitized pairing-stage diagnostics
+alongside the existing health audit, including native socket replacement and
+console activation. Delayed persistence retains its original socket generation,
+and installed-runtime CI checks the pinned native pairing contracts. See [the pairing diagnostic procedure](deploy/railway/README.md#diagnosing-initial-whatsapp-pairing)
+for the controlled affected-account validation required before changing transport
+settings or declaring a pairing failure resolved.
+
+Private WhatsApp pairing status supports authenticated `ETag`/`If-None-Match`
+reads. Unchanged snapshots return bodyless HTTP 304 responses; QR rotation,
+activation deadlines and terminal states still return the full compatible session.
+See the [account API notes](deploy/railway/README.md#conditional-pairing-status-reads).

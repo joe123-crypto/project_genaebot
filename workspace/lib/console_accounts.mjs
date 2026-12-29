@@ -123,7 +123,7 @@ export async function publishRosterControl(accountId, state, identity) {
 
 export function createAccountController(gateway, { now = Date.now, killSwitch = false, readIdentity = readAccountIdentity,
   publishRoster = publishRosterControl, recoveryStatus = publicWhatsAppRecovery, retryRecovery = requestWhatsAppRecovery,
-  schedule = setTimeout, cancel = clearTimeout } = {}) {
+  schedule = setTimeout, cancel = clearTimeout, createPairingAudit = () => () => {} } = {}) {
   const sessions = new Map();
   let closed = false;
   let operation = null;
@@ -240,7 +240,11 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
       if (now() >= session.expiresAt + 60_000) sessions.delete(id);
     }
   }
+  function auditPairing(session, stage) {
+    try { session.audit?.({ event: 'pairing', stage, elapsedMs: Math.max(0, now() - session.startedAt) }); } catch {}
+  }
   function endSession(session, state) {
+    auditPairing(session, state === 'connected' ? 'activation_confirmed' : state);
     session.state = state;
     session.qrDataUrl = null;
     cancel(session.timer);
@@ -252,6 +256,7 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
   }
   function confirmLogin(session) {
     if (!session.loginConfirmed) {
+      auditPairing(session, 'login_confirmed');
       session.loginConfirmed = true;
       session.expiresAt = now() + ACTIVATION_LIFETIME_MS;
     }
@@ -309,6 +314,7 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
   function updateQr(session, result) {
     if (result.sessionKey) session.gatewaySessionKey = result.sessionKey;
     if (result.qrDataUrl && QR.test(result.qrDataUrl) && result.qrDataUrl.length <= 16384) {
+      if (session.qrDataUrl !== result.qrDataUrl) auditPairing(session, 'qr_received');
       session.qrDataUrl = result.qrDataUrl;
     }
   }
@@ -317,6 +323,7 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
     // before activation, so a slow reload/read cannot send us back to QR login.
     if (!currentSession(session)) return;
     if (!session.activationEnabled) {
+      auditPairing(session, 'activation_started');
       await setEnabled(session.accountId, true, { guard: () => currentSession(session) });
       if (!currentSession(session)) return;
       session.activationEnabled = true;
@@ -420,8 +427,10 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
         else requireAccount(snap.config, accountId);
         const current = input.create ? undefined : (await status()).accounts.find(a => a.id === accountId);
         if (current?.connected !== true) await publishRoster(accountId, 'starting', await readIdentity(snap.config, accountId));
-        const session = { id: randomUUID(), accountId, state: 'waiting', qrDataUrl: null, expiresAt: now() + QR_LIFETIME_MS };
+        const session = { id: randomUUID(), accountId, state: 'waiting', qrDataUrl: null, startedAt: now(), expiresAt: now() + QR_LIFETIME_MS };
+        try { session.audit = createPairingAudit({ accountId, runId: session.id }); } catch {}
         sessions.set(session.id, session);
+        auditPairing(session, 'started');
         try {
           const result = await gateway.request('web.login.start', { ...params(accountId), force: false, timeoutMs: 10_000 });
           updateQr(session, result);
@@ -505,7 +514,10 @@ export function createAccountController(gateway, { now = Date.now, killSwitch = 
     },
     async close() {
       closed = true;
-      for (const session of sessions.values()) { cancel(session.timer); session.timer = null; }
+      for (const session of sessions.values()) {
+        if (!terminal.has(session.state)) auditPairing(session, 'finished');
+        cancel(session.timer); session.timer = null;
+      }
       await operation?.catch(() => {});
       sessions.clear();
     },
@@ -518,7 +530,11 @@ async function main() {
   const gateway = createControlTransport(Client, { token: process.env.GATEWAY_AUTH_TOKEN,
     port: process.env.OPENCLAW_GATEWAY_PORT || '18789' });
   const killSwitch = /^(1|true|yes|on)$/i.test((process.env.REPLIES_DISABLED ?? '').trim().replace(/^["']|["']$/g, ''));
-  const controller = createAccountController(gateway, { killSwitch });
+  // The image owns the shared bounded audit writer. Local/older installations
+  // without it still work, and audit failures never change account operations.
+  let createPairingAudit;
+  try { ({ createWhatsAppHealthAudit: createPairingAudit } = await import('/usr/local/lib/genaie/whatsapp-health-audit.mjs')); } catch {}
+  const controller = createAccountController(gateway, { killSwitch, createPairingAudit });
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
     for await (const line of lines) {

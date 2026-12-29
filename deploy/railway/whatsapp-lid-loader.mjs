@@ -17,6 +17,7 @@ const TAKEOVER_HELPER = new URL('./whatsapp-human-takeover.mjs', import.meta.url
 const WEB_VERSION_HELPER = new URL('./whatsapp-web-version.mjs', import.meta.url).href;
 const SECURITY_HELPER = new URL('./whatsapp-security.mjs', import.meta.url).href;
 const RECOVERY_HELPER = new URL('./whatsapp-recovery.mjs', import.meta.url).href;
+const PAIRING_HELPER = new URL('./whatsapp-pairing-audit.mjs', import.meta.url).href;
 const CACHE_MARKER = '// GENAIE_WHATSAPP_EXPIRED_CACHE_CLEANUP_V1';
 const CACHE_START = '\t\tif (started || closed) return;\n\t\tstarted = true;\n\t\tconst listen = (event, listener) => {';
 const FROM = 'const from = group ? remoteJid : await socketSession.resolveInboundJid(remoteJid);';
@@ -259,6 +260,50 @@ export function patchWhatsAppSocketSecurity(source) {
     .replace(end, end.replace('\n\t});', '\n\t}));'));
 }
 
+export function patchWhatsAppPairingSockets(source) {
+  const marker = '// GENAIE_WHATSAPP_PAIRING_SOCKET_AUDIT_V1';
+  if (source.includes(marker)) return source;
+  const changes = [
+    ['\tconst saveCreds = async () => {', '\tlet genaiePairingSocketAudit;\n\tconst saveCreds = async () => {'],
+    ['\t\tawait writeCredsJsonAtomically(authDir, state.creds);',
+      '\t\ttry {\n\t\t\tawait writeCredsJsonAtomically(authDir, state.creds);\n\t\t\tif (state.creds.registered) genaiePairingSocketAudit?.event("credentials_persisted");\n\t\t} catch (error) {\n\t\t\tgenaiePairingSocketAudit?.event("persistence_failed");\n\t\t\tthrow error;\n\t\t}'],
+    ['\tsocketRef.current = sock;',
+      '\tgenaiePairingSocketAudit = opts.genaiePairingAudit?.observe(sock, { version, registered: state.creds.registered === true });\n\tsocketRef.current = sock;'],
+  ];
+  for (const [anchor] of changes) if (source.split(anchor).length !== 2) throw new Error('WhatsApp pairing socket audit contract changed');
+  for (const [anchor, replacement] of changes) source = source.replace(anchor, () => replacement);
+  return marker + '\n' + source;
+}
+
+export function patchWhatsAppPairingLogin(source) {
+  const marker = '// GENAIE_WHATSAPP_PAIRING_LOGIN_AUDIT_V1';
+  if (source.includes(marker)) return source;
+  const changes = [
+    ['\t\tactiveLogins.delete(accountId);', '\t\tlogin.genaiePairingAudit?.finish();\n\t\tactiveLogins.delete(accountId);'],
+    ['\t\tsocketTiming: login.socketTiming,', '\t\tsocketTiming: login.socketTiming,\n\t\tgenaiePairingAudit: login.genaiePairingAudit,'],
+    ['\t\t\t\tcurrent.sock = sock;', '\t\t\t\tlogin.genaiePairingAudit?.event("socket_replaced");\n\t\t\t\tcurrent.sock = sock;'],
+    ['\t\tif (result.outcome === "connected") {', '\t\tif (result.outcome === "connected") {\n\t\t\tlogin.genaiePairingAudit?.event("login_confirmed");'],
+    ['\t\tcurrent.error = result.message;', '\t\tlogin.genaiePairingAudit?.event("failed", { statusCode: result.statusCode });\n\t\tcurrent.error = result.message;'],
+    ['\t\tcurrent.error = err instanceof Error ? err.message : String(err);', '\t\tlogin.genaiePairingAudit?.event("failed");\n\t\tcurrent.error = err instanceof Error ? err.message : String(err);'],
+    ['\tconst loginId = randomUUID();', '\tconst loginId = randomUUID();\n\tconst genaiePairingAudit = genaieCreateWhatsAppPairingAudit({ accountId: account.accountId, attemptId: loginId });'],
+    ['\t\tsock = await createWaSocket(false, Boolean(opts.verbose), {', '\t\tsock = await createWaSocket(false, Boolean(opts.verbose), {\n\t\t\tgenaiePairingAudit,'],
+    ['\t\tid: loginId,', '\t\tid: loginId,\n\t\tgenaiePairingAudit,'],
+    ['\t\tclearTimeout(qrTimer);\n\t\tawait resetActiveLogin(account.accountId);', '\t\tclearTimeout(qrTimer);\n\t\tgenaiePairingAudit.finish("failed");\n\t\tawait resetActiveLogin(account.accountId);'],
+    ['\t\tclearTimeout(qrTimer);\n\t\tcloseWaSocket(sock);', '\t\tclearTimeout(qrTimer);\n\t\tgenaiePairingAudit.finish("failed");\n\t\tcloseWaSocket(sock);'],
+  ];
+  for (const [anchor] of changes) if (source.split(anchor).length !== 2) throw new Error('WhatsApp QR login audit contract changed');
+  for (const [anchor, replacement] of changes) source = source.replace(anchor, () => replacement);
+  return marker + '\nimport { createWhatsAppPairingAudit as genaieCreateWhatsAppPairingAudit } from ' + JSON.stringify(PAIRING_HELPER) + ';\n' + source;
+}
+
+export function patchWhatsAppPairingController(source) {
+  const marker = '// GENAIE_WHATSAPP_PAIRING_REPLACEMENT_AUDIT_V1';
+  if (source.includes(marker)) return source;
+  const anchor = '\t\t\t\t...params.socketTiming,\n\t\t\t\tonQr: params.onQr,';
+  if (source.split(anchor).length !== 2) throw new Error('WhatsApp replacement socket audit contract changed');
+  return marker + '\n' + source.replace(anchor, anchor.replace('\n\t\t\t\tonQr:', '\n\t\t\t\tgenaiePairingAudit: params.genaiePairingAudit,\n\t\t\t\tonQr:'));
+}
+
 export function patchWhatsAppConnectionRecovery(source) {
   const marker = '// GENAIE_WHATSAPP_CONNECTION_RECOVERY_V1';
   if (source.includes(marker)) return source;
@@ -324,8 +369,17 @@ registerHooks({
     const socketModule = /\/socket-close-[^/]+\.mjs$/.test(url);
     if (/\bmakeWASocket\s*\(/.test(source) && !socketModule) throw new Error('WhatsApp security configuration error: unexpected socket factory; refusing an unprotected socket');
     const patch = /\/monitor-[^/]+\.mjs$/.test(url) ? patchWhatsAppMonitor : /\/auth-store-[^/]+\.mjs$/.test(url) ? patchWhatsAppIdentity : /\/normalize-target-[^/]+\.mjs$/.test(url) ? patchWhatsAppTargets : socketModule ? patchWhatsAppSocketSecurity : source.includes('var WhatsAppConnectionController = class {') ? patchWhatsAppConnectionRecovery : /\/login-[^/]+\.mjs$/.test(url) && source.includes('Session logged out; cache cleared. Re-run login.') ? patchWhatsAppLoginHints : null;
+    if (!patch && /\/login-qr-[^/]+\.mjs$/.test(url) && process.env.GENAIE_WHATSAPP_HEALTH_AUDIT !== '0') {
+      try { return { ...result, source: patchWhatsAppPairingLogin(source) }; }
+      catch { console.warn('[whatsapp-health] QR login observer unavailable; review adapter compatibility'); }
+    }
     if (!patch) return result;
     let patched = patch(source);
+    // Observation cannot bypass security or prevent an otherwise healthy login.
+    if (process.env.GENAIE_WHATSAPP_HEALTH_AUDIT !== '0') try {
+      if (socketModule) patched = patchWhatsAppPairingSockets(patched);
+      if (source.includes('var WhatsAppConnectionController = class {')) patched = patchWhatsAppPairingController(patched);
+    } catch { console.warn('[whatsapp-health] pairing socket observer unavailable; review adapter compatibility'); }
     if (socketModule && process.env.GENAIE_WHATSAPP_WEB_VERSION !== '0') patched = patchWhatsAppWebVersion(patched);
     if (patch === patchWhatsAppMonitor) patched = patchWhatsAppRecoveryHints(patchWhatsAppHealthAudit(patched));
     if (patch === patchWhatsAppMonitor && process.env.GENAIE_WHATSAPP_HEALTH_AUDIT !== '0') {

@@ -85,6 +85,7 @@ sessions are temporary and can be resumed through a new Link attempt.
 Std-lib only.
 """
 
+import hashlib
 import datetime
 import hmac
 import json
@@ -445,10 +446,12 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if status != 304:
+            self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", next((value for name, value in headers if name.lower() == "cache-control"), "no-store"))
         for name, value in headers:
-            self.send_header(name, value)
+            if name.lower() != "cache-control":
+                self.send_header(name, value)
         self.end_headers()
         if with_body:
             self.wfile.write(body)
@@ -507,7 +510,15 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST":
             bridge = self.server.console["bridge"]
             bridge.invalidate(config=parts[-1] == "delete")
-        self.send_any(status, body, with_body)
+        headers = ()
+        if status == 200 and request["action"] == "link-status":
+            # The bridge snapshot has no observation timestamp: its validator
+            # changes only with QR, state or deadline. Authorize before this read.
+            etag = '"pairing-' + hashlib.sha256(body).hexdigest() + '"'
+            headers = (("ETag", etag), ("Cache-Control", "private, no-store"))
+            if self.headers.get("If-None-Match") == etag:
+                status, body = 304, b""
+        self.send_any(status, body, with_body, headers=headers)
 
     def facebook_request(self, query):
         """POST /internal/console/facebook

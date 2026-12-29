@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const EVENTS = new Set(['connect_attempt', 'connected', 'setup_failure', 'disconnected', 'watchdog', 'stopped', 'recovery']);
+const EVENTS = new Set(['connect_attempt', 'connected', 'setup_failure', 'disconnected', 'watchdog', 'stopped', 'recovery', 'pairing']);
+const PAIRING_STAGES = new Set(['started', 'socket_created', 'connecting', 'qr_received', 'registration_confirmed',
+  'credentials_persisted', 'persistence_failed', 'socket_open', 'socket_closed', 'socket_replaced',
+  'login_confirmed', 'activation_started', 'activation_confirmed', 'failed', 'finished', 'expired']);
 const REASONS = new Set(['transport-inactive', 'app-silent', 'logged-out', 'conflict', 'reconnecting',
   'connected', 'stopped', 'unknown', 'authentication', 'transport', 'shutdown', 'restricted', 'cooldown',
   'auth_required', 'conflict', 'compatibility_error', 'retrying', 'unavailable']);
@@ -44,6 +47,14 @@ export function createWhatsAppHealthAudit({ accountId, runId,
           ? new Date(input.nextRetryAt).toISOString() : null,
         baileysVersion: version(input.baileysVersion), libsignalVersion: version(input.libsignalVersion),
         securityProfile: ['patched-transport-v2', 'retry-mitigation-v1'].includes(input.securityProfile) ? input.securityProfile : null };
+      if (input.event === 'pairing') {
+        if (!PAIRING_STAGES.has(input.stage)) return;
+        record.stage = input.stage;
+        record.elapsedMs = Number.isSafeInteger(input.elapsedMs) && input.elapsedMs >= 0 ? input.elapsedMs : null;
+        record.socketGeneration = Number.isSafeInteger(input.socketGeneration) && input.socketGeneration >= 0 ? input.socketGeneration : null;
+        record.adapterVersion = version(input.adapterVersion);
+        record.webVersion = typeof input.webVersion === 'string' && /^\d{1,16}\.\d{1,16}\.\d{1,16}$/.test(input.webVersion) ? input.webVersion : null;
+      }
       const file = path.join(directory, `events-${day}.jsonl`);
       const line = JSON.stringify(record) + '\n';
       const fd = fs.openSync(file, 'a', 0o600);
