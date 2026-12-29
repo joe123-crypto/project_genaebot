@@ -75,7 +75,8 @@ class ReleaseTests(unittest.TestCase):
                                              ("preserve", "0", "0"),
                                              ("preserve", None, "0"),
                                              ("baseline", "1", "0"),
-                                             ("catalog-trial", "0", "1")]:
+                                             ("catalog-trial", "0", "1"),
+                                             ("archive-trial", "1", "1")]:
             with self.subTest(requested=requested, current=current), tempfile.TemporaryDirectory() as temp:
                 calls = []
                 def archive(source, sha, destination):
@@ -97,12 +98,15 @@ class ReleaseTests(unittest.TestCase):
                     RELEASE.release(Path(temp), SHA, requested, report)
                 setting = next(args for args in calls if args[:2] == ("variable", "set"))
                 self.assertIn(f"GENAIE_CATALOG_IDLE_RETIREMENT={expected}", setting)
+                archive_flag = "1" if requested == "archive-trial" else "0"
+                self.assertIn(f"GENAIE_ARCHIVE_IDLE_RETIREMENT={archive_flag}", setting)
                 startup.assert_called_once_with("new", SHA, expected, {"fixture-promo"},
                     settings={"GENAIE_CAMPAIGN_TRANSPORT": "cli", "GENAIE_CATALOG_IDLE_RETIREMENT": expected,
-                              "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "MALLOC_ARENA_MAX": "0",
+                              "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "GENAIE_ARCHIVE_IDLE_RETIREMENT": archive_flag, "MALLOC_ARENA_MAX": "0",
                               "GENAIE_WHATSAPP_CACHE_CLEANUP": "0", "GENAIE_OVERNIGHT_STANDBY": "0"}, required_accounts={"default"}, paused_accounts=set())
                 self.assertEqual(report["requestedProfile"], requested)
-                self.assertEqual(report["profile"], "catalog-trial" if expected == "1" else "baseline")
+                self.assertEqual(report["profile"], "archive-trial" if requested == "archive-trial" else
+                                 "catalog-trial" if expected == "1" else "baseline")
                 self.assertEqual(report["status"], "healthy")
 
     def test_unknown_preserved_setting_fails_before_mutating_production(self):
@@ -117,9 +121,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_trials_change_one_setting_and_preserve_the_others(self):
         current = {"GENAIE_CAMPAIGN_TRANSPORT": "cli", "GENAIE_CATALOG_IDLE_RETIREMENT": "1",
-                   "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "MALLOC_ARENA_MAX": "0",
+                   "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "GENAIE_ARCHIVE_IDLE_RETIREMENT": "0", "MALLOC_ARENA_MAX": "0",
                    "GENAIE_WHATSAPP_CACHE_CLEANUP": "0", "GENAIE_OVERNIGHT_STANDBY": "0"}
         for profile, key, value in [("history-trial", "GENAIE_HISTORY_IDLE_RETIREMENT", "1"),
+                                    ("archive-trial", "GENAIE_ARCHIVE_IDLE_RETIREMENT", "1"),
                                     ("allocator-trial", "MALLOC_ARENA_MAX", "2"),
                                     ("sender-trial", "GENAIE_CAMPAIGN_TRANSPORT", "rpc-once"),
                                     ("cache-trial", "GENAIE_WHATSAPP_CACHE_CLEANUP", "1"),
@@ -138,6 +143,18 @@ class ReleaseTests(unittest.TestCase):
         for field in RELEASE.SETTING_FIELDS.values():
             with self.assertRaises(ValueError):
                 RELEASE.validate_readiness({**report, field: "wrong"}, "new", SHA, "0", {"fixture-promo"}, settings)
+
+    def test_archive_trial_preserves_enabled_overnight_standby_and_other_trials(self):
+        current = {"GENAIE_OVERNIGHT_STANDBY": "1", "GENAIE_HISTORY_IDLE_RETIREMENT": "1",
+                   "GENAIE_CATALOG_IDLE_RETIREMENT": "1", "GENAIE_WHATSAPP_CACHE_CLEANUP": "1",
+                   "GENAIE_CAMPAIGN_TRANSPORT": "rpc-once", "GENAIE_ARCHIVE_IDLE_RETIREMENT": "0"}
+        enabled = RELEASE.resolve_settings("archive-trial", current)
+        self.assertEqual(enabled, {**current, "GENAIE_ARCHIVE_IDLE_RETIREMENT": "1", "MALLOC_ARENA_MAX": "0"})
+        self.assertEqual(RELEASE.resolve_settings("preserve", enabled), enabled)
+        report = {**self.report(), **{RELEASE.SETTING_FIELDS[key]: value for key, value in enabled.items()}}
+        RELEASE.validate_readiness(report, "new", SHA, "1", {"fixture-promo"}, enabled)
+        with self.assertRaisesRegex(ValueError, "runtime settings"):
+            RELEASE.validate_readiness({**report, "archiveIdleRetirement": "0"}, "new", SHA, "1", {"fixture-promo"}, enabled)
 
     def report(self):
         return {"ready": True, "deploymentId": "new", "sourceCommit": SHA,
@@ -343,7 +360,7 @@ class ReleaseTests(unittest.TestCase):
             def railway(*args, **kwargs):
                 if args[:2] == ("variable", "list"):
                     return {"SOURCE_COMMIT": "old", "GENAIE_CATALOG_IDLE_RETIREMENT": "1",
-                            "GENAIE_HISTORY_IDLE_RETIREMENT": "1", "MALLOC_ARENA_MAX": "2",
+                            "GENAIE_HISTORY_IDLE_RETIREMENT": "1", "GENAIE_ARCHIVE_IDLE_RETIREMENT": "1", "MALLOC_ARENA_MAX": "2",
                             "GENAIE_WHATSAPP_CACHE_CLEANUP": "1",
                             "OTHER_SECRET": "fixture-private"}
                 if args[0] == "up": return {"deploymentId": "new"}
@@ -365,6 +382,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(restore.call_args.args[0]["id"], "previous")
             self.assertEqual(restore.call_args.args[1]["GENAIE_CATALOG_IDLE_RETIREMENT"], "1")
             self.assertEqual(restore.call_args.args[1]["GENAIE_HISTORY_IDLE_RETIREMENT"], "1")
+            self.assertEqual(restore.call_args.args[1]["GENAIE_ARCHIVE_IDLE_RETIREMENT"], "1")
             self.assertEqual(restore.call_args.args[1]["MALLOC_ARENA_MAX"], "2")
             self.assertEqual(restore.call_args.args[1]["GENAIE_WHATSAPP_CACHE_CLEANUP"], "1")
             self.assertNotIn("OTHER_SECRET", restore.call_args.args[1])

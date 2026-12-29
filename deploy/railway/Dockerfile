@@ -107,6 +107,8 @@ RUN python3 /usr/local/bin/patch-worker-idle.py /usr/local/lib/node_modules/open
 
 COPY deploy/railway/patch-history-idle.py /usr/local/bin/patch-history-idle.py
 RUN python3 /usr/local/bin/patch-history-idle.py /usr/local/lib/node_modules/openclaw
+COPY deploy/railway/patch-archive-idle.py /usr/local/bin/patch-archive-idle.py
+RUN python3 /usr/local/bin/patch-archive-idle.py /usr/local/lib/node_modules/openclaw
 COPY deploy/railway/patch-skill-maintenance.py /usr/local/bin/patch-skill-maintenance.py
 RUN python3 /usr/local/bin/patch-skill-maintenance.py /usr/local/lib/node_modules/openclaw
 
@@ -115,6 +117,7 @@ RUN python3 /usr/local/bin/patch-skill-maintenance.py /usr/local/lib/node_module
 ENV GENAIE_CAMPAIGN_TRANSPORT=cli
 ENV GENAIE_CATALOG_IDLE_RETIREMENT=0
 ENV GENAIE_HISTORY_IDLE_RETIREMENT=0
+ENV GENAIE_ARCHIVE_IDLE_RETIREMENT=0
 ENV GENAIE_WHATSAPP_CACHE_CLEANUP=0
 ENV GENAIE_OVERNIGHT_STANDBY=0
 ENV GENAIE_WHATSAPP_HEALTH_AUDIT=1
