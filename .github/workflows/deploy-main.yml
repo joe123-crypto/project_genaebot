@@ -16,6 +16,7 @@ on:
           - baseline
           - catalog-trial
           - history-trial
+          - archive-trial
           - allocator-trial
           - sender-trial
           - cache-trial
@@ -133,6 +134,7 @@ jobs:
               node -e '\''if(process.versions.node !== "26.12.1") process.exit(1); const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(":memory:");d.prepare("select 1").get();d.close();'\''
               python3 /usr/local/bin/patch-worker-idle.py /usr/local/lib/node_modules/openclaw --check
               python3 /usr/local/bin/patch-history-idle.py /usr/local/lib/node_modules/openclaw --check
+              python3 /usr/local/bin/patch-archive-idle.py /usr/local/lib/node_modules/openclaw --check
               python3 /usr/local/bin/patch-skill-maintenance.py /usr/local/lib/node_modules/openclaw --check
               python3 deploy/test_gateway_standby_runtime.py
               node --test --test-concurrency=2 --test-reporter=tap deploy/railway/whatsapp-lid-recovery.test.mjs \
@@ -157,6 +159,7 @@ jobs:
                 deploy/railway/telegram-groups.integration.test.mjs \
                 deploy/railway/worker-idle.integration.test.mjs \
                 deploy/railway/history-idle.integration.test.mjs \
+                deploy/railway/archive-idle.integration.test.mjs \
                 deploy/railway/catalog-recovery.integration.test.mjs
             ' | tee "$RUNNER_TEMP/runtime-compatibility.tap"
           test "$(sed -n 's/^# skipped //p' "$RUNNER_TEMP/runtime-compatibility.tap" | tail -1)" = "0"

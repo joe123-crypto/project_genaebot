@@ -16,11 +16,14 @@ import uuid
 import urllib.request
 
 OWNED = ("SOURCE_COMMIT", "GENAIE_CAMPAIGN_TRANSPORT", "GENAIE_CATALOG_IDLE_RETIREMENT",
-         "GENAIE_HISTORY_IDLE_RETIREMENT", "MALLOC_ARENA_MAX", "GENAIE_WHATSAPP_CACHE_CLEANUP", "GENAIE_OVERNIGHT_STANDBY")
-PROFILES = ("preserve", "baseline", "catalog-trial", "history-trial", "allocator-trial", "sender-trial", "cache-trial", "standby-trial")
+         "GENAIE_HISTORY_IDLE_RETIREMENT", "GENAIE_ARCHIVE_IDLE_RETIREMENT", "MALLOC_ARENA_MAX",
+         "GENAIE_WHATSAPP_CACHE_CLEANUP", "GENAIE_OVERNIGHT_STANDBY")
+PROFILES = ("preserve", "baseline", "catalog-trial", "history-trial", "archive-trial",
+            "allocator-trial", "sender-trial", "cache-trial", "standby-trial")
 SETTING_FIELDS = {"GENAIE_CAMPAIGN_TRANSPORT": "transport",
                   "GENAIE_CATALOG_IDLE_RETIREMENT": "catalogIdleRetirement",
                   "GENAIE_HISTORY_IDLE_RETIREMENT": "historyIdleRetirement",
+                  "GENAIE_ARCHIVE_IDLE_RETIREMENT": "archiveIdleRetirement",
                   "MALLOC_ARENA_MAX": "mallocArenaMax",
                   "GENAIE_WHATSAPP_CACHE_CLEANUP": "whatsappCacheCleanup",
                   "GENAIE_OVERNIGHT_STANDBY": "overnightStandby"}
@@ -220,7 +223,7 @@ def resolve_profile(requested, variables):
 
 def resolve_settings(requested, variables):
     defaults = {"GENAIE_CAMPAIGN_TRANSPORT": "cli", "GENAIE_CATALOG_IDLE_RETIREMENT": "0",
-                "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "MALLOC_ARENA_MAX": "0",
+                "GENAIE_HISTORY_IDLE_RETIREMENT": "0", "GENAIE_ARCHIVE_IDLE_RETIREMENT": "0", "MALLOC_ARENA_MAX": "0",
                 "GENAIE_WHATSAPP_CACHE_CLEANUP": "0", "GENAIE_OVERNIGHT_STANDBY": "0"}
     if requested in {"baseline", "catalog-trial"}:
         settings = defaults.copy()
@@ -231,13 +234,16 @@ def resolve_settings(requested, variables):
     settings = {key: variables.get(key) or value for key, value in defaults.items()}
     choices = {"GENAIE_CAMPAIGN_TRANSPORT": {"cli", "rpc", "rpc-once"},
                "GENAIE_CATALOG_IDLE_RETIREMENT": {"0", "1"},
-               "GENAIE_HISTORY_IDLE_RETIREMENT": {"0", "1"}, "MALLOC_ARENA_MAX": {"0", "2"},
+               "GENAIE_HISTORY_IDLE_RETIREMENT": {"0", "1"},
+               "GENAIE_ARCHIVE_IDLE_RETIREMENT": {"0", "1"}, "MALLOC_ARENA_MAX": {"0", "2"},
                "GENAIE_WHATSAPP_CACHE_CLEANUP": {"0", "1"},
                "GENAIE_OVERNIGHT_STANDBY": {"0", "1"}}
     if any(value not in choices[key] for key, value in settings.items()):
         raise ValueError("cannot preserve an unrecognized memory/runtime setting")
     if requested == "history-trial":
         settings["GENAIE_HISTORY_IDLE_RETIREMENT"] = "1"
+    elif requested == "archive-trial":
+        settings["GENAIE_ARCHIVE_IDLE_RETIREMENT"] = "1"
     elif requested == "allocator-trial":
         settings["MALLOC_ARENA_MAX"] = "2"
     elif requested == "sender-trial":

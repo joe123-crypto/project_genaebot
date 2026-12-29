@@ -727,13 +727,14 @@ The additional workflow profiles change one setting while preserving the others:
 | Profile | Setting enabled | Restore that experiment |
 | --- | --- | --- |
 | `history-trial` | `GENAIE_HISTORY_IDLE_RETIREMENT=1` | Set it to `0` and redeploy |
+| `archive-trial` | `GENAIE_ARCHIVE_IDLE_RETIREMENT=1` | Set it to `0` and redeploy |
 | `allocator-trial` | `MALLOC_ARENA_MAX=2` | Set it to `0` (glibc default) and redeploy |
 | `sender-trial` | `GENAIE_CAMPAIGN_TRANSPORT=rpc-once` | Set transport to `cli` and redeploy |
 | `cache-trial` | `GENAIE_WHATSAPP_CACHE_CLEANUP=1` | Set it to `0` and redeploy |
 | `standby-trial` | `GENAIE_OVERNIGHT_STANDBY=1` | Set it to `0` and redeploy |
 
-`preserve` retains all six runtime settings, including catalog retirement.
-`baseline` restores CLI transport, stock catalog/history retention and glibc's
+`preserve` retains all seven runtime settings, including catalog and archive retirement.
+`baseline` restores CLI transport, stock catalog/history/archive retention and glibc's
 default arena policy; `catalog-trial` selects that baseline plus catalog retirement.
 The release records all settings and validates them in the startup report;
 rollback restores the previous image and all owned settings. These trials must
@@ -748,6 +749,35 @@ upstream. The required runtime test uses real SQLite databases and all three
 history lanes, verifies two retirement/recreation cycles, active-scope protection,
 integrity/data preservation and opt-out behavior. Do not extend this patch to
 other database owners without their own lifecycle tests.
+
+`patch-archive-idle.py` separately opts retained session-archive/reclamation
+workers into a five-minute deadline on their existing idle timer instead of thirty
+minutes. It is disabled by default (`GENAIE_ARCHIVE_IDLE_RETIREMENT=0`). The
+`archive-trial` release enables only this flag and preserves overnight standby
+and the other runtime settings; ordinary releases preserve it and rollback
+restores its prior value. Set it to `0` and redeploy to restore upstream retention.
+Deploy the console's matching `RELEASE_PROFILE` exclusion before activating the
+trial, so new workspace bots do not inherit the gateway's experimental flag.
+
+The patch changes only the idle deadline after an admitted operation settles.
+New work cancels that deadline. The existing close path waits for active work,
+joins native worker exit, verifies SQLite/lease cleanup, and only then removes
+the retained owner. Cleanup failures keep the owner's existing failure behavior.
+Finite canonical-validation scopes without a retention callback, archive read
+sessions, writer/heartbeat workers and the canonical-validation pool keep their
+existing lifetimes. Runtime version or ownership/close contract drift fails the
+image build rather than applying the patch to an unknown runtime.
+
+The required installed-runtime test uses real archive workers and SQLite:
+two retire/recreate cycles, active-work draining, another agent's isolation,
+requests arriving during native close, exit/cleanup acknowledgements,
+cleanup-failure retention and retry, unchanged archive bytes and hashes,
+decoded archived-conversation reads, scoped validation, integrity and opt-out.
+These establish correctness, not a memory or billing reduction. Before promoting
+the trial, compare matched full-week cost and workload intervals using the
+existing cost/memory reports, retaining overnight standby and the current memory
+ceiling. Accept it only under the existing 5% total-resource-cost criterion with
+no missed/duplicate sends, database failures, worker churn or latency regression.
 
 The `rpc-once` campaign transport loads the identical upstream `GatewayClient`
 through the pinned SDK's narrow client re-export. It starts one helper per

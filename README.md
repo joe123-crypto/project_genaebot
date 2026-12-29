@@ -1949,6 +1949,11 @@ loaded through a version-checked narrow SDK re-export, with its helper joined
 after each request so it holds no memory between sends. The `history-trial`
 profile opts the existing history-owner cleanup path into five-minute idle
 rotation; database writers and archive/reclamation workers keep upstream policy.
+The separate `archive-trial` profile enables `GENAIE_ARCHIVE_IDLE_RETIREMENT=1`
+for five-minute retirement of retained archive/reclamation workers through their
+existing native-close and lease-cleanup path. It preserves overnight standby;
+unset or `0` keeps upstream retention. Real-runtime tests cover recreation,
+active-work draining, agent isolation and archived-data preservation/reads.
 `allocator-trial` separately tests `MALLOC_ARENA_MAX=2`. Normal releases preserve
 these settings and validate them at startup; exact-image rollback restores them.
 `cache-trial` enables `GENAIE_WHATSAPP_CACHE_CLEANUP=1`: each WhatsApp metadata
