@@ -2053,3 +2053,23 @@ remain `private, no-store`. Poll cadence and worker behavior are unchanged.
 A real HTTP regression reproduces 42 reads with six QR revisions and verifies
 more than 80% fewer response-body bytes. This reduces console response traffic;
 it does not measure or alter the phone-to-WhatsApp handshake.
+
+### Pairing revision freshness
+
+Initial QR sockets and their bounded native replacement sockets pass a thirty-second
+maximum revision-cache age to the existing WhatsApp Web version resolver. The
+ordinary six-hour cache remains in use for established-account reconnects. On
+2026-12-29, the affected line repeatedly issued QRs with revision `1061028956`,
+then ended with QR timeout 408 without login confirmation; a live lookup from the
+same gateway returned revision `1061035141`. An Algerian control completed pairing
+through the same gateway. This demonstrates a stale-cache exposure; the affected
+phone must still complete a controlled retry before its incident is called resolved.
+
+A successful lookup sets both its fetch time and ordinary expiry. Pairing sockets
+reuse it for at most thirty seconds, including the usual immediate post-515
+restart. Failed lookups retain the independent sixty-second backoff, so repeated
+QR requests cannot cause an outbound lookup storm. Version rejection remains
+account-local and is recorded only by the existing explicit setup-rejection path;
+a QR that is simply not scanned does not blacklist any revision. No credentials,
+protocol protections, pinned transport packages, QR lifetime or activation deadline
+are changed.

@@ -81,7 +81,7 @@ test('the patch replaces the stale lookup upstream still ships', () => {
   assert.match(upstream, /const \{ version \} = await fetchLatestBaileysVersion\(\);/);
   const patched = patchWhatsAppWebVersion(upstream);
   assert.doesNotMatch(patched, /const \{ version \} = await fetchLatestBaileysVersion\(\);/);
-  assert.match(patched, /await genaieResolveWhatsAppWebVersion\(fetchLatestBaileysVersion, \{ authDir \}\)/);
+  assert.match(patched, /await genaieResolveWhatsAppWebVersion\(fetchLatestBaileysVersion, \{ authDir, maxAgeMs:/);
   assert.match(patched, /version,/, 'the resolved version must still reach makeWASocket');
   assert.equal(patchWhatsAppWebVersion(patched), patched);
 });
@@ -128,4 +128,45 @@ test('setup rejection forces a fresh lookup and never reuses the rejected revisi
   await assert.rejects(blocked.resolve(fallback, { authDir }), /revision was rejected/);
   const other = resolver([sw(1056685290)], { root });
   assert.deepEqual(await other.resolve(fallback, { authDir: path.join(root, 'credentials/default') }), { version: [2, 3000, 1056685290] });
+});
+
+test('new pairing replaces a six-hour cached revision when WhatsApp publishes a new one', async () => {
+  let clock = 0;
+  const f = resolver([sw(1061028956), sw(1061035141)], { now: () => clock });
+  await f.resolve(fallback);
+  clock += 3_600_000;
+  assert.deepEqual(await f.resolve(fallback), { version: [2, 3000, 1061028956] });
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(await f.resolve(fallback, { maxAgeMs: 30_000 }), { version: [2, 3000, 1061035141] });
+  assert.equal(f.calls.length, 2);
+  clock += 5000;
+  assert.deepEqual(await f.resolve(fallback, { maxAgeMs: 30_000 }), { version: [2, 3000, 1061035141] });
+  assert.equal(f.calls.length, 2, 'the immediate post-pairing restart shares the fresh revision');
+});
+
+test('pairing freshness cannot bypass lookup failure backoff', async () => {
+  let clock = 0;
+  const f = resolver([new Error('offline'), sw(1061035141)], { now: () => clock });
+  await f.resolve(fallback, { maxAgeMs: 30_000 });
+  clock += 30_001;
+  assert.deepEqual(await f.resolve(fallback, { maxAgeMs: 30_000 }), { version: BUNDLED });
+  assert.equal(f.calls.length, 1);
+  clock += 30_000;
+  assert.deepEqual(await f.resolve(fallback, { maxAgeMs: 30_000 }), { version: [2, 3000, 1061035141] });
+  assert.equal(f.calls.length, 2);
+});
+
+test('actual patched factory selects short freshness only for QR sockets', async () => {
+  const patched = patchWhatsAppWebVersion(upstream);
+  const statement = patched.match(/const \{ version \} = await genaieResolveWhatsAppWebVersion\([^;]+;/)?.[0];
+  assert.ok(statement);
+  for (const opts of [{}, { onQr() {} }]) {
+    const calls = [];
+    const run = new Function('genaieResolveWhatsAppWebVersion', 'fetchLatestBaileysVersion', 'authDir', 'opts',
+      `return (async()=>{${statement}return version;})();`);
+    const version = await run(async (fallback, options) => { calls.push(options); return fallback(); },
+      fallback, '/private-not-logged', opts);
+    assert.deepEqual(version, BUNDLED);
+    assert.equal(calls[0].maxAgeMs, typeof opts.onQr === 'function' ? 30_000 : undefined);
+  }
 });

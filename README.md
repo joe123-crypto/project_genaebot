@@ -2500,3 +2500,8 @@ Private WhatsApp pairing status supports authenticated `ETag`/`If-None-Match`
 reads. Unchanged snapshots return bodyless HTTP 304 responses; QR rotation,
 activation deadlines and terminal states still return the full compatible session.
 See the [account API notes](deploy/railway/README.md#conditional-pairing-status-reads).
+
+New WhatsApp QR sockets now require a Web revision checked within thirty seconds,
+rather than reusing the ordinary six-hour reconnect cache. A failed lookup still
+observes its one-minute retry delay and uses the established safe fallback.
+See [pairing revision freshness](deploy/railway/README.md#pairing-revision-freshness).
