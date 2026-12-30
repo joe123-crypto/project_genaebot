@@ -37,6 +37,124 @@ class QueueTests(unittest.TestCase):
     def status(self, item):
         with self.store.db() as db:
             return db.execute("SELECT status FROM tasks WHERE id=?", (item["id"],)).fetchone()[0]
+    def balanced(self, tasks, offline=()):
+        routes = {t["id"]: None if t["account"] in offline else t["account"] for t in tasks}
+        self.store.sync(tasks, "a"*32, routing=routes, balance=True)
+        with self.store.db() as db:
+            db.execute("UPDATE opportunities SET due=?", (self.now,))
+        self.routes = routes
+
+    def process(self):
+        item = self.store.claim("a"*32, lambda t: self.routes[t["id"]])
+        self.assertTrue(self.store.authorize(item, item["account"]))
+        self.store.finish(item, "confirmed")
+        return item
+
+    def test_balancing_simulated_workspaces(self):
+        for count in (1, 3, 10, 50):
+            for unequal in (False, True):
+                with self.subTest(count=count, unequal=unequal):
+                    self.env["GENAIE_WORKSPACE_ID"] = f"wk-{count}-{int(unequal)}"
+                    rd.publish(self.settings, self.env)
+                    self.store = rd.Store(self.env, now=lambda: self.now, rng=random.Random(17))
+                    tasks = [task(i*10+j, platform=rd.CHANNELS[i % 3], account=str(i))
+                             for i in range(count) for j in range(3 + (i % 4 if unequal else 0))]
+                    self.balanced(tasks)
+                    first = [self.process() for _ in range(count)]
+                    self.assertEqual(len({item["account"] for item in first}), count)
+                    sent = first + [self.process() for _ in range(len(tasks) - count)]
+                    self.assertEqual({(t["id"], t["account"]) for t in tasks},
+                                     {(t["id"], t["account"]) for t in sent})
+                    self.assertIsNone(self.claim())
+                    report = self.store.report(self.settings)
+                    self.assertEqual(report["counts"], {"confirmed": len(tasks)})
+                    self.assertEqual(sum(v["assigned"] for v in report["workload"].values()), len(tasks))
+
+    def test_reconnect_fourth_turn_and_restart(self):
+        tasks = [task(i, account="older" if i < 10 else "returning") for i in range(30)]
+        self.balanced(tasks, offline={"returning"})
+        self.assertFalse(self.store.report(self.settings)["workload"]["whatsapp:returning"]["available"])
+        for _ in range(5):
+            self.assertEqual(self.process()["account"], "older")
+        self.balanced(tasks)
+        for _ in range(2):
+            self.assertEqual(self.process()["account"], "returning")
+        self.store = rd.Store(self.env, now=lambda: self.now)
+        self.assertEqual(self.process()["account"], "older")
+        self.assertEqual(self.process()["account"], "returning")
+
+    def test_processed_attempts_are_not_confirmations(self):
+        tasks = [task(i, account="a" if i < 8 else "b") for i in range(12)]
+        self.balanced(tasks)
+        for item, status in zip(tasks, ("failed", "pendingApproval", "queued", "uncertain", "skipped")):
+            self.store.reconcile(item, status)
+        self.store.reconcile(tasks[8], "confirmed")
+        report = self.store.report(self.settings)
+        self.assertEqual(report["workload"]["whatsapp:a"], {"assigned": 7, "available": True})
+        self.assertNotIn("confirmed", report["byAccount"]["whatsapp:a"])
+        self.assertEqual(self.process()["account"], "b")
+        self.now += 91
+        self.assertIsNone(self.store.report(self.settings)["workload"]["whatsapp:a"]["available"])
+
+    def test_balanced_claims_are_atomic_and_keep_existing_restrictions(self):
+        from concurrent.futures import ThreadPoolExecutor
+        tasks = [task(i, account=str(i % 3)) for i in range(12)]
+        self.balanced(tasks, offline={"2"})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            claims = [x for x in pool.map(lambda _: self.store.claim("a"*32, lambda t: self.routes[t["id"]]), range(4)) if x]
+        self.assertEqual({x["account"] for x in claims}, {"0", "1"})
+        self.assertEqual(len({x["opportunity"] for x in claims}), 2)
+        self.now = at(22)
+        self.store.sync(tasks, "a"*32, balance=True)
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.store.report(self.settings)["counts"], {"deferred": 12})
+
+    def test_workload_tracks_changes_and_preserves_receipts(self):
+        tasks = [task(1),task(2),task(3)]
+        self.balanced(tasks)
+        sent = self.process()
+        remaining = [item for item in tasks if item["id"] != sent["id"]]
+        changed = [dict(remaining[0], account="other"), task(4)]
+        routes = {changed[0]["id"]: "other", changed[1]["id"]: "backup"}
+        self.store.sync(changed, "a"*32, routing=routes, balance=False)
+        report = self.store.report(self.settings)
+        self.assertEqual(report["counts"], {"confirmed": 1, "pending": 2, "cancelled": 1})
+        self.assertEqual(report["workload"], {"whatsapp:other": {"assigned": 1, "available": True},
+                         "whatsapp:backup": {"assigned": 1, "available": True},
+                         "whatsapp:default": {"assigned": 1, "available": False}})
+        self.assertFalse(report["balance"]["active"])
+
+    def test_balance_is_independent_audited_and_preserves_claims(self):
+        config = MemoryStore()
+        field = "random_delivery_balance_enabled"
+        with patch("console_campaigns.Store", return_value=config):
+            def save(value, rev="initial"):
+                return operator_writer.write("settings", "defaults", {field: value}, "operator", self.env, expected_revision=rev)
+            with self.assertRaises(operator_writer.WriteRefused):
+                save(True)
+            settings = rd.write_setting(True, "initial", "operator", self.env, store=config)["after"]
+            epoch = rd.revision(settings)
+            items = [task(1), task(2, account="b")]
+            self.store.sync(items, epoch)
+            self.now = at(21,59)
+            item = self.store.claim(epoch, lambda t: t["account"])
+            with self.store.db() as db:
+                slots = list(db.execute("SELECT * FROM opportunities ORDER BY id"))
+            after = save(True)["after"]
+            self.assertEqual(len(config.commits[-1]), 2)
+            self.assertEqual(rd.revision(after), epoch)
+            with self.assertRaises(operator_writer.WriteRefused):
+                save(False)
+            self.store.sync(items, epoch, balance=True)
+            with self.store.db() as db:
+                self.assertEqual(slots, list(db.execute("SELECT * FROM opportunities ORDER BY id")))
+            self.assertTrue(self.store.authorize(item, item["account"]))
+            self.assertTrue(self.store.report(after)["balance"]["active"])
+            off = rd.write_setting(False, epoch, "operator", self.env, store=config)["after"]
+            self.assertTrue(off[field])
+            rd.write_setting(True, rd.revision(off), "operator", self.env, store=config)
+            self.assertFalse(save(False, rd.balance_revision(after))["after"][field])
+
     def test_read_does_not_create_state(self):
         store = rd.Store({"OPENCLAW_STATE_DIR": str(Path(self.env["OPENCLAW_STATE_DIR"]) / "absent")}, now=lambda: self.now)
         self.assertEqual(store.report(self.settings)["status"], "pending")

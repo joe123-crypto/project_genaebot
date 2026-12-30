@@ -2041,6 +2041,14 @@ without carryover. Before rolling backend support back, disable the workspace
 mode and retain today's submitted/uncertain receipts. Release through the same
 validated pipeline and quiet-period checks as any other bot change.
 
+Check `writes.randomDelivery.balance` and the editable settings field
+`random_delivery_balance_enabled` before offering the optional balance switch.
+Save it independently with `randomDelivery.balance.revision` as `expectedRevision`.
+Its transaction leaves mode ownership and planned dispatch opportunities intact.
+The worker picks up changes from the existing config stream. Verify the active
+flag in a test workspace, then disable the preference to restore legacy ordering.
+Deployment alone leaves balancing off. Keep the SQLite volume during upgrades.
+
 ### Diagnosing initial WhatsApp pairing
 
 The initial QR path now writes `pairing` lifecycle events to the existing private
