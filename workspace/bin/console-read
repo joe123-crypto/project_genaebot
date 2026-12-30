@@ -606,7 +606,7 @@ def write_capabilities():
                        for collection, names in operator_writer.EDITABLE.items()),
         "delete": list(operator_writer.DELETABLE),
         "spreadDelivery": {"version": 1, "edit": True},
-        "randomDelivery": {"version": 1, "edit": os.environ.get("GENAIE_GROUP_ACTIONS") != "0", "channels": ["whatsapp", "facebook", "telegram"]},
+        "randomDelivery": {"version": 1, "balance": True, "edit": os.environ.get("GENAIE_GROUP_ACTIONS") != "0", "channels": ["whatsapp", "facebook", "telegram"]},
         "campaignDeletion": __import__("campaign_deletion").capability(),
         "scheduleEditing": {"edit": os.path.isfile(str(Path(__file__).with_name("console-schedule"))),
                             "entries": os.path.isfile(str(Path(__file__).with_name("run-schedule-entry"))),

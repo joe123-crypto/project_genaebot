@@ -225,7 +225,8 @@ def run(stop, source_loader, env=None, *, log=print):
                                    for account in (group.get("postingAccounts") or [group.get("account") or "default"])}
                     connectivity = promo_broadcast.account_connectivity(wa_accounts)
                     routing = {task["id"]: account_for(task, source["membership"], env, connectivity) for task in tasks}
-                    store.sync(tasks, randoms.revision(settings))
+                    store.sync(tasks, randoms.revision(settings), routing=routing,
+                               balance=settings.get("random_delivery_balance_enabled") is True)
                     for task in tasks:
                         previous = suppressed(task, source["membership"]["promos"][task["campaign"]], env)
                         if previous:

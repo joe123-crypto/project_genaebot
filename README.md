@@ -2479,6 +2479,14 @@ Individual ads mix across campaigns, WhatsApp, Facebook, Telegram, and accounts.
 Destinations retain their assigned accounts and supported failover, with a
 30-minute destination cooldown in addition to existing channel pacing and caps.
 
+Optional `random_delivery_balance_enabled` defaults to false. When enabled,
+three of every four claims favor the account with the lowest processed share.
+The fourth favors the least recently served eligible account. The counter and
+last-served turns survive restarts and reset on a new Harare day. Cancelled
+and skipped work is excluded. Only confirmations count toward the dashboard's
+completion percentage. The report uses existing routes and distinguishes a
+missing or stale availability snapshot from an unavailable route.
+
 The read-only `run-random-delivery` child is supervised by console-api and reads
 its shared SQLite config index without starting another Firestore stream. It
 never inherits console write credentials. Queue claims and uncertain submission

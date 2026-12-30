@@ -78,7 +78,7 @@ EDITABLE = {
     "lines": ("number", "channel", "name", "facebookUserId", "telegramUserId", "phone"),
     "campaigns": ("enabled", "comment", "weekly_comment", "dir", "captions", "tracking", "trackClicks", "deliveryMode", "failureAlertTo"),
     "settings": ("activity", "caps_enabled", "rotation_enabled", "contact_account",
-                 "bands", "random_delivery_enabled"),
+                 "bands", "random_delivery_enabled", "random_delivery_balance_enabled"),
 }
 # Collections a patch may bring into existence. A group is discovered on
 # WhatsApp and a line is linked to it; both exist before the document does.
@@ -460,11 +460,14 @@ def write(collection, doc_id, patch, actor, env=None, *, opener=None, signer=Non
     read at all -- a write must never be applied to a guess at the current state.
     """
     env = os.environ if env is None else env
-    if collection == "settings" and "random_delivery_enabled" in patch:
-        if doc_id != "defaults" or set(patch) != {"random_delivery_enabled"}:
+    delivery_fields = {"random_delivery_enabled", "random_delivery_balance_enabled"}
+    if collection == "settings" and delivery_fields.intersection(patch):
+        if doc_id != "defaults" or len(patch) != 1:
             raise WriteRefused("Save random delivery separately from other settings.")
         import random_delivery
-        return random_delivery.write_setting(patch["random_delivery_enabled"], expected_revision, actor, env, dry_run=dry_run)
+        field = next(iter(patch))
+        return random_delivery.write_setting(patch[field], expected_revision, actor, env, dry_run=dry_run,
+                                             balance=field == "random_delivery_balance_enabled")
     if expected_revision is not None:
         raise WriteRefused("A revision is accepted only for random delivery settings.")
     if collection == "groups":

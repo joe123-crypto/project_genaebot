@@ -48,6 +48,22 @@ def revision(settings):
     return settings.get("random_delivery_revision") or "initial"
 
 
+def balance_revision(settings):
+    return settings.get("random_delivery_balance_revision") or "initial"
+
+
+def assigned(counts):
+    return sum(n for status, n in counts.items() if status not in ("cancelled", "skipped"))
+
+
+def account_counts(db, day):
+    query = "SELECT platform,account,status,count(*) FROM tasks WHERE day=?"
+    result = {}
+    for platform, account, status, count in db.execute(query + " GROUP BY platform,account,status", (day,)):
+        result.setdefault(platform + ":" + account, {})[status] = count
+    return result
+
+
 def window(now):
     local = dt.datetime.fromtimestamp(now, ZoneInfo(ZONE))
     day = local.date()
@@ -182,13 +198,25 @@ class Store:
         finally:
             db.close()
 
-    def sync(self, tasks, epoch):
+    def sync(self, tasks, epoch, *, routing=None, balance=False):
         day, start, end = window(self.now())
         with self.db() as db:
             previous = db.execute("SELECT body FROM metadata WHERE id='worker'").fetchone()
             if not previous or json.loads(previous[0])["epoch"] != epoch:
                 db.execute("DELETE FROM opportunities WHERE day=? AND used=0", (day,))
-            db.execute("INSERT OR REPLACE INTO metadata VALUES('worker',?)", (json.dumps({"epoch": epoch, "at": self.now()}),))
+            # Use the same route snapshot as claim(). Store no contact details.
+            availability = {}
+            if routing is not None:
+                for task in tasks:
+                    if task["day"] != day:
+                        continue
+                    route = routing.get(task["id"])
+                    key = task["platform"] + ":" + task["account"]
+                    availability.setdefault(key, False)
+                    if route:
+                        availability[task["platform"] + ":" + route] = True
+            worker = {"epoch": epoch, "at": self.now(), "day": day, "availability": availability, "balance": balance}
+            db.execute("INSERT OR REPLACE INTO metadata VALUES('worker',?)", (json.dumps(worker),))
             cutoff = str(dt.date.fromisoformat(day) - dt.timedelta(days=30))
             db.execute("DELETE FROM tasks WHERE day<?", (cutoff,))
             db.execute("DELETE FROM opportunities WHERE day<?", (cutoff,))
@@ -199,7 +227,8 @@ class Store:
                 if task["day"] != day:
                     continue
                 db.execute("INSERT INTO tasks(id,day,campaign,entry_id,platform,destination,account,body,status,epoch) VALUES(?,?,?,?,?,?,?,?,'pending',?) ON CONFLICT(id) DO UPDATE SET account=CASE WHEN tasks.status IN ('pending','cancelled') THEN excluded.account ELSE tasks.account END,body=excluded.body,epoch=CASE WHEN tasks.status IN ('pending','cancelled') THEN excluded.epoch ELSE tasks.epoch END,status=CASE WHEN tasks.status='cancelled' THEN 'pending' ELSE tasks.status END",
-                           (task["id"], day, task["campaign"], task["entry"], task["platform"], task["destination"], task["account"], json.dumps(task), epoch))
+                           (task["id"], day, task["campaign"], task["entry"], task["platform"], task["destination"],
+                            (routing or {}).get(task["id"]) or task["account"], json.dumps(task), epoch))
             if self.now() >= end:
                 db.execute("UPDATE tasks SET status='deferred' WHERE day=? AND status IN ('pending','claimed')", (day,))
                 db.execute("UPDATE accounts SET task=NULL WHERE task IN (SELECT id FROM tasks WHERE status IN ('cancelled','deferred'))")
@@ -258,7 +287,32 @@ class Store:
                 choices.append((score, self.rng.random(), task, account_key))
             if not choices:
                 return None
-            _, _, task, account_key = min(choices, key=lambda item: item[:2])
+            worker = db.execute("SELECT body FROM metadata WHERE id='worker'").fetchone()
+            snapshot = json.loads(worker[0]) if worker else {}
+            if snapshot.get("balance") and snapshot.get("day") == day and snapshot.get("epoch") == epoch:
+                # Progress changes only the order of already eligible claims.
+                # Each fourth turn is reserved for the least recently served account.
+                row = db.execute("SELECT body FROM metadata WHERE id='fairness'").fetchone()
+                state = json.loads(row[0]) if row else {}
+                if state.get("day") != day:
+                    state = {"day": day, "turn": 0, "served": {}}
+                state["turn"] += 1
+                served = state["served"]
+                if state["turn"] % 4 == 0:
+                    priority = served
+                else:
+                    priority = {}
+                    for key, counts in account_counts(db, day).items():
+                        total = assigned(counts)
+                        if total:
+                            # Only pending tasks have yet to consume a turn. Never
+                            # favor failures or replay unconfirmed attempts.
+                            priority[key] = (total - counts.get("pending", 0)) / total
+                _, _, task, account_key = min(choices, key=lambda item: (priority.get(item[3], 0), *item[:2]))
+                served[account_key] = state["turn"]
+                db.execute("INSERT OR REPLACE INTO metadata VALUES('fairness',?)", (json.dumps(state),))
+            else:
+                _, _, task, account_key = min(choices, key=lambda item: item[:2])
             owner = {"pid": os.getpid(), "start": delivery_receipts.process_start(os.getpid())}
             db.execute("UPDATE tasks SET status='claimed',claimed=?,owner=?,account=? WHERE id=?", (self.now(), json.dumps(owner), task["account"], task["id"]))
             db.execute("INSERT INTO accounts(id,task) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET task=excluded.task", (account_key, task["id"]))
@@ -330,6 +384,8 @@ class Store:
 
     def report(self, settings, campaign=None):
         result = {"enabled": settings.get("random_delivery_enabled") is True, "revision": revision(settings),
+                  "balance": {"enabled": settings.get("random_delivery_balance_enabled") is True,
+                              "revision": balance_revision(settings), "active": None},
                   "effectiveMode": "fixed", "status": "pending", "timezone": ZONE,
                   "windowStart": "05:00", "windowEnd": "22:00", "destinationGapMinutes": 30,
                   "nextDispatchAt": None, "counts": {}, "byCampaign": {}, "byPlatform": {}, "byAccount": {}}
@@ -340,9 +396,11 @@ class Store:
         # uri mode=ro prevents display requests from creating files or migrating schemas.
         try:
             with sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True) as db:
+                db.execute("BEGIN")
                 worker = db.execute("SELECT body FROM metadata WHERE id='worker'").fetchone()
+                snapshot = json.loads(worker[0]) if worker else {}
                 active = ownership(self.env)
-                fresh = worker and self.now() - json.loads(worker[0])["at"] < 90
+                fresh = worker and self.now() - snapshot["at"] < 90
                 result["effectiveMode"] = "random" if active.get("enabled") else "fixed"
                 result["status"] = "ready" if active.get("epoch") == result["revision"] and active.get("enabled") == result["enabled"] and (fresh or not result["enabled"]) else "pending"
                 day = window(self.now())[0]
@@ -353,6 +411,14 @@ class Store:
                     for dimension, key in (("byCampaign", slug), ("byPlatform", platform), ("byAccount", platform + ":" + account)):
                         bucket = result[dimension].setdefault(key, {})
                         bucket[status] = bucket.get(status, 0) + count
+                availability = {}
+                if (fresh and snapshot.get("day") == day and snapshot["epoch"] == result["revision"]
+                        and result["status"] == "ready" and result["enabled"]):
+                    availability = snapshot.get("availability", {})
+                    result["balance"]["active"] = snapshot.get("balance", False)
+                if campaign is None:
+                    result["workload"] = {key: {"assigned": assigned(counts), "available": availability.get(key)}
+                                          for key, counts in result["byAccount"].items() if assigned(counts)}
                 due = db.execute("SELECT min(due) FROM opportunities WHERE day=? AND used=0", (day,)).fetchone()[0]
                 if result["enabled"] and due is not None and self.now() < window(self.now())[2] and result["counts"].get("pending"):
                     result["nextDispatchAt"] = stamp(max(self.now(), due))
@@ -361,11 +427,14 @@ class Store:
         return result
 
 
-def write_setting(value, expected, actor, env, *, dry_run=False, store=None):
+def write_setting(value, expected, actor, env, *, dry_run=False, store=None, balance=False):
     import operator_writer
     from console_campaigns import Store as ConfigStore
     if type(value) is not bool or not isinstance(expected, str):
         raise operator_writer.WriteRefused("Choose a boolean random delivery setting and its revision.")
+    field = "random_delivery_balance_enabled" if balance else "random_delivery_enabled"
+    revision_field = "random_delivery_balance_revision" if balance else "random_delivery_revision"
+    current_revision = balance_revision if balance else revision
     if value and env.get("GENAIE_GROUP_ACTIONS") == "0":
         raise operator_writer.WriteRefused("Random delivery requires the live WhatsApp action worker.", status=409)
     store = store or ConfigStore(env)
@@ -373,19 +442,24 @@ def write_setting(value, expected, actor, env, *, dry_run=False, store=None):
         store.begin()
         try:
             before = store.get("settings", "defaults")
-            if before is None or revision(before) != expected:
+            if before is None or current_revision(before) != expected:
                 raise operator_writer.WriteRefused("Delivery settings changed. Refresh before saving.", status=409)
-            after = {**before, "random_delivery_enabled": value}
-            if before.get("random_delivery_enabled", False) != value:
-                after["random_delivery_revision"] = uuid.uuid4().hex
+            if balance and before.get("random_delivery_enabled") is not True:
+                raise operator_writer.WriteRefused("Enable random delivery before changing workload balancing.", status=409)
+            after = {**before, field: value}
+            if before.get(field, False) != value:
+                after[revision_field] = uuid.uuid4().hex
             audit_id, audit = operator_writer.audit_document(actor, "settings", "defaults", before, after)
             if not dry_run:
                 # A timed-out commit may have succeeded remotely. Fence both
                 # modes until the worker can verify the authoritative setting.
-                publish(before, env, blocked=True)
+                # Ordering preferences never transfer ownership or invalidate claims.
+                if not balance:
+                    publish(before, env, blocked=True)
                 store.commit([("settings", "defaults", after, True), ("audit", audit_id, audit, False)])
-                publish(after, env)
+                if not balance:
+                    publish(after, env)
             return {"collection": "settings", "id": "defaults", "change": "updated", "before": before,
-                    "after": after, "fields": ["random_delivery_enabled"], "audit": None if dry_run else audit_id, "warnings": []}
+                    "after": after, "fields": [field], "audit": None if dry_run else audit_id, "warnings": []}
         finally:
             store.rollback()
